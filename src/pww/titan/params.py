@@ -40,7 +40,7 @@ from torch.distributed.checkpoint.state_dict import (
 )
 from torch.distributed.tensor import DTensor
 
-from ..delta import reshard_fsdp_modules
+from ..delta import canonical_param_key, reshard_fsdp_modules
 from ..logging_utils import get_logger
 
 logger = get_logger("pww.titan.params")
@@ -124,7 +124,7 @@ class ParameterCodec:
                     f"expected {shape}"
                 )
             arr = np.ascontiguousarray(array)
-            if self.wire_dtype == "bfloat16" or arr.dtype == np.uint16:
+            if arr.dtype == np.uint16:
                 state[key] = torch.from_numpy(arr).view(torch.bfloat16).to(dtype)
             else:
                 state[key] = torch.from_numpy(arr).to(dtype)
@@ -177,7 +177,7 @@ def gather_full_state(model_parts: list[nn.Module]) -> dict[str, torch.Tensor]:
         for key in sorted(part_state):
             value = part_state[key]
             wrapped += isinstance(value, DTensor)
-            state[key] = as_plain_tensor(value)
+            state[canonical_param_key(key)] = as_plain_tensor(value)
     if wrapped:
         logger.debug(
             "unwrapped %d/%d state entries that get_model_state_dict returned as "
@@ -309,33 +309,25 @@ def keys_to_load(part: nn.Module) -> list[str]:
     absent from `named_parameters()` and loading the tying source already writes it.
     """
     owned = owned_tensors(part)
-    return [key for key in sorted(part.state_dict()) if key in owned]
-
-
-# torch's activation-checkpoint wrapper keeps the wrapped block in an attribute of this
-# name. `state_dict()` strips it from every key (a hook the wrapper installs), but
-# `named_parameters()` and `named_buffers()` do not.
-_CHECKPOINT_WRAPPER_PREFIX = "_checkpoint_wrapped_module."
+    state_keys = {canonical_param_key(key) for key in part.state_dict()}
+    return sorted(key for key in state_keys if key in owned)
 
 
 def owned_tensors(part: nn.Module) -> dict[str, torch.Tensor]:
-    """The module's parameters and buffers, keyed the way `state_dict()` keys them.
+    """The module's parameters and buffers, keyed the way canonical state dicts key them.
 
-    torchtitan's selective activation checkpointing wraps every second block. A wrapped
-    block's parameters are named `layers.1._checkpoint_wrapped_module.attention...` by
-    `named_parameters()` and `layers.1.attention...` by `state_dict()`, the codec and the
-    wire. Comparing the two spellings directly made `keys_to_load` drop layers 1, 3, ...,
-    27 (154 of 310 tensors), so `scatter_full_state` never loaded them: each site kept
-    its own odd blocks for a whole run, and a joining site kept randomly initialised
-    ones. The only trace was an INFO line that called the keys tied aliases.
+    torchtitan's selective activation checkpointing wraps every second block under
+    ``_checkpoint_wrapped_module.`` and ``torch.compile`` wraps blocks under
+    ``_orig_mod.``. Stripping both wrapper prefixes keeps keys identical across
+    sites running different AC or compile settings.
     """
     owned: dict[str, torch.Tensor] = {}
     for name, tensor in list(part.named_parameters()) + list(part.named_buffers()):
-        key = name.replace(_CHECKPOINT_WRAPPER_PREFIX, "")
+        key = canonical_param_key(name)
         if key in owned and owned[key] is not tensor:
             raise KeyError(
-                f"two different tensors map to the state-dict key {key!r} once the "
-                f"checkpoint-wrapper prefix is removed"
+                f"two different tensors map to the state-dict key {key!r} once "
+                f"wrapper prefixes are removed"
             )
         owned[key] = tensor
     return owned
@@ -353,7 +345,7 @@ def unloaded_keys(part: nn.Module, incoming: set[str]) -> list[str]:
     # `remove_duplicate=False` is what lists a tied alias under its own name; the
     # tensors `state_dict()` returns are detached copies and cannot be compared by identity.
     every_name = {
-        name.replace(_CHECKPOINT_WRAPPER_PREFIX, ""): tensor
+        canonical_param_key(name): tensor
         for name, tensor in part.named_parameters(remove_duplicate=False)
     }
     loaded_ids = {id(owned[key]) for key in expected}

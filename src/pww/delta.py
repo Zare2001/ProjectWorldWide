@@ -149,7 +149,7 @@ class BlobClient:
         elapsed = max(1e-6, time.monotonic() - started)
         self.bytes_up += written
         logger.info(
-            "uploaded %s: %.2f GiB in %.0fs (%.0f MiB/s)",
+            "uploaded %s: %.3f GiB in %.0fs (%.0f MiB/s)",
             name, written / 2**30, elapsed, written / elapsed / 2**20,
         )
         return written
@@ -165,6 +165,7 @@ class BlobClient:
             )
             received = 0
             with self._opener.open(request, timeout=self.timeout) as response:
+                expected_hdr = response.headers.get("Content-Length")
                 with staging.open("wb") as out:
                     while True:
                         block = response.read(CHUNK)
@@ -172,6 +173,13 @@ class BlobClient:
                             break
                         out.write(block)
                         received += len(block)
+                if expected_hdr is not None:
+                    expected = int(expected_hdr)
+                    if received != expected:
+                        raise ConnectionError(
+                            f"truncated download of {name}: received {received} bytes, "
+                            f"expected {expected}"
+                        )
             # Renamed only on a complete transfer, so a killed job cannot leave a
             # truncated global model that the next attempt happily loads.
             os.replace(staging, target)
@@ -185,7 +193,7 @@ class BlobClient:
         elapsed = max(1e-6, time.monotonic() - started)
         self.bytes_down += received
         logger.info(
-            "downloaded %s: %.2f GiB in %.0fs (%.0f MiB/s)",
+            "downloaded %s: %.3f GiB in %.0fs (%.0f MiB/s)",
             name, received / 2**30, elapsed, received / elapsed / 2**20,
         )
         return received
@@ -306,6 +314,22 @@ def reshard_fsdp_modules(model_parts: list[nn.Module]) -> int:
     return unsharded
 
 
+_WRAPPER_PREFIXES = ("_checkpoint_wrapped_module.", "_orig_mod.")
+
+
+def canonical_param_key(name: str) -> str:
+    """Strip transparent PyTorch wrapper prefixes from a parameter/state-dict key.
+
+    Activation checkpointing wraps blocks under ``_checkpoint_wrapped_module.`` and
+    ``torch.compile`` wraps blocks under ``_orig_mod.``. Removing both guarantees that
+    sites running different AC or compile settings emit identical canonical tensor keys
+    on the wire and in global state.
+    """
+    for prefix in _WRAPPER_PREFIXES:
+        name = name.replace(prefix, "")
+    return name
+
+
 def _named_parameters(model_parts: list[nn.Module]) -> Iterator[tuple[str, torch.Tensor]]:
     """Every learned tensor, in an order identical on all ranks.
 
@@ -321,7 +345,13 @@ def _named_parameters(model_parts: list[nn.Module]) -> Iterator[tuple[str, torch
             f"different collectives and deadlocking. Use "
             f"parallelism.pipeline_parallel_degree = 1."
         )
-    named = dict(model_parts[0].named_parameters())
+    # Strip activation-checkpoint and torch.compile wrapper prefixes (matching
+    # titan/params.py::owned_tensors) so sites with different AC/compile settings
+    # produce identical tensor keys.
+    named = {
+        canonical_param_key(key): param
+        for key, param in model_parts[0].named_parameters()
+    }
     for key in sorted(named):
         yield key, named[key]
 
@@ -418,7 +448,11 @@ def stream_gather_delta(
     base_round: int,
     cluster: str,
     tokens: int,
-    dtype: torch.dtype = torch.bfloat16,
+    dtype: torch.dtype | str = torch.bfloat16,
+    ef_path: str | os.PathLike[str] | None = None,
+    ef_beta: float = 1.0,
+    sparse_block: int = 256,
+    sparse_k: int = 8,
     is_writer: bool = True,
 ) -> tuple[Path | None, dict[str, float]]:
     """Write `local - reference` per tensor. Returns (path on the writer, drift stats).
@@ -428,17 +462,21 @@ def stream_gather_delta(
     requeued hours later from contributing an update computed against a global model
     that has since moved on.
 
-    bfloat16 by default: the delta is a *correction* to weights that are themselves
-    trained in bfloat16, so storing it at higher precision buys nothing and doubles the
-    WAN transfer.
-
-    The drift statistics come out of this pass rather than a second one. `drift_ratio`
-    -- the local update's norm over the weights' own norm -- is the quantity DiLoCo's H
-    should be tuned against: once it approaches 1, replicas have diverged far enough
-    that averaging them destroys progress instead of combining it.
+    Supported `dtype` modes:
+      - `torch.bfloat16` (default): dense bf16 delta (2 bytes/param)
+      - `"int8"`: per-tensor symmetric int8 quantization (~1 byte/param)
+      - `"sparseloco"`: SparseLoCo block Top-k (`k/block`, default 8/256 = 3.125%)
+        + 2-bit symmetric quantization (~0.039 bytes/param, ~51x smaller than bf16)
+        with streaming per-replica error feedback stored at `ef_path`.
     """
     reshard_fsdp_modules(model_parts)
+    use_int8 = dtype == "int8"
+    use_sparseloco = dtype == "sparseloco"
     writer: TensorWriter | None = None
+    ef_in: TensorFile | None = None
+    ef_out: TensorWriter | None = None
+    ef_target = Path(ef_path) if (use_sparseloco and ef_path is not None and is_writer) else None
+    ef_next = ef_target.with_suffix(ef_target.suffix + ".next") if ef_target is not None else None
     if is_writer:
         writer = TensorWriter(
             out_path,
@@ -447,9 +485,17 @@ def stream_gather_delta(
                 "base_round": int(base_round),
                 "cluster": cluster,
                 "tokens": int(tokens),
-                "dtype": str(dtype).replace("torch.", ""),
+                "dtype": (
+                    "sparseloco_2bit" if use_sparseloco
+                    else ("int8_sym" if use_int8 else str(dtype).replace("torch.", ""))
+                ),
             },
         )
+        if ef_target is not None:
+            if ef_target.is_file():
+                ef_in = TensorFile(ef_target)
+            assert ef_next is not None
+            ef_out = TensorWriter(ef_next, meta={"kind": "error_feedback", "round": int(base_round)})
     delta_sq = 0.0
     base_sq = 0.0
     try:
@@ -460,20 +506,37 @@ def stream_gather_delta(
                 local_full = _full(param)
                 if writer is None:
                     continue
-                # Same CPU-from-TensorFile problem as _write_shard_into, in the other
-                # direction: `local_full` is the live parameter (CUDA) and `base` was
-                # just read off disk, so the subtraction below is cross-device unless
-                # one of them moves. Moving `base` keeps the arithmetic where the
-                # weights already are; TensorWriter.add copies back to CPU anyway.
                 base = reference.get(key, torch.float32).to(local_full.device)
                 difference = local_full.to(torch.float32) - base
                 delta_sq += float(difference.pow(2).sum())
                 base_sq += float(base.pow(2).sum())
-                writer.add(key, difference.to(dtype))
+                if use_sparseloco:
+                    if ef_in is not None and key in ef_in:
+                        u = difference + ef_beta * ef_in.get(key, torch.float32).to(local_full.device)
+                    else:
+                        u = difference
+                    residual = writer.add_sparseloco_2bit(
+                        key, u, block=sparse_block, k=sparse_k,
+                    )
+                    if ef_out is not None:
+                        ef_out.add(key, residual.to(torch.bfloat16))
+                elif use_int8:
+                    writer.add_quantized_int8(key, difference)
+                else:
+                    writer.add(key, difference.to(dtype))
     except BaseException:
         if writer is not None:
             writer.abort()
+        if ef_out is not None:
+            ef_out.abort()
         raise
+    finally:
+        if ef_in is not None:
+            ef_in.close()
+
+    if ef_out is not None and ef_target is not None and ef_next is not None:
+        ef_out.close()
+        os.replace(ef_next, ef_target)
 
     delta_norm = delta_sq**0.5
     base_norm = base_sq**0.5

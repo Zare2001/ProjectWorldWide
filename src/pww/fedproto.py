@@ -51,6 +51,13 @@ BLOB_URL = "pww_blob_url"
 GLOBAL_BLOB = "pww_global_blob"
 """Blob holding the current global weights. Absent on a cold start."""
 
+GLOBAL_DELTA_BLOB = "pww_global_delta_blob"
+"""Optional int8-quantized delta (global[r] - global[r-1]) for clients that already
+hold global[r-1] cached locally. Clients without the base fall back to GLOBAL_BLOB."""
+
+GLOBAL_DELTA_FROM = "pww_global_delta_from"
+"""Round index that GLOBAL_DELTA_BLOB is measured relative to (merge_round - 1)."""
+
 NEED_INIT = "pww_need_init"
 """'1' when the central node has no global model yet and this cluster should upload
 its freshly initialised weights to `INIT_BLOB` to become the starting point."""
@@ -82,6 +89,12 @@ This is the theta_i term of the Jensen gauge J = L(theta_bar) - mean_i L(theta_i
 the ordinary evaluate round scores the *merged* model, so without this the server
 can see the harvest's minuend but never its subtrahend. Costs one extra validation
 pass per round per site."""
+
+GRAD_ACCUM = "pww_grad_accum"
+"""Per-cluster gradient accumulation multiplier decided by the server per round
+under `--dynamic-balance`. Absent (or <= 0) leaves the cluster's local setting
+untouched. Sent back in fit metrics so the server can normalise measured step
+time back to a 1-microbatch baseline."""
 
 # --- metrics: cluster -> central node --------------------------------------
 
@@ -150,6 +163,10 @@ def sanitise(text: str, fallback: str = "x") -> str:
 
 def global_blob(run_id: str, round_index: int) -> str:
     return f"{sanitise(run_id, 'run')}-global-r{int(round_index)}.pww"
+
+
+def global_delta_blob(run_id: str, round_index: int) -> str:
+    return f"{sanitise(run_id, 'run')}-gdelta-r{int(round_index)}.pww"
 
 
 def init_blob(run_id: str) -> str:
