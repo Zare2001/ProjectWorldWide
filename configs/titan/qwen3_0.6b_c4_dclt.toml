@@ -67,7 +67,7 @@ warmup_steps = 300
 # the diloco arm's 90%-constant schedule it would only act in the last tenth of
 # the run.
 decay_ratio = 0.5
-decay_type = "cosine"
+decay_type = "linear"
 min_lr_factor = 0.05
 
 [training]

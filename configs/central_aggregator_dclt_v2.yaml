@@ -1,0 +1,45 @@
+# Central aggregator v2 config for stabilized 20k DCLT (DiLoCo + QSR + Jensen) runs.
+#
+# First clean DCLT stack post-09ca8e7 (full-model AC sync) + outer WD decoupling +
+# int8_delta wire compression + Trackio logging.
+#
+# Pair with configs/titan/qwen3_0.6b_c4_dclt_v2.toml on the clusters.
+
+darl-port: 29540
+flower-port: 29541
+
+transport: blob
+protocol: http
+storage-dtype: float32
+global-wire-dtype: int8_delta
+
+server-learning-rate: 0.7
+server-momentum: 0.9
+solo-momentum: 0.0
+momentum-warmup-rounds: 3
+max-outer-rel: 0.5
+outer-weight-decay: 0.1
+dynamic-balance: true
+balance-max: 8
+
+# --- QSR + Jensen dispersion control ---
+qsr-h0: 100
+qsr-max: 500
+qsr-warmup-steps: 300
+jensen-lo: 0.015
+jensen-hi: 0.06
+jensen-warmup-rounds: 5
+pure-eval-every: 0
+
+num-rounds: 300
+min-clients: 1
+round-timeout: 1800.0
+keep-rounds: 2
+
+tracker: trackio
+wandb-project: pww-diloco-20k-v2
+wandb-run-name: central-aggregator-dclt-v2
+
+num-samples: 0            # set NUM_SAMPLES at launch
+block-size: 1024
+darl-state-dir: "./runs/darl"

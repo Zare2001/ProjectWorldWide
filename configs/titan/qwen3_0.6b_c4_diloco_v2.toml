@@ -1,0 +1,99 @@
+# Qwen3 0.6B on C4 -- Stabilized DiLoCo v2 (decoupled outer WD + int8 wire + Trackio).
+#
+# Pair with configs/central_aggregator_twosite_v2.yaml.
+# Key upgrades over qwen3_0.6b_c4_diloco.toml (diagnosed from the 48-run W&B audit):
+#   1. optimizer.weight_decay = 0.0 locally, paired with server --outer-weight-decay 0.1
+#      (prevents outer Nesterov beta=0.9 from compounding WD by 7x-10x and crashing
+#      embeddings/RMSNorm scales after step 10k).
+#   2. WSD linear schedule: lr=4.5e-4, warmup_steps=300, linear decay_ratio=0.2
+#      (last 20% linear cooldown to min_lr_factor=0.01).
+#   3. Blob/HTTP transport + int8 delta upload + int8_delta global download (~3x less
+#      WAN traffic than original fp32/bf16 baseline, works through site HTTP proxies).
+#   4. inner_momentum_decay = 0.5 (damps stale AdamW exp_avg at outer boundaries while
+#      preserving exp_avg_sq) + rejoin_warmup_steps = 10 (soft local LR ramp for cold
+#      late joiners).
+
+[job]
+dump_folder = "./outputs/qwen3-0.6b-c4-diloco-v2"
+description = "Qwen3 0.6B C4 DiLoCo v2 (decoupled outer WD, int8 wire, boundary control)"
+custom_config_module = "pww.titan.config"
+
+[experimental]
+custom_import = "pww.titan"
+
+[model]
+name = "pww_qwen3"
+flavor = "0.6B"
+hf_assets_path = "./data/tokenizers/tokenizer-128k"
+
+[metrics]
+log_freq = 10
+
+[optimizer]
+name = "AdamW"
+lr = 4.5e-4
+weight_decay = 0.0
+eps = 1e-8
+
+[lr_scheduler]
+warmup_steps = 300
+decay_ratio = 0.2
+decay_type = "linear"
+min_lr_factor = 0.01
+
+[training]
+dtype = "bfloat16"
+local_batch_size = 8
+seq_len = 2048
+steps = 20000
+max_norm = 1.0
+dataset = "pww_tokens"
+dataset_path = "./data/c4-oellm128k-2048"
+
+[parallelism]
+data_parallel_shard_degree = -1
+tensor_parallel_degree = 1
+
+[activation_checkpoint]
+mode = "selective"
+
+[checkpoint]
+enable = true
+interval = 100
+last_save_model_only = false
+keep_latest_k = 2
+
+[comm]
+train_timeout_seconds = 1800
+
+[validation]
+enable = true
+dataset = "c4_test"
+dataset_path = "./third_party/torchtitan/tests/assets/c4_test"
+freq = 500
+steps = 20
+
+[fault_tolerance]
+enable = false
+
+[titan]
+pad_vocab_to_multiple_of = 256
+exclude_1d_weight_decay = true
+
+[darl]
+url = ""
+site = ""
+inner_steps = 100
+block_size = 1024
+blocks_per_phase = 0
+epochs = 1
+space_seed = 42
+
+[flower]
+enable = true
+server_address = ""
+protocol = "http"
+transport = "blob"
+wire_dtype = "int8"
+inner_momentum_decay = 0.5
+rejoin_warmup_steps = 10
