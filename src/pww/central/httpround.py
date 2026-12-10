@@ -34,6 +34,7 @@ than quietly working badly.
 
 from __future__ import annotations
 
+import hmac
 import json
 import threading
 import time
@@ -104,6 +105,7 @@ class RoundState:
         self.server_round = 0
         self.kind = ""                      # "fit" | "evaluate" | ""
         self.config: dict[str, Any] = {}
+        self.configs: dict[str, dict[str, Any]] = {}
         self.expected: set[str] = set()
         self.results: dict[str, dict] = {}
         self.failures: dict[str, str] = {}
@@ -116,11 +118,20 @@ class RoundState:
         # and then raises, turning a clean finish into a failed job at every site.
         self.stopped: set[str] = set()
 
-    def open(self, server_round: int, kind: str, config: dict, clusters: list[str]) -> None:
+    def open(
+        self,
+        server_round: int,
+        kind: str,
+        config: dict,
+        clusters: list[str],
+        *,
+        per_cluster_configs: dict[str, dict] | None = None,
+    ) -> None:
         with self.lock:
             self.server_round = server_round
             self.kind = kind
             self.config = config
+            self.configs = dict(per_cluster_configs) if per_cluster_configs else {}
             self.expected = set(clusters)
             self.results = {}
             self.failures = {}
@@ -129,6 +140,7 @@ class RoundState:
     def close(self) -> None:
         with self.lock:
             self.kind = ""
+            self.configs = {}
             self.expected = set()
             self.lock.notify_all()
 
@@ -138,6 +150,11 @@ class RoundState:
                 # A late result from a round that has already closed. Dropping it is
                 # correct: the merge it belonged to is done, and applying it now would
                 # mix a delta measured against a superseded global model.
+                return False
+            kind = payload.get("kind")
+            if kind and kind != self.kind:
+                # fit and evaluate share the same server_round integer; reject a late
+                # fit reply arriving during evaluate (or vice versa).
                 return False
             if payload.get("status") == "ok":
                 self.results[cluster] = payload
@@ -199,7 +216,7 @@ def make_handler(token: str, manager: HttpClientManager, state: RoundState):
         def _authorised(self) -> bool:
             if not token:
                 return True
-            return self.headers.get("X-DARL-Token", "") == token
+            return hmac.compare_digest(self.headers.get("X-DARL-Token", ""), token)
 
         def _body(self) -> dict:
             n = int(self.headers.get("Content-Length", 0) or 0)
@@ -238,26 +255,30 @@ def make_handler(token: str, manager: HttpClientManager, state: RoundState):
                 # separate keepalive that could disagree with it.
                 manager.touch(cluster)
                 deadline = time.monotonic() + POLL_HOLD_S
+                reply: dict[str, Any] | None = None
                 with state.lock:
                     while True:
                         if state.finished:
                             state.stopped.add(cluster)
                             state.lock.notify_all()
-                            self._send(200, {"action": "stop"})
-                            return
+                            reply = {"action": "stop"}
+                            break
                         if state.kind and cluster in state.expected \
                                 and cluster not in state.results \
                                 and cluster not in state.failures:
-                            self._send(200, {
+                            cfg = state.configs.get(cluster, state.config)
+                            reply = {
                                 "action": state.kind,
                                 "round": state.server_round,
-                                "config": _jsonable(state.config),
-                            })
-                            return
+                                "config": _jsonable(cfg),
+                            }
+                            break
                         if time.monotonic() >= deadline:
-                            self._send(200, {"action": "wait"})
-                            return
+                            reply = {"action": "wait"}
+                            break
                         state.lock.wait(timeout=1.0)
+                self._send(200, reply)
+                return
 
             if self.path.startswith("/result"):
                 manager.touch(cluster)
@@ -285,11 +306,7 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
         clusters = [proxy.cid for proxy, _ in ins]
         configs = {proxy.cid: one.config for proxy, one in ins}
         first = configs[clusters[0]]
-        if any(configs[c] != first for c in clusters):
-            # The strategy sends one config to everyone today. If that ever changes,
-            # fail loudly rather than silently broadcasting the first cluster's.
-            raise RuntimeError("per-cluster round configs are not supported here yet")
-        state.open(server_round, kind, first, clusters)
+        state.open(server_round, kind, first, clusters, per_cluster_configs=configs)
         state.wait_for_all(time.monotonic() + round_timeout, still_live=manager.live)
         with state.lock:
             got, bad = dict(state.results), dict(state.failures)

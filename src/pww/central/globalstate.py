@@ -53,6 +53,8 @@ logger = get_logger("pww.central.globalstate")
 
 META_NAME = "meta.json"
 GLOBAL_NAME = "global.pww"
+GLOBAL_WIRE_NAME = "global-wire.pww"
+GLOBAL_DELTA_WIRE_NAME = "global-delta-wire.pww"
 MOMENTUM_NAME = "momentum.pww"
 
 
@@ -97,6 +99,14 @@ class StaleContribution(ValueError):
     """A delta computed against a global model that is no longer current."""
 
 
+class NonFiniteContribution(ValueError):
+    """A delta contained NaN/Inf values or diverged beyond safe bounds."""
+
+
+class _BadContributorsError(Exception):
+    """Internal control-flow signal to drop non-finite contributors and retry once."""
+
+
 class GlobalState:
     """Durable global weights, momentum buffer, round counter and membership.
 
@@ -111,16 +121,22 @@ class GlobalState:
         directory: str | os.PathLike[str],
         *,
         storage_dtype: torch.dtype = torch.float32,
+        wire_dtype: torch.dtype | None = None,
+        global_delta_wire: bool = False,
     ):
         self.dir = Path(directory)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.storage_dtype = storage_dtype
+        self.wire_dtype = storage_dtype if wire_dtype is None else wire_dtype
+        self.global_delta_wire = bool(global_delta_wire)
         self.round = 0
         self.global_step = 0
         self.keys: tuple[str, ...] = ()
         self.clusters: dict[str, ClusterRecord] = {}
         self.total_tokens = 0
         self.model_numel = 0
+        self.last_merged_clusters: list[str] = []
+        self.last_clipped_tensors = 0
         self._load_meta()
 
     # --- paths ------------------------------------------------------------
@@ -128,6 +144,26 @@ class GlobalState:
     @property
     def global_path(self) -> Path:
         return self.dir / GLOBAL_NAME
+
+    @property
+    def global_wire_path(self) -> Path:
+        return self.dir / GLOBAL_WIRE_NAME
+
+    @property
+    def global_delta_path(self) -> Path:
+        return self.dir / GLOBAL_DELTA_WIRE_NAME
+
+    @property
+    def publish_path(self) -> Path:
+        """File published to the blob store for clients to download.
+
+        When `wire_dtype != storage_dtype` (e.g. bfloat16 downlink over float32
+        authoritative state), serves the half-size wire file while keeping full
+        float32 precision in `global.pww` and `momentum.pww`.
+        """
+        if self.wire_dtype != self.storage_dtype and self.global_wire_path.is_file():
+            return self.global_wire_path
+        return self.global_path
 
     @property
     def momentum_path(self) -> Path:
@@ -178,7 +214,10 @@ class GlobalState:
             "clusters": {name: rec.to_dict() for name, rec in self.clusters.items()},
         }
         staging = self.meta_path.with_suffix(".json.tmp")
-        staging.write_text(json.dumps(payload, indent=2) + "\n")
+        with open(staging, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(staging, self.meta_path)
 
     # --- lifecycle --------------------------------------------------------
@@ -192,11 +231,26 @@ class GlobalState:
         different tokenizer vocabulary fails loudly instead of averaging tensors that
         do not correspond.
         """
+        write_wire = self.wire_dtype != self.storage_dtype
         with TensorFile(path) as source, TensorWriter(
             self.global_path, meta={"round": 0, "kind": "global"}
         ) as out:
-            for key in source.keys:
-                out.add(key, source.get(key, self.storage_dtype))
+            out_wire = (
+                TensorWriter(self.global_wire_path, meta={"round": 0, "kind": "global"})
+                if write_wire else None
+            )
+            try:
+                for key in source.keys:
+                    t = source.get(key, self.storage_dtype)
+                    out.add(key, t)
+                    if out_wire is not None:
+                        out_wire.add(key, t.to(self.wire_dtype))
+                if out_wire is not None:
+                    out_wire.close()
+            except BaseException:
+                if out_wire is not None:
+                    out_wire.abort()
+                raise
             self.keys = source.keys
             self.model_numel = source.numel()
         self.round = 0
@@ -245,6 +299,8 @@ class GlobalState:
         server_learning_rate: float = 1.0,
         server_momentum: float = 0.9,
         strict_generation: bool = True,
+        max_outer_rel: float = 0.0,
+        outer_wd_factor: float = 0.0,
     ) -> int:
         """Apply FedMom to the deltas in `contributions`; returns the new round.
 
@@ -283,7 +339,11 @@ class GlobalState:
         shares = [item.weight / total for item in fresh]
 
         has_momentum = self.momentum_path.is_file() and server_momentum != 0.0
+        write_wire = self.wire_dtype != self.storage_dtype
+        write_gdelta = self.global_delta_wire
         new_global = self.dir / f"{GLOBAL_NAME}.next"
+        new_wire = self.dir / f"{GLOBAL_WIRE_NAME}.next"
+        new_gdelta = self.dir / f"{GLOBAL_DELTA_WIRE_NAME}.next"
         new_momentum = self.dir / f"{MOMENTUM_NAME}.next"
 
         deltas = [TensorFile(item.path) for item in fresh]
@@ -291,52 +351,147 @@ class GlobalState:
             self._check_shapes(deltas, fresh)
             started = time.monotonic()
             peak_bytes = 0
+            active_pairs: list[tuple[Contribution, TensorFile]] = list(zip(fresh, deltas))
 
-            with self.open_global() as current, TensorWriter(
-                new_global, meta={"round": self.round + 1, "kind": "global"}
-            ) as out_global, TensorWriter(
-                new_momentum, meta={"round": self.round + 1, "kind": "momentum"}
-            ) as out_momentum:
-                previous = TensorFile(self.momentum_path) if has_momentum else None
+            while True:
+                cur_items = [p[0] for p in active_pairs]
+                cur_deltas = [p[1] for p in active_pairs]
+                total = sum(item.weight for item in cur_items)
+                if total <= 0:
+                    raise ValueError("contribution weights sum to zero")
+                shares = [item.weight / total for item in cur_items]
+
+                bad_indices: set[int] = set()
+                clipped_tensors = 0
                 try:
-                    for key in current.keys:
-                        w_t = current.get(key, torch.float32)
-
-                        # accumulator <- sum_i p_i * delta_i, so
-                        #   w_avg = w_t + accumulator
-                        #   pseudo_gradient = w_t - w_avg = -accumulator
-                        #   v_next = w_t - lr * pseudo_gradient = w_t + lr * accumulator
-                        accumulator = torch.zeros_like(w_t)
-                        for share, delta in zip(shares, deltas):
-                            accumulator.add_(delta.get(key, torch.float32), alpha=share)
-                        v_next = accumulator.mul_(server_learning_rate).add_(w_t)
-
-                        if server_momentum == 0.0:
-                            w_next = v_next
-                        else:
-                            # v_prev is w_t on the very first merge, which makes
-                            # round 1 momentum-free -- there is no previous
-                            # velocity to extrapolate from.
-                            v_prev = previous.get(key, torch.float32) if previous else w_t.clone()
-                            # w_next = v_next + beta*(v_next - v_prev)
-                            #        = (1+beta)*v_next - beta*v_prev
-                            # written into v_prev's buffer to avoid a fourth copy.
-                            w_next = v_prev.mul_(-server_momentum).add_(
-                                v_next, alpha=1.0 + server_momentum
+                    with self.open_global() as current, TensorWriter(
+                        new_global, meta={"round": self.round + 1, "kind": "global"}
+                    ) as out_global, TensorWriter(
+                        new_momentum, meta={"round": self.round + 1, "kind": "momentum"}
+                    ) as out_momentum:
+                        out_wire = (
+                            TensorWriter(new_wire, meta={"round": self.round + 1, "kind": "global"})
+                            if write_wire else None
+                        )
+                        out_gdelta = (
+                            TensorWriter(
+                                new_gdelta,
+                                meta={
+                                    "round": self.round + 1,
+                                    "from_round": self.round,
+                                    "kind": "global_delta",
+                                },
                             )
+                            if write_gdelta else None
+                        )
+                        previous = TensorFile(self.momentum_path) if has_momentum else None
+                        try:
+                            for key in current.keys:
+                                w_t = current.get(key, torch.float32)
 
-                        out_global.add(key, w_next.to(self.storage_dtype))
-                        out_momentum.add(key, v_next.to(self.storage_dtype))
-                        peak_bytes = max(peak_bytes, w_t.numel() * 4 * 4)
-                finally:
-                    if previous is not None:
-                        previous.close()
+                                # Single-pass merge + finiteness check: healthy rounds read
+                                # each delta tensor exactly once.
+                                accumulator = torch.zeros_like(w_t)
+                                for idx, (share, delta) in enumerate(zip(shares, cur_deltas)):
+                                    d_t = delta.get(key, torch.float32)
+                                    if not torch.isfinite(d_t).all():
+                                        bad_indices.add(idx)
+                                        logger.error(
+                                            "rejecting delta from %r: non-finite values in "
+                                            "tensor %r; global model and momentum left "
+                                            "untouched for this contributor",
+                                            cur_items[idx].cluster, key,
+                                        )
+                                    elif not bad_indices:
+                                        accumulator.add_(d_t, alpha=share)
+                                if bad_indices:
+                                    # Abort partial outputs and retry without bad contributors.
+                                    raise _BadContributorsError()
+
+                                if max_outer_rel > 0.0:
+                                    w_norm = float(w_t.norm().item())
+                                    d_norm = float(accumulator.norm().item())
+                                    if w_norm > 0.0 and d_norm > max_outer_rel * w_norm:
+                                        accumulator.mul_((max_outer_rel * w_norm) / d_norm)
+                                        clipped_tensors += 1
+
+                                v_next = accumulator.mul_(server_learning_rate).add_(w_t)
+
+                                if server_momentum == 0.0:
+                                    w_next = v_next.clone()
+                                else:
+                                    v_prev = previous.get(key, torch.float32) if previous else w_t.clone()
+                                    w_next = v_prev.mul_(-server_momentum).add_(
+                                        v_next, alpha=1.0 + server_momentum
+                                    )
+
+                                # Decoupled outer weight decay on >=2D weights only
+                                # (automatically excludes 1D RMSNorm scales and biases).
+                                # Applied identically to (v_next, w_next) so outer Nesterov
+                                # never compounds weight decay across rounds: after R rounds
+                                # pure decay is (1 - outer_wd_factor)^R regardless of beta.
+                                if outer_wd_factor > 0.0 and w_t.ndim >= 2:
+                                    wd_scale = 1.0 - min(0.25, float(outer_wd_factor))
+                                    w_next.mul_(wd_scale)
+                                    v_next.mul_(wd_scale)
+
+                                if not (torch.isfinite(w_next).all() and torch.isfinite(v_next).all()):
+                                    raise NonFiniteContribution(
+                                        f"merged tensor {key!r} became non-finite; aborting round "
+                                        f"{self.round} without modifying global state"
+                                    )
+
+                                out_global.add(key, w_next.to(self.storage_dtype))
+                                if out_wire is not None:
+                                    out_wire.add(key, w_next.to(self.wire_dtype))
+                                if out_gdelta is not None:
+                                    # Delta against what clients hold (wire-precision w_t if bf16)
+                                    base_wire = w_t.to(self.wire_dtype).to(torch.float32) if write_wire else w_t
+                                    out_gdelta.add_quantized_int8(key, w_next - base_wire)
+                                out_momentum.add(key, v_next.to(self.storage_dtype))
+                                peak_bytes = max(peak_bytes, w_t.numel() * 4 * 4)
+                            if out_wire is not None:
+                                out_wire.close()
+                            if out_gdelta is not None:
+                                out_gdelta.close()
+                        except BaseException:
+                            if out_wire is not None:
+                                out_wire.abort()
+                            if out_gdelta is not None:
+                                out_gdelta.abort()
+                            raise
+                        finally:
+                            if previous is not None:
+                                previous.close()
+                    fresh = cur_items
+                    break
+                except _BadContributorsError:
+                    active_pairs = [
+                        pair for idx, pair in enumerate(active_pairs) if idx not in bad_indices
+                    ]
+                    if not active_pairs:
+                        raise NonFiniteContribution(
+                            f"every fresh delta for round {self.round} contained non-finite "
+                            f"values; global model unchanged"
+                        ) from None
         finally:
             for handle in deltas:
                 handle.close()
 
         os.replace(new_global, self.global_path)
+        if write_wire:
+            os.replace(new_wire, self.global_wire_path)
+        if write_gdelta:
+            os.replace(new_gdelta, self.global_delta_path)
         os.replace(new_momentum, self.momentum_path)
+        self.last_merged_clusters = [item.cluster for item in fresh]
+        self.last_clipped_tensors = clipped_tensors
+        if clipped_tensors:
+            logger.warning(
+                "round %d: clipped %d/%d tensor(s) whose outer delta norm exceeded "
+                "max_outer_rel=%.3g * ||w||",
+                self.round + 1, clipped_tensors, len(self.keys), max_outer_rel,
+            )
 
         # Membership is recorded against the round the clusters actually trained
         # against, before the counter advances -- for both first_seen and last_seen, so

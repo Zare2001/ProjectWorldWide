@@ -158,6 +158,17 @@ class Flower:
     Either way the central node holds its momentum state and the authoritative global
     model in float32 (see central/strategy.py)."""
 
+    inner_momentum_decay: float = 1.0
+    """Factor in [0.0, 1.0] multiplying AdamW's first moment (`exp_avg`) after
+    applying new global weights at an outer boundary, while preserving `exp_avg_sq`.
+    1.0 (default) leaves `exp_avg` untouched; 0.5 or 0.0 damps stale inner direction
+    after an outer Nesterov jump."""
+
+    rejoin_warmup_steps: int = 0
+    """Local linear LR ramp (steps) applied when a cluster starts a phase at
+    `global_step > 0` with empty optimizer state (`exp_avg_sq` not yet warmed),
+    preventing a cold-AdamW sign-SGD shock on late joiners. 0 disables."""
+
 
 @dataclass
 class Titan:
@@ -175,6 +186,11 @@ class Titan:
     against correct sharding and aligned matmuls.
 
     Set to 0 or 1 to use the tokenizer's count verbatim."""
+
+    exclude_1d_weight_decay: bool = False
+    """Exclude 1D parameters (RMSNorm scales and biases, ndim < 2) from AdamW's
+    inner weight decay. torchtitan's stock build_optimizers puts all parameters in
+    a single group with weight_decay=0.1, decaying RMSNorm weights too."""
 
 
 @dataclass

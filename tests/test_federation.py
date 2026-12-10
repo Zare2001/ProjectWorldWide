@@ -1040,15 +1040,20 @@ if HAS_FLWR:
                 return state.open_global().get("norm.scale", torch.float32) - before
 
         # The first Nesterov step from a zero velocity is (1 + beta) * eta * delta.
-        def step(eta: float) -> float:
-            return (1.0 + 0.9) * eta * 0.2
+        # On a solo round, solo_momentum defaults to 0.0 so the single site's local
+        # weights are adopted verbatim (1.0 * delta) without 1.9x round-1 overshoot;
+        # passing solo_momentum=0.9 opts into the legacy Nesterov solo step.
+        def step(eta: float, beta: float = 0.9) -> float:
+            return (1.0 + beta) * eta * 0.2
 
         solo = run({"snellius": 0.2})
-        assert torch.allclose(solo, torch.full_like(solo, step(1.0)), atol=1e-6), solo[0]
+        assert torch.allclose(solo, torch.full_like(solo, step(1.0, 0.0)), atol=1e-6), solo[0]
+        solo_nesterov = run({"snellius": 0.2}, solo_momentum=0.9)
+        assert torch.allclose(solo_nesterov, torch.full_like(solo_nesterov, step(1.0, 0.9)), atol=1e-6), solo_nesterov[0]
         damped = run({"snellius": 0.2}, solo_full_step=False)
-        assert torch.allclose(damped, torch.full_like(damped, step(0.7)), atol=1e-6), damped[0]
+        assert torch.allclose(damped, torch.full_like(damped, step(0.7, 0.9)), atol=1e-6), damped[0]
         pair = run({"snellius": 0.2, "frontier": 0.2})
-        assert torch.allclose(pair, torch.full_like(pair, step(0.7)), atol=1e-6), pair[0]
+        assert torch.allclose(pair, torch.full_like(pair, step(0.7, 0.9)), atol=1e-6), pair[0]
 
     @check("a duplicated cluster id does not stop the other sites' round")
     def _():

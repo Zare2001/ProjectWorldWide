@@ -121,7 +121,12 @@ if HAS_FLWR:
     except ImportError:
         pass
 
-    from .globalstate import Contribution, GlobalState, StaleContribution
+    from .globalstate import (
+        Contribution,
+        GlobalState,
+        NonFiniteContribution,
+        StaleContribution,
+    )
 
     class PWWFedMom(FedAvg):
         """FedMom with durable state, elastic membership and a choice of transport."""
@@ -162,6 +167,29 @@ if HAS_FLWR:
             keep_persistent: int = 4,
             # eta = 1 for a round with a single contributor. See `_aggregate_inline`.
             solo_full_step: bool = True,
+            # Outer momentum (beta) to apply on solo rounds when solo_full_step is True.
+            # 0.0 (default) adopts the solo cluster's local weights directly without
+            # Nesterov overshoot (prevents 1.9x round-1 overshoot and 10x steady-state
+            # gain on top of inner AdamW momentum). Pass None to inherit server_momentum.
+            solo_momentum: float | None = 0.0,
+            # First N merges run with outer beta=0 (plain FedAvg) while populating the
+            # momentum buffer, avoiding Nesterov extrapolation across basins at random init.
+            momentum_warmup_rounds: int = 0,
+            # Per-tensor relative outer pseudo-gradient clip: ||delta|| <= max_outer_rel * ||w||.
+            # 0.0 disables clipping.
+            max_outer_rel: float = 0.0,
+            # Decoupled outer weight decay coefficient (lambda). Applied once per outer
+            # round as (1 - lambda * H * lr) to >=2D tensors on both (v_next, w_next)
+            # after Nesterov so outer momentum never compounds inner AdamW weight decay
+            # by eta/(1-beta) (7x-10x) and 1D RMSNorm weights are never decayed.
+            # Pair with optimizer.weight_decay = 0.0 on the clients. 0.0 disables.
+            outer_weight_decay: float = 0.0,
+            # Dynamic per-round gradient accumulation balancing across currently live
+            # sites (equalizes phase wall-clock so fast sites do useful microbatches
+            # instead of idling at the barrier). Adapts immediately when sites join/leave.
+            dynamic_balance: bool = False,
+            balance_max: int = 8,
+            throughput_registry: str | Path | None = None,
             # --- QSR + Jensen-gauge dispersion control. 0 = off, every run before it.
             qsr_h0: int = 0,
             qsr_max: int = 500,
@@ -218,6 +246,20 @@ if HAS_FLWR:
             self._inline_round = 0
             self._inline_global_step = 0
             self.solo_full_step = bool(solo_full_step)
+            self.solo_momentum = (
+                None if solo_momentum is None else float(solo_momentum)
+            )
+            self.momentum_warmup_rounds = max(0, int(momentum_warmup_rounds))
+            self.max_outer_rel = max(0.0, float(max_outer_rel))
+            self.outer_weight_decay = max(0.0, float(outer_weight_decay))
+            self.dynamic_balance = bool(dynamic_balance)
+            self.balance_max = max(1, int(balance_max))
+            self._cid_to_cluster: dict[str, str] = {}
+            self._cluster_step_s: dict[str, float] = {}
+            self._site_step_priors: dict[str, float] = (
+                self._load_step_priors(Path(throughput_registry))
+                if throughput_registry else {}
+            )
             self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
             self.keep_ephemeral = max(0, int(keep_ephemeral))
             self.persist_every = max(0, int(persist_every))
@@ -387,6 +429,9 @@ if HAS_FLWR:
                 # fetch from a client -- the architecture arrives via the init blob.
                 if self._has_global:
                     log(INFO, "resuming at merge round %d from durable state", self.merge_round)
+                    # Ensure the resumed global blob is published in blob_root in case
+                    # a previous process crashed between state.merge() and _publish_global().
+                    self._publish_global(self.merge_round)
                 else:
                     log(INFO, "cold start: the first cluster to connect will seed the global model")
                 return Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE)
@@ -451,10 +496,91 @@ if HAS_FLWR:
             config[proto.BLOB_URL] = self.blob_url
             if self._has_global:
                 config[proto.GLOBAL_BLOB] = proto.global_blob(self.run_id, self.merge_round)
+                self._attach_global_delta(config)
             else:
                 config[proto.NEED_INIT] = "1"
                 config[proto.INIT_BLOB] = proto.init_blob(self.run_id)
             return config
+
+        def _attach_global_delta(self, config: dict[str, Scalar]) -> None:
+            if self.blob_root is None or self.merge_round <= 0:
+                return
+            gdelta = proto.global_delta_blob(self.run_id, self.merge_round)
+            if (self.blob_root / gdelta).is_file():
+                config[proto.GLOBAL_DELTA_BLOB] = gdelta
+                config[proto.GLOBAL_DELTA_FROM] = self.merge_round - 1
+
+        @staticmethod
+        def _load_step_priors(path: Path) -> dict[str, float]:
+            """Parse PWW_TPUT_<SITE> and PWW_BATCH_<SITE> from site_throughput.env
+            into baseline 1-microbatch step times (seconds/step) keyed by lowercase site."""
+            if not path.is_file():
+                return {}
+            tput: dict[str, float] = {}
+            batch: dict[str, float] = {}
+            for raw in path.read_text(errors="replace").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.split("#", 1)[0].strip()
+                try:
+                    num = float(val)
+                except ValueError:
+                    continue
+                if key.startswith("PWW_TPUT_"):
+                    tput[key[len("PWW_TPUT_"):].lower()] = num
+                elif key.startswith("PWW_BATCH_"):
+                    batch[key[len("PWW_BATCH_"):].lower()] = num
+            priors: dict[str, float] = {}
+            for site, tp in tput.items():
+                if site in batch and tp > 0 and batch[site] > 0:
+                    priors[site] = batch[site] / tp
+            return priors
+
+        def _step_time_for_cid(self, cid: str) -> float | None:
+            cluster = self._cid_to_cluster.get(cid, cid)
+            if cluster in self._cluster_step_s:
+                return self._cluster_step_s[cluster]
+            low = cluster.lower()
+            if low in self._site_step_priors:
+                return self._site_step_priors[low]
+            # Prefix match for replica/job-suffixed cluster names (e.g. "gh200-a" -> "gh200")
+            for site, step_s in sorted(self._site_step_priors.items(), key=lambda kv: -len(kv[0])):
+                if "_" not in site and (low.startswith(site + "-") or low.startswith(site + "_")):
+                    return step_s
+            return None
+
+        def _dynamic_grad_accums(self, clients: list[ClientProxy], server_round: int) -> dict[str, int]:
+            """Compute per-client gradient_accumulation_steps for this round's live cohort."""
+            if not self.dynamic_balance or not clients:
+                return {}
+            if len(clients) == 1:
+                # Solo round: no barrier peer to match, keep accum=1.
+                return {clients[0].cid: 1}
+            known: dict[str, float] = {}
+            for c in clients:
+                st = self._step_time_for_cid(c.cid)
+                if st is not None and st > 0:
+                    known[c.cid] = st
+            if len(known) < 2:
+                return {c.cid: 1 for c in clients}
+            slowest = max(known.values())
+            plan: dict[str, int] = {}
+            parts: list[str] = []
+            for c in clients:
+                st = known.get(c.cid)
+                if st is None:
+                    acc = 1
+                else:
+                    acc = max(1, min(self.balance_max, int(round(slowest / st))))
+                plan[c.cid] = acc
+                name = self._cid_to_cluster.get(c.cid, c.cid)
+                parts.append(f"{name}={acc}x" + (f" ({st:.3f}s)" if st is not None else " (uncalibrated)"))
+            if any(a > 1 for a in plan.values()):
+                log(INFO, "Round %s dynamic grad_accum balance: %s", server_round, ", ".join(parts))
+            return plan
 
         def configure_fit(
             self, server_round: int, parameters: Parameters, client_manager: ClientManager
@@ -493,6 +619,12 @@ if HAS_FLWR:
                 if self.transport == proto.TRANSPORT_BLOB
                 else parameters
             )
+            accums = self._dynamic_grad_accums(clients, server_round)
+            if accums:
+                return [
+                    (client, FitIns(outgoing, {**config, proto.GRAD_ACCUM: accums[client.cid]}))
+                    for client in clients
+                ]
             return [(client, FitIns(outgoing, config)) for client in clients]
 
         def configure_evaluate(
@@ -524,6 +656,7 @@ if HAS_FLWR:
             if self.transport == proto.TRANSPORT_BLOB:
                 config[proto.BLOB_URL] = self.blob_url
                 config[proto.GLOBAL_BLOB] = proto.global_blob(self.run_id, self.merge_round)
+                self._attach_global_delta(config)
                 parameters = Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE)
 
             sample_size, minimum = self.num_evaluation_clients(
@@ -566,6 +699,7 @@ if HAS_FLWR:
             if failures:
                 self._log_failures(server_round, failures)
             if not results:
+                self._last_local_eval = None
                 log(WARNING,
                     "Round %s: no results (%d failure(s)); global model unchanged at "
                     "merge round %d", server_round, len(failures), self.merge_round)
@@ -597,6 +731,23 @@ if HAS_FLWR:
             if lrs:
                 self._lr_last = max(lrs)
                 self._lr_ref = max(self._lr_ref, self._lr_last)
+
+            # Observe per-cluster un-accumulated step time for dynamic_balance.
+            for proxy, res in results:
+                cluster = str(res.metrics.get(proto.CLUSTER, "") or "")
+                cid = getattr(proxy, "cid", None)
+                if cid and cluster:
+                    self._cid_to_cluster[cid] = cluster
+                key = cluster or (cid or "")
+                steps = int(res.metrics.get(proto.STEPS, 0) or 0)
+                secs = float(res.metrics.get("seconds", 0.0) or 0.0)
+                acc = max(1, int(res.metrics.get(proto.GRAD_ACCUM, 1) or 1))
+                if key and steps > 0 and secs > 0 and math.isfinite(secs):
+                    base_step_s = (secs / steps) / acc
+                    prev = self._cluster_step_s.get(key)
+                    self._cluster_step_s[key] = (
+                        base_step_s if prev is None else 0.5 * prev + 0.5 * base_step_s
+                    )
 
             scored = []
             for _, res in results:
@@ -1065,33 +1216,55 @@ if HAS_FLWR:
                     server_round, self.state.round)
                 return self._current_parameters(), metrics
 
-            # The single-contributor rule of the inline path (see aggregate_fit's inline
-            # branch for the reasoning): with one update there is nothing to average, so
-            # the outer step uses eta = 1.0. Momentum is left alone, as it is there.
-            solo = len(contributions) == 1 and self.solo_full_step
+            # Determine solo status from FRESH contributions only (matching base_round),
+            # so 1 fresh + 1 stale contributor is treated as a solo step.
+            fresh_candidates = [
+                item for item in contributions if item.base_round == self.state.round
+            ]
+            solo = len(fresh_candidates) == 1 and self.solo_full_step
             eta = 1.0 if solo else self.server_learning_rate
+            beta = self.server_momentum
+            if solo and self.solo_momentum is not None:
+                beta = self.solo_momentum
+            if self.merge_round < self.momentum_warmup_rounds:
+                beta = 0.0
             if solo:
                 log(INFO,
-                    "Round %s: single contributor (%s), so applying the outer step at "
-                    "eta=1.0 instead of %.2f",
-                    server_round, contributions[0].cluster, self.server_learning_rate)
+                    "Round %s: single fresh contributor (%s), applying outer step at "
+                    "eta=1.0, beta=%.2f (configured eta=%.2f, beta=%.2f)",
+                    server_round, fresh_candidates[0].cluster, beta,
+                    self.server_learning_rate, self.server_momentum)
+            elif self.merge_round < self.momentum_warmup_rounds:
+                log(INFO,
+                    "Round %s: outer momentum warmup (%d/%d), applying beta=0.0 instead "
+                    "of %.2f",
+                    server_round, self.merge_round + 1, self.momentum_warmup_rounds,
+                    self.server_momentum)
+
+            step_inc = max((item.steps for item in fresh_candidates), default=0)
+            outer_wd_factor = 0.0
+            if self.outer_weight_decay > 0.0 and step_inc > 0 and self._lr_last > 0.0:
+                outer_wd_factor = min(0.25, self.outer_weight_decay * step_inc * self._lr_last)
 
             try:
                 new_round = self.state.merge(
                     contributions,
                     server_learning_rate=eta,
-                    server_momentum=self.server_momentum,
+                    server_momentum=beta,
+                    max_outer_rel=self.max_outer_rel,
+                    outer_wd_factor=outer_wd_factor,
                 )
-            except StaleContribution as exc:
+            except (StaleContribution, NonFiniteContribution) as exc:
                 log(WARNING, "Round %s: %s", server_round, exc)
                 return self._current_parameters(), metrics
 
-            self._merged_clusters = [item.cluster for item in contributions]
+            merged_clusters = list(self.state.last_merged_clusters)
+            self._merged_clusters = merged_clusters
             self._publish_global(new_round)
             self._prune(new_round)
             metrics = dict(metrics)
             metrics["merge_round"] = new_round
-            metrics["clusters_merged"] = len(contributions)
+            metrics["clusters_merged"] = len(merged_clusters)
             return self._current_parameters(), metrics
 
         def _seed_from_results(self, results) -> bool:
@@ -1111,33 +1284,34 @@ if HAS_FLWR:
                 "no cluster seeded the global model this round; nothing to merge into")
             return False
 
-        def _publish_global(self, round_index: int) -> None:
-            """Expose the current global model under this round's blob name.
-
-            Hard-linked rather than copied: the file is up to 280 GiB at 70B, and the
-            blob store lives on the same volume as the state directory precisely so
-            this is free. A copy would double both the disk use and the round's
-            wall-clock time.
-            """
-            name = proto.global_blob(self.run_id, round_index)
-            target = self.blob_root / name
+        def _link_or_copy(self, source: Path, target: Path, name: str) -> None:
             if target.exists():
                 return
-            source = self.state.global_path
             try:
                 import os
 
                 os.link(source, target)
             except OSError:
-                # Different filesystem, or a system without hard links. Correct but
-                # expensive, so say so.
                 import shutil
 
                 log(WARNING,
-                    "could not hard-link the global model into the blob store; "
-                    "copying %s instead. Put --state-dir and --blob-root on the same "
-                    "filesystem to avoid this.", name)
+                    "could not hard-link %s into the blob store; copying instead. "
+                    "Put --state-dir and --blob-root on the same filesystem to avoid this.",
+                    name)
                 shutil.copyfile(source, target)
+
+        def _publish_global(self, round_index: int) -> None:
+            """Expose the current global model (and optional int8 global delta) under
+            this round's blob name(s), hard-linked rather than copied."""
+            name = proto.global_blob(self.run_id, round_index)
+            self._link_or_copy(self.state.publish_path, self.blob_root / name, name)
+            if (
+                round_index > 0
+                and self.state.global_delta_wire
+                and self.state.global_delta_path.is_file()
+            ):
+                dname = proto.global_delta_blob(self.run_id, round_index)
+                self._link_or_copy(self.state.global_delta_path, self.blob_root / dname, dname)
 
         def _prune(self, current_round: int) -> None:
             """Drop blobs from finished rounds.
@@ -1147,15 +1321,19 @@ if HAS_FLWR:
             globals so a cluster that was mid-download when the round advanced can
             still finish it.
             """
-            keep = {
-                proto.global_blob(self.run_id, current_round - offset)
-                for offset in range(self.keep_rounds + 1)
-                if current_round - offset >= 0
-            }
-            keep.add(proto.init_blob(self.run_id))
+            keep: set[str] = {proto.init_blob(self.run_id)}
+            for offset in range(self.keep_rounds + 1):
+                r = current_round - offset
+                if r >= 0:
+                    keep.add(proto.global_blob(self.run_id, r))
+                if r > 0:
+                    keep.add(proto.global_delta_blob(self.run_id, r))
+            prefix = f"{self.run_id}-"
             removed = 0
             for entry in self.blob_root.iterdir():
                 if not entry.is_file() or entry.name.startswith("."):
+                    continue
+                if not entry.name.startswith(prefix):
                     continue
                 if entry.name in keep:
                     continue
@@ -1313,27 +1491,64 @@ if HAS_FLWR:
             # and the drift metric are the intended guards for that.
             solo = len(usable) == 1 and self.solo_full_step
             eta = 1.0 if solo else self.server_learning_rate
+            beta = self.server_momentum
+            if solo and self.solo_momentum is not None:
+                beta = self.solo_momentum
+            if self.merge_round < self.momentum_warmup_rounds:
+                beta = 0.0
             if solo:
                 log(INFO,
-                    "Round %s: single contributor (%s), so applying the outer step at "
-                    "eta=1.0 instead of %.2f -- with nothing to average, damping would "
-                    "discard %.0f%% of this round for no benefit",
+                    "Round %s: single contributor (%s), applying outer step at "
+                    "eta=1.0, beta=%.2f (configured eta=%.2f, beta=%.2f)",
                     server_round,
                     usable[0][1].metrics.get(proto.CLUSTER, "?"),
+                    beta,
                     self.server_learning_rate,
-                    100.0 * (1.0 - self.server_learning_rate))
+                    self.server_momentum)
+            elif self.merge_round < self.momentum_warmup_rounds:
+                log(INFO,
+                    "Round %s: outer momentum warmup (%d/%d), applying beta=0.0 instead "
+                    "of %.2f",
+                    server_round, self.merge_round + 1, self.momentum_warmup_rounds,
+                    self.server_momentum)
 
             # Kept for the pure-average evaluate rounds (see __init__): this is the
             # theta_bar of the gauge's definition, before the outer step touches it.
             self._last_fedavg = fedavg_result
 
             pseudo_gradient = [w - w_avg for w, w_avg in zip(w_t, fedavg_result)]
+            if self.max_outer_rel > 0.0:
+                clipped = 0
+                for idx, (w, pg) in enumerate(zip(w_t, pseudo_gradient)):
+                    w_norm = float(np.linalg.norm(w))
+                    pg_norm = float(np.linalg.norm(pg))
+                    if w_norm > 0.0 and pg_norm > self.max_outer_rel * w_norm:
+                        pseudo_gradient[idx] = pg * ((self.max_outer_rel * w_norm) / pg_norm)
+                        clipped += 1
+                if clipped:
+                    log(WARNING,
+                        "Round %s: clipped %d/%d tensor(s) whose outer delta norm "
+                        "exceeded max_outer_rel=%.3g * ||w||",
+                        server_round, clipped, len(pseudo_gradient), self.max_outer_rel)
+
             v_next = [w - eta * pg for w, pg in zip(w_t, pseudo_gradient)]
-            v_prev: NDArrays = w_t if self.v_vector is None else self.v_vector
-            w_next = [
-                vn + self.server_momentum * (vn - vp)
-                for vn, vp in zip(v_next, v_prev)
-            ]
+            if beta == 0.0:
+                w_next = [vn.copy() for vn in v_next]
+            else:
+                v_prev: NDArrays = w_t if self.v_vector is None else self.v_vector
+                w_next = [
+                    vn + beta * (vn - vp)
+                    for vn, vp in zip(v_next, v_prev)
+                ]
+
+            steps_taken = [int(res.metrics.get(proto.STEPS, 0)) for _, res in usable]
+            step_increment = max(steps_taken, default=0)
+            if self.outer_weight_decay > 0.0 and step_increment > 0 and self._lr_last > 0.0:
+                wd_scale = 1.0 - min(0.25, self.outer_weight_decay * step_increment * self._lr_last)
+                for idx in range(len(w_next)):
+                    if w_next[idx].ndim >= 2:
+                        w_next[idx] = w_next[idx] * wd_scale
+                        v_next[idx] = v_next[idx] * wd_scale
 
             previous = (self.v_vector, self._global_fp32, self._inline_round,
                         self._inline_global_step, self.initial_parameters)
@@ -1358,8 +1573,6 @@ if HAS_FLWR:
             # since the global model absorbed the fast site's work.
             #
             # With identical H this is exactly H, unchanged.
-            steps_taken = [int(res.metrics.get(proto.STEPS, 0)) for _, res in usable]
-            step_increment = max(steps_taken, default=0)
             if step_increment > 0:
                 self._inline_global_step += step_increment
 

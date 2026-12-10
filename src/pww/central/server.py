@@ -37,6 +37,7 @@ from pathlib import Path
 from ..config import apply_config_file
 from ..logging_utils import get_logger, setup_logging
 from ..wandb_utils import STEP_METRIC, MonotonicStep, bind_axes
+from ..tracker import TRACKERS, init_tracker, resolve_tracker
 from .. import fedproto as proto
 
 logger = get_logger("pww.central.server")
@@ -114,22 +115,39 @@ def build_parser() -> argparse.ArgumentParser:
              "a weight exchange, so minutes, not seconds.",
     )
 
-    g = parser.add_argument_group("wandb logging")
+    g = parser.add_argument_group("experiment tracking (wandb / trackio)")
+    g.add_argument(
+        "--tracker", type=str, default=None, choices=TRACKERS,
+        help="Experiment tracker backend: wandb, trackio, both, or none "
+             "(defaults to PWW_TRACKER env var, or wandb if --enable-wandb is passed).",
+    )
     g.add_argument(
         "--enable-wandb", "--wandb", action="store_true", default=False,
         help="Enable Weights & Biases logging for the central aggregator",
     )
     g.add_argument(
-        "--wandb-project", type=str, default=None,
-        help="WandB project name (defaults to WANDB_PROJECT env or 'pww-diloco')",
+        "--enable-trackio", "--trackio", action="store_true", default=False,
+        help="Enable Hugging Face Trackio logging (local SQLite, HF Space, or self-hosted server)",
+    )
+    g.add_argument(
+        "--trackio-space-id", type=str, default=None,
+        help="Optional Hugging Face Space ID for Trackio sync (or TRACKIO_SPACE_ID env)",
+    )
+    g.add_argument(
+        "--trackio-server-url", type=str, default=None,
+        help="Optional self-hosted Trackio server URL (or TRACKIO_SERVER_URL env)",
+    )
+    g.add_argument(
+        "--wandb-project", "--project", type=str, default=None,
+        help="Tracker project name (defaults to TRACKIO_PROJECT/WANDB_PROJECT or 'pww-diloco')",
     )
     g.add_argument(
         "--wandb-entity", type=str, default=None,
         help="WandB team or entity name",
     )
     g.add_argument(
-        "--wandb-run-name", type=str, default=None,
-        help="WandB run name (defaults to WANDB_RUN_NAME env or 'central-aggregator')",
+        "--wandb-run-name", "--run-name", type=str, default=None,
+        help="Tracker run name (defaults to TRACKIO_RUN_NAME/WANDB_RUN_NAME or 'central-aggregator')",
     )
 
     g = parser.add_argument_group("transport")
@@ -158,6 +176,14 @@ def build_parser() -> argparse.ArgumentParser:
              "rounds.",
     )
     g.add_argument(
+        "--global-wire-dtype", type=str, default="bfloat16",
+        choices=["float32", "bfloat16", "int8_delta"],
+        help="Wire format published to the blob store for clients to download. "
+             "bfloat16 halves WAN downlink vs float32; int8_delta also publishes an "
+             "int8-quantized round delta (~4x smaller than fp32) for clients holding "
+             "the previous global weights, with automatic bfloat16 fallback for joiners.",
+    )
+    g.add_argument(
         "--run-id", type=str, default="pww",
         help="Names this run's blobs so two runs can share a blob store",
     )
@@ -176,6 +202,49 @@ def build_parser() -> argparse.ArgumentParser:
              "cluster can move the global model",
     )
     parser.set_defaults(solo_full_step=True)
+    g.add_argument(
+        "--solo-momentum", type=float, default=0.0,
+        help="Outer momentum (beta) on solo rounds when solo-full-step is active. "
+             "0.0 (default) adopts the solo cluster's trained weights directly without "
+             "Nesterov overshoot (avoids 1.9x round-1 overshoot and 10x gain on top of "
+             "inner AdamW momentum). Set to e.g. 0.9 to restore legacy solo Nesterov.",
+    )
+    g.add_argument(
+        "--momentum-warmup-rounds", type=int, default=0,
+        help="Run the first N merges with outer beta=0 (plain FedAvg while populating "
+             "the momentum buffer), avoiding Nesterov extrapolation across basins from "
+             "random initialization. 0 disables.",
+    )
+    g.add_argument(
+        "--max-outer-rel", type=float, default=0.0,
+        help="Per-tensor relative outer pseudo-gradient clip: rescale any tensor whose "
+             "averaged delta exceeds max_outer_rel * ||w|| before applying FedMom. "
+             "0.0 disables (recommended 0.5 for LLM pre-training stability).",
+    )
+    g.add_argument(
+        "--outer-weight-decay", type=float, default=0.0,
+        help="Decoupled outer weight decay coefficient (lambda). Applied once per outer "
+             "round as (1 - lambda * H * lr) to >=2D tensors on both (v_next, w_next) "
+             "after Nesterov so outer momentum never compounds inner AdamW weight decay "
+             "by eta/(1-beta) (7x-10x) and 1D RMSNorm weights are never decayed. Pair "
+             "with optimizer.weight_decay=0.0 on the clients. 0.0 disables.",
+    )
+    g.add_argument(
+        "--dynamic-balance", action=argparse.BooleanOptionalAction, default=False,
+        help="Dynamically assign per-cluster gradient_accumulation_steps every round "
+             "based on live measured step times (seeded from --throughput-registry) so "
+             "heterogeneous sites finish inner phases together and adapt automatically "
+             "when sites join or leave mid-run.",
+    )
+    g.add_argument(
+        "--balance-max", type=int, default=8,
+        help="Upper bound on per-site gradient accumulation assigned by --dynamic-balance.",
+    )
+    g.add_argument(
+        "--throughput-registry", type=str, default=None,
+        help="Optional path to site_throughput.env used as cold-start step-time priors "
+             "for --dynamic-balance (defaults to configs/site_throughput.env when present).",
+    )
 
     g = parser.add_argument_group("QSR + Jensen dispersion control")
     g.add_argument(
@@ -269,6 +338,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def build_metric_aggregators(
     enable_wandb: bool = False,
+    enable_trackio: bool = False,
+    tracker: str | None = None,
+    trackio_space_id: str | None = None,
+    trackio_server_url: str | None = None,
     wandb_project: str | None = None,
     wandb_entity: str | None = None,
     wandb_run_name: str | None = None,
@@ -304,24 +377,19 @@ def build_metric_aggregators(
 
     wandb_run = None
     wandb_step = MonotonicStep()
-    if enable_wandb:
-        try:
-            import os
-            import wandb
-            project = wandb_project or os.getenv("WANDB_PROJECT", "pww-diloco")
-            entity = wandb_entity or os.getenv("WANDB_ENTITY", None)
-            name = wandb_run_name or os.getenv("WANDB_RUN_NAME", "central-aggregator")
-            wandb_run = wandb.init(
-                project=project,
-                entity=entity,
-                name=name,
-                config=config_dict or {},
-            )
-            bind_axes(wandb)
-            logger.info("WandB logging enabled for central aggregator (%s/%s)", project, name)
-        except Exception as exc:
-            logger.warning("Failed to initialize WandB for central aggregator: %s", exc)
-            wandb_run = None
+    backend = resolve_tracker(
+        tracker, enable_wandb=enable_wandb, enable_trackio=enable_trackio,
+    )
+    if backend != "none":
+        wandb_run = init_tracker(
+            backend=backend,
+            project=wandb_project,
+            entity=wandb_entity,
+            name=wandb_run_name,
+            config=config_dict or {},
+            space_id=trackio_space_id,
+            server_url=trackio_server_url,
+        )
 
     if wandb_run is not None:
         # Handed to the strategy through `control`, so the Jensen controller can put
@@ -792,7 +860,13 @@ def main() -> None:
                             ", ".join(moved))
 
         dtypes = {"float32": torch.float32, "bfloat16": torch.bfloat16}
-        state = GlobalState(args.state_dir, storage_dtype=dtypes[args.storage_dtype])
+        wire_is_int8_delta = args.global_wire_dtype == "int8_delta"
+        state = GlobalState(
+            args.state_dir,
+            storage_dtype=dtypes[args.storage_dtype],
+            wire_dtype=torch.bfloat16 if wire_is_int8_delta else dtypes[args.global_wire_dtype],
+            global_delta_wire=wire_is_int8_delta,
+        )
 
     if args.transport == proto.TRANSPORT_BLOB:
         missing = [
@@ -878,6 +952,10 @@ def main() -> None:
     control: dict = {}
     aggregate_fit_metrics, aggregate_eval_metrics = build_metric_aggregators(
         enable_wandb=args.enable_wandb,
+        enable_trackio=args.enable_trackio,
+        tracker=args.tracker,
+        trackio_space_id=args.trackio_space_id,
+        trackio_server_url=args.trackio_server_url,
         wandb_project=args.wandb_project,
         wandb_entity=args.wandb_entity,
         wandb_run_name=args.wandb_run_name,
@@ -924,6 +1002,19 @@ def main() -> None:
         persist_every=args.persist_every,
         keep_persistent=args.keep_persistent,
         solo_full_step=args.solo_full_step,
+        solo_momentum=args.solo_momentum,
+        momentum_warmup_rounds=args.momentum_warmup_rounds,
+        max_outer_rel=args.max_outer_rel,
+        outer_weight_decay=args.outer_weight_decay,
+        dynamic_balance=args.dynamic_balance,
+        balance_max=args.balance_max,
+        throughput_registry=(
+            args.throughput_registry
+            or (
+                str(Path(__file__).resolve().parents[3] / "configs" / "site_throughput.env")
+                if args.dynamic_balance else None
+            )
+        ),
         qsr_h0=args.qsr_h0,
         qsr_max=args.qsr_max,
         qsr_warmup_steps=args.qsr_warmup_steps,

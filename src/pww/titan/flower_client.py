@@ -51,6 +51,7 @@ from torch.distributed.tensor import DTensor
 from .. import fedproto as proto
 from ..delta import BlobClient, stream_apply_global, stream_gather_delta, stream_write_full
 from ..logging_utils import get_logger
+from ..tensorio import apply_delta_file
 from .params import (
     ParameterCodec,
     as_plain_tensor,
@@ -107,6 +108,7 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
         self._blob: BlobClient | None = None
         self._blob_url = ""
         self._cached_global = ""
+        self._cached_round = -1
         self._marks_pending = False
         self.done = False
         if self.codec is not None:
@@ -243,6 +245,13 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
             self.federated.inner_steps = requested
         return requested
 
+    def _apply_grad_accum(self, config: dict) -> int:
+        """Adopt the server's per-round grad_accum under --dynamic-balance (-1 = unchanged)."""
+        requested = int(config.get(proto.GRAD_ACCUM, -1) or -1)
+        if requested > 0:
+            self.federated.set_grad_accum(requested)
+        return requested
+
     def _local_endpoint_eval(self, config: dict, metrics: dict) -> None:
         """Score this cluster's own endpoint for the Jensen gauge, when asked.
 
@@ -326,17 +335,69 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
 
     # --- blob transport ----------------------------------------------------
 
+    def _blob_delta_dtype(self) -> torch.dtype | str:
+        name = (self.wire_dtype or "bfloat16").lower()
+        if name in ("int8", "sparseloco"):
+            return name
+        if name == "float16":
+            return torch.float16
+        if name == "float32":
+            return torch.float32
+        return torch.bfloat16
+
     def _fetch_global(self, config: dict) -> Path:
-        """Download the round's global weights, or reuse the copy already on disk."""
+        """Download the round's global weights, preferring an int8 global delta when
+        we already have the preceding global round cached locally."""
         name = str(config.get(proto.GLOBAL_BLOB, ""))
         if not name:
             raise RuntimeError("blob transport round carried no global blob name")
-        target = self._staging_dir() / name
+        target_round = int(config.get(proto.ROUND, -1))
+        staging = self._staging_dir()
+        target = staging / name
         if name == self._cached_global and target.is_file():
             logger.info("reusing %s already staged at %s", name, target)
             return target
+
+        delta_name = str(config.get(proto.GLOBAL_DELTA_BLOB, ""))
+        delta_from = int(config.get(proto.GLOBAL_DELTA_FROM, -1))
+        prev_path = staging / self._cached_global if self._cached_global else None
+        if (
+            delta_name
+            and delta_from >= 0
+            and delta_from == self._cached_round
+            and prev_path is not None
+            and prev_path.is_file()
+        ):
+            delta_target = staging / delta_name
+            try:
+                self._client_for(config).get(delta_name, delta_target)
+                apply_delta_file(
+                    prev_path, delta_target, target,
+                    dtype=torch.bfloat16, meta={"round": target_round, "kind": "global"},
+                )
+                delta_target.unlink(missing_ok=True)
+                # Drop superseded cached global so staging stays bounded to 1 file.
+                if prev_path != target:
+                    prev_path.unlink(missing_ok=True)
+                self._cached_global = name
+                self._cached_round = target_round
+                logger.info(
+                    "reconstructed %s locally from round %d + %s",
+                    name, delta_from, delta_name,
+                )
+                return target
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "global delta %s failed (%s); falling back to full %s",
+                    delta_name, exc, name,
+                )
+                delta_target.unlink(missing_ok=True)
+
         self._client_for(config).get(name, target)
+        if prev_path is not None and prev_path != target:
+            prev_path.unlink(missing_ok=True)
         self._cached_global = name
+        self._cached_round = target_round
         return target
 
     def _fit_blob(self, config: dict) -> tuple:
@@ -345,6 +406,7 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
         staging = self._staging_dir()
 
         inner_steps = self._apply_round_length(config)
+        grad_accum = self._apply_grad_accum(config)
         local_eval = self._wants_local_eval(config)
         if str(config.get(proto.NEED_INIT, "")) == "1":
             # Cold start: this cluster's freshly initialised weights become the global
@@ -354,30 +416,39 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
             reference = staging / init_name
             self._broadcast(CMD_FIT, reference=str(reference), write_full=True,
                             global_step=self._global_step_for(config),
-                            inner_steps=inner_steps, local_eval=local_eval)
+                            inner_steps=inner_steps, local_eval=local_eval,
+                            grad_accum=grad_accum)
             stream_write_full(
                 self.trainer.model_parts, reference,
                 meta={"cluster": self.cluster_id, "round": base_round},
             )
             self._client_for(config).put(init_name, reference)
+            self._cached_global = init_name
+            self._cached_round = base_round
             seeded = True
             logger.info("seeded the global model from this cluster's initial weights")
         else:
             reference = self._fetch_global(config)
             self._broadcast(CMD_FIT, reference=str(reference),
                             global_step=self._global_step_for(config),
-                            inner_steps=inner_steps, local_eval=local_eval)
+                            inner_steps=inner_steps, local_eval=local_eval,
+                            grad_accum=grad_accum)
             stream_apply_global(self.trainer.model_parts, reference)
+            self.federated.decay_inner_momentum()
             seeded = False
 
         result = self.federated.run_inner_phase()
 
         delta_name = proto.delta_blob(run_id, base_round, self.cluster_id)
         delta_path = staging / delta_name
+        delta_dtype = self._blob_delta_dtype()
+        ef_path = staging / f"{run_id}-ef-{self.cluster_id}.pww" if delta_dtype == "sparseloco" else None
         _, drift = stream_gather_delta(
             self.trainer.model_parts, reference, delta_path,
             base_round=base_round, cluster=self.cluster_id,
             tokens=int(result["tokens"]),
+            dtype=delta_dtype,
+            ef_path=ef_path,
         )
 
         metrics = self._round_metrics(result, drift, base_round)
@@ -389,12 +460,12 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
         if result["exhausted"]:
             self.done = True
 
-        if result["steps"] == 0:
-            # Honest zero. Uploading a delta of all zeros would waste a full transfer
-            # to say nothing, and the server weights by tokens anyway.
+        if result["steps"] == 0 or not math.isfinite(float(result.get("loss", 0.0))):
+            # Honest zero (DARL exhausted) or diverged phase (loss NaN/Inf, leases already
+            # released by trainer.py). Do not upload a poisoned or empty delta blob.
             logger.warning(
-                "round trained 0 steps (exhausted=%s); reporting 0 tokens and not "
-                "uploading a delta", result["exhausted"],
+                "round trained %d steps (exhausted=%s, loss=%s); reporting 0 tokens and not "
+                "uploading a delta", result["steps"], result["exhausted"], result.get("loss"),
             )
             delta_path.unlink(missing_ok=True)
             return [], 0, metrics
@@ -413,12 +484,15 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
     def _fit_inline(self, parameters: list, config: dict) -> tuple:
         self._check_transport_ceiling()
         inner_steps = self._apply_round_length(config)
+        grad_accum = self._apply_grad_accum(config)
         local_eval = self._wants_local_eval(config)
         self._broadcast(CMD_FIT, has_parameters=bool(parameters),
                         global_step=self._global_step_for(config),
-                        inner_steps=inner_steps, local_eval=local_eval)
+                        inner_steps=inner_steps, local_eval=local_eval,
+                        grad_accum=grad_accum)
         if parameters:
             self.set_parameters(parameters)
+            self.federated.decay_inner_momentum()
 
         result = self.federated.run_inner_phase()
         local = gather_full_state(self.trainer.model_parts)
@@ -487,6 +561,7 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
             proto.BASE_ROUND: int(base_round),
             proto.SEQ_LEN: int(self.federated.job_config.training.seq_len),
             proto.DP_DEGREE: int(self.federated.dp_degree()),
+            proto.GRAD_ACCUM: int(self.federated._accum_steps()),
             "tokens_per_s": float(result["tokens_per_s"]),
             "blocks_committed": int(result["blocks_committed"]),
             "seconds": float(result["seconds"]),
@@ -547,6 +622,7 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
         global_step: int = -1,
         inner_steps: int = -1,
         local_eval: bool = False,
+        grad_accum: int = -1,
     ) -> None:
         """Tell the other ranks which collectives to enter, and over which file.
 
@@ -574,7 +650,7 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
         if dist.is_initialized() and dist.get_world_size() > 1:
             dist.broadcast_object_list(
                 [(command, has_parameters, gather_only, reference, write_full,
-                  global_step, inner_steps, local_eval)],
+                  global_step, inner_steps, local_eval, grad_accum)],
                 src=0, group=self._control_group,
             )
 
@@ -601,7 +677,7 @@ def broadcast_stop(control_group: Any | None = None) -> None:
     """
     if dist.is_initialized() and dist.get_world_size() > 1:
         dist.broadcast_object_list(
-            [(CMD_STOP, False, False, "", False, -1, -1, False)],
+            [(CMD_STOP, False, False, "", False, -1, -1, False, -1)],
             src=0, group=control_group,
         )
 
@@ -624,7 +700,7 @@ def run_worker_loop(
         # 300s watchdog SIGABRTed the fast site mid-run. See _broadcast.
         dist.broadcast_object_list(box, src=0, group=control_group)
         (command, has_parameters, gather_only, reference, write_full,
-         global_step, inner_steps, local_eval) = box[0]
+         global_step, inner_steps, local_eval, grad_accum) = box[0]
 
         # Every rank owns an LR scheduler, so every rank has to be moved -- aligning only
         # rank 0 would leave the shards optimising at different learning rates within a
@@ -635,6 +711,8 @@ def run_worker_loop(
         # the server's per-round H or the phase ends in a mismatched collective.
         if inner_steps > 0:
             federated.inner_steps = inner_steps
+        if grad_accum > 0:
+            federated.set_grad_accum(grad_accum)
 
         if command == CMD_STOP:
             return
@@ -650,6 +728,7 @@ def run_worker_loop(
                     )
                 else:
                     stream_apply_global(federated.trainer.model_parts, reference)
+                    federated.decay_inner_momentum()
                 federated.run_inner_phase()
                 stream_gather_delta(
                     federated.trainer.model_parts, reference, "",
@@ -658,6 +737,7 @@ def run_worker_loop(
             else:
                 if has_parameters:
                     scatter_full_state(federated.trainer.model_parts, {})
+                    federated.decay_inner_momentum()
                 federated.run_inner_phase()
                 gather_full_state(federated.trainer.model_parts)
             # The Jensen-gauge endpoint validation, mirroring rank 0's

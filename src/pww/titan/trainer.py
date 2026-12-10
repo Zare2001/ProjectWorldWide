@@ -57,6 +57,8 @@ class FederatedTrainer:
         self._data_iterator = None
         self._started = False
         self.rounds_done = 0
+        self._rejoin_steps_remaining = 0
+        self._rejoin_warmup_total = 0
 
         # Patched in so loss survives train_step, which logs and returns None.
         self._loss_sum = 0.0
@@ -238,6 +240,22 @@ class FederatedTrainer:
         exhausted = False
         started = time.monotonic()
 
+        rejoin_steps = int(
+            getattr(getattr(self.job_config, "flower", None), "rejoin_warmup_steps", 0) or 0
+        )
+        if (
+            rejoin_steps > 0
+            and trainer.step > 0
+            and self._rejoin_steps_remaining == 0
+            and not self._has_optimizer_state()
+        ):
+            self._rejoin_steps_remaining = rejoin_steps
+            self._rejoin_warmup_total = rejoin_steps
+            logger.info(
+                "cold optimizer state at global_step=%d; applying %d-step local rejoin LR ramp",
+                trainer.step, rejoin_steps,
+            )
+
         for _ in range(self.inner_steps):
             if trainer.step >= self.job_config.training.steps:
                 logger.info(
@@ -250,15 +268,25 @@ class FederatedTrainer:
             trainer.gc_handler.run(trainer.step)
             self._step_sum = 0.0
             self._step_count = 0
+            saved_lrs: list[tuple[dict[str, Any], float]] | None = None
+            if self._rejoin_steps_remaining > 0:
+                step_idx = self._rejoin_warmup_total - self._rejoin_steps_remaining + 1
+                scale = step_idx / float(max(1, self._rejoin_warmup_total))
+                saved_lrs = self._scale_optimizer_lrs(scale)
             try:
                 trainer.train_step(self._data_iterator)
             except DataloaderExhaustedError:
                 # DARL has no more blocks for this cluster and no further epoch is
                 # configured. The step was not executed, so undo its number.
+                if saved_lrs is not None:
+                    for group, orig_lr in saved_lrs:
+                        group["lr"] = orig_lr
                 trainer.step -= 1
                 exhausted = True
                 logger.info("dataloader exhausted at step %d", trainer.step)
                 break
+            if self._rejoin_steps_remaining > 0:
+                self._rejoin_steps_remaining -= 1
             steps_done += 1
             self._log_step(trainer.step, steps_done)
 
@@ -426,6 +454,72 @@ class FederatedTrainer:
             logger.info("step %d  loss %.4f%s", step, loss,
                         f"  lr {lr:.3e}" if lr is not None else "")
 
+    def _iter_optimizers(self) -> list[Any]:
+        opts = getattr(self.trainer, "optimizers", None)
+        if opts is None:
+            return []
+        inner = getattr(opts, "optimizers", None)
+        if inner is not None:
+            return list(inner)
+        if hasattr(opts, "state") and hasattr(opts, "param_groups"):
+            return [opts]
+        return []
+
+    def _has_optimizer_state(self) -> bool:
+        for opt in self._iter_optimizers():
+            if getattr(opt, "state", None):
+                return True
+        return False
+
+    def _scale_optimizer_lrs(self, scale: float) -> list[tuple[dict[str, Any], float]]:
+        saved: list[tuple[dict[str, Any], float]] = []
+        for opt in self._iter_optimizers():
+            for group in getattr(opt, "param_groups", ()):
+                orig = float(group["lr"])
+                saved.append((group, orig))
+                group["lr"] = orig * scale
+        return saved
+
+    def decay_inner_momentum(self, factor: float | None = None) -> int:
+        """Scale AdamW's first moment (`exp_avg`) by `factor` while preserving `exp_avg_sq`.
+
+        Called after applying new global weights at an outer boundary so stale inner
+        momentum from the pre-merge trajectory does not fight the post-merge direction,
+        while keeping the second-moment preconditioner (`exp_avg_sq`) intact.
+        """
+        if factor is None:
+            factor = float(
+                getattr(
+                    getattr(self.job_config, "flower", None),
+                    "inner_momentum_decay",
+                    1.0,
+                )
+            )
+        if factor >= 1.0:
+            return 0
+        if factor < 0.0:
+            raise ValueError(f"inner_momentum_decay must be in [0.0, 1.0], got {factor!r}")
+        decayed = 0
+        with torch.no_grad():
+            for opt in self._iter_optimizers():
+                for pstate in getattr(opt, "state", {}).values():
+                    exp_avg = pstate.get("exp_avg") if isinstance(pstate, dict) else None
+                    if exp_avg is None:
+                        continue
+                    local = exp_avg.to_local() if hasattr(exp_avg, "to_local") else exp_avg
+                    if factor == 0.0:
+                        local.zero_()
+                    else:
+                        local.mul_(factor)
+                    decayed += 1
+        if decayed:
+            logger.info(
+                "decayed inner AdamW exp_avg by %.3g across %d parameter tensor(s) "
+                "(exp_avg_sq preserved)",
+                factor, decayed,
+            )
+        return decayed
+
     def _accum_steps(self) -> int:
         """torchtitan's microbatches-per-optimiser-step, or 1 if it is not set.
 
@@ -434,6 +528,27 @@ class FederatedTrainer:
         and a stale copy would reintroduce exactly the scaling error it exists to undo.
         """
         return max(1, int(getattr(self.trainer, "gradient_accumulation_steps", 1) or 1))
+
+    def set_grad_accum(self, accum: int) -> int:
+        """Update gradient accumulation dynamically for the next inner phase.
+
+        Updates both `trainer.gradient_accumulation_steps` and torchtitan's
+        `RescaleAccumulatedLoss.accumulation_steps` so microbatch loss scaling stays
+        exact. Collective-free; must be called identically on every rank.
+        """
+        new_accum = max(1, int(accum))
+        old_accum = self._accum_steps()
+        if new_accum == old_accum:
+            return old_accum
+        self.trainer.gradient_accumulation_steps = new_accum
+        loss_fn = getattr(self.trainer, "loss_fn", None)
+        if loss_fn is not None and hasattr(loss_fn, "accumulation_steps"):
+            loss_fn.accumulation_steps = new_accum
+        logger.info(
+            "server set this round's gradient_accumulation_steps to %d (was %d)",
+            new_accum, old_accum,
+        )
+        return new_accum
 
     def _current_lr(self) -> float | None:
         try:

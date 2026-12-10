@@ -116,6 +116,67 @@ def _commit_darl_on_checkpoint(trainer) -> None:
     checkpointer.save = _save_then_commit
 
 
+def _apply_exclude_1d_weight_decay(trainer) -> int:
+    """Split 1D parameters (RMSNorm scales / biases) into a weight_decay=0.0 group.
+
+    torchtitan's stock `build_optimizers` puts every parameter into one AdamW group
+    with `weight_decay = 0.1`, decaying 1D RMSNorm scales alongside 2D matrices.
+    Splitting before step 0 keeps upstream torchtitan unmodified and mirrors the
+    scheduler's `base_lrs`/`lr_lambdas` entries onto the new group so LR schedules
+    track both groups identically.
+    """
+    opts_container = getattr(trainer, "optimizers", None)
+    opts = getattr(opts_container, "optimizers", None)
+    if opts is None:
+        opts = [opts_container] if opts_container is not None and hasattr(opts_container, "param_groups") else []
+    scheds_container = getattr(trainer, "lr_schedulers", None)
+    scheds = getattr(scheds_container, "schedulers", None) or []
+
+    excluded = 0
+    for idx, opt in enumerate(opts):
+        new_groups = []
+        added = 0
+        for group in list(opt.param_groups):
+            wd = float(group.get("weight_decay", 0.0) or 0.0)
+            if wd <= 0.0:
+                new_groups.append(group)
+                continue
+            decay = [p for p in group["params"] if p.ndim >= 2]
+            no_decay = [p for p in group["params"] if p.ndim < 2]
+            if not no_decay:
+                new_groups.append(group)
+                continue
+            excluded += len(no_decay)
+            if decay:
+                group["params"] = decay
+                new_groups.append(group)
+                no_decay_group = {k: v for k, v in group.items() if k != "params"}
+                no_decay_group["params"] = no_decay
+                no_decay_group["weight_decay"] = 0.0
+                new_groups.append(no_decay_group)
+                added += 1
+            else:
+                group["weight_decay"] = 0.0
+                new_groups.append(group)
+        if added:
+            opt.param_groups = new_groups
+            if idx < len(scheds):
+                sched = scheds[idx]
+                for _ in range(added):
+                    if hasattr(sched, "base_lrs") and sched.base_lrs:
+                        sched.base_lrs.append(sched.base_lrs[0])
+                    if hasattr(sched, "lr_lambdas") and sched.lr_lambdas:
+                        sched.lr_lambdas.append(sched.lr_lambdas[0])
+                    if hasattr(sched, "_last_lr") and sched._last_lr:
+                        sched._last_lr.append(sched._last_lr[0])
+    if excluded:
+        logger.info(
+            "excluded %d 1D parameter tensor(s) (RMSNorm/bias) from inner AdamW weight decay",
+            excluded,
+        )
+    return excluded
+
+
 def main(argv: list[str] | None = None) -> int:
     # torchtitan logs through the ROOT logger, and the only thing that gives that
     # logger a level and a handler is init_logger() -- which upstream calls from its
@@ -162,6 +223,8 @@ def main(argv: list[str] | None = None) -> int:
     from .trainer import FederatedTrainer
 
     trainer = Trainer(job_config)
+    if getattr(getattr(job_config, "titan", None), "exclude_1d_weight_decay", False):
+        _apply_exclude_1d_weight_decay(trainer)
 
     # WandB bookkeeping that applies to both drivers. `Trainer.__init__` builds the
     # metrics processor, which is what calls `wandb.init`, so `wandb.run` exists by here
