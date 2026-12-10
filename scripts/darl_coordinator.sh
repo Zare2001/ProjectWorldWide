@@ -89,7 +89,6 @@ start)
     nohup ${PWW_LAUNCH[@]+"${PWW_LAUNCH[@]}"} python3 -m pww.darl.server \
         --port "${DARL_PORT}" \
         --state-dir "${DARL_STATE_DIR}" \
-        --token "${DARL_TOKEN}" \
         "$@" >> "${DARL_LOG_FILE}" 2>&1 &
     echo $! > "${DARL_PID_FILE}"
     sleep 2

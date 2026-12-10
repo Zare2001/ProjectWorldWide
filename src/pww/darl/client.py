@@ -372,7 +372,7 @@ class LeaseClient:
 
     def advance_epoch(self) -> dict[str, Any]:
         """Tell the coordinator to advance to the next epoch, recycling all blocks."""
-        return self._call("/advance", None)
+        return self._call("/advance", {})
 
     def status(self) -> dict[str, Any]:
         return self._call("/status")
@@ -522,11 +522,14 @@ class LeaseSession:
                 if new_end < span.end:
                     log.info("darl: lease %s tail stolen, end %d -> %d (%d blocks)",
                              lease_id, span.end, new_end, span.end - new_end)
-                    span.end = max(new_end, span.consumed)
-                    if span.end < new_end:
+                    if new_end < span.consumed:
                         # Cannot happen: the coordinator never cuts below the
                         # watermark it was told about. Loud if it ever does.
-                        log.error("darl: steal cut below the consumed watermark")
+                        log.error(
+                            "darl: steal cut below the consumed watermark "
+                            "(new_end=%d < consumed=%d)", new_end, span.consumed,
+                        )
+                    span.end = max(new_end, span.consumed)
 
     # --- acquiring ---------------------------------------------------------
 

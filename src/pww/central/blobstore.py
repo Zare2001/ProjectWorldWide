@@ -203,8 +203,11 @@ class BlobStore:
         count = 0
         for entry in self.root.iterdir():
             if entry.is_file() and not entry.name.startswith("."):
-                total += entry.stat().st_size
-                count += 1
+                try:
+                    total += entry.stat().st_size
+                    count += 1
+                except FileNotFoundError:
+                    continue
         free = shutil.disk_usage(self.root).free
         return {
             "blobs": count,
@@ -277,21 +280,22 @@ def make_handler(store: BlobStore, token: str, min_free: int = DEFAULT_MIN_FREE)
                 self._fail(404, f"no route {route!r}")
                 return
             try:
-                size = store.size(name)
+                handle = store.open_read(name)
             except BlobStoreError as exc:
                 self._fail(400, str(exc))
                 return
-            if size < 0:
+            except FileNotFoundError:
                 self._fail(404, f"no blob {name!r}")
                 return
 
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(size))
-            self.end_headers()
             sent = 0
             try:
-                with store.open_read(name) as handle:
+                with handle:
+                    size = os.fstat(handle.fileno()).st_size
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(size))
+                    self.end_headers()
                     while True:
                         block = handle.read(CHUNK)
                         if not block:

@@ -129,7 +129,10 @@ class Coordinator:
             payload = self.table.snapshot()
             payload["saved_at"] = now
             tmp = self.snapshot_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(payload))
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload))
+                fh.flush()
+                os.fsync(fh.fileno())
             tmp.replace(self.snapshot_path)
             if self._journal is not None:
                 self._journal.close()
@@ -227,7 +230,11 @@ class Coordinator:
                 # No incarnation on replay: the journalled release was already
                 # authorised when it was served, and the record's current incarnation
                 # after a restart is whatever registered last, which would refuse it.
-                table.release(payload["cluster"], payload.get("lease"), now=now)
+                table.release(
+                    payload["cluster"], payload.get("lease"),
+                    count_attempt=bool(payload.get("count_attempt", True)),
+                    now=now,
+                )
             elif op == "heartbeat":
                 table.heartbeat(payload["cluster"], payload.get("progress"),
                                 ttl=payload.get("ttl", 0.0), now=now)
@@ -357,16 +364,18 @@ class Coordinator:
     def release(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             now = time.time()
+            count_attempt = bool(payload.get("count_attempt", True))
             blocks = self.table.release(
                 payload["cluster"], payload.get("lease"),
                 incarnation=str(payload.get("incarnation", "")),
                 # Default True, so an older client is unchanged. False means the cluster
                 # has already blamed itself -- see LeaseTable._reclaim.
-                count_attempt=bool(payload.get("count_attempt", True)), now=now,
+                count_attempt=count_attempt, now=now,
             )
             self._log_op("release", {"cluster": payload["cluster"],
                                      "lease": payload.get("lease"),
-                                     "incarnation": payload.get("incarnation", "")}, now)
+                                     "incarnation": payload.get("incarnation", ""),
+                                     "count_attempt": count_attempt}, now)
             return {"released": blocks, "epoch": self.table.epoch}
 
     def status(self) -> dict[str, Any]:

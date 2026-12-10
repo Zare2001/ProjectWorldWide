@@ -211,20 +211,25 @@ class DARLWindowDataset(IterableDataset, Stateful):
     def _advance_epoch(self) -> bool:
         """True if another epoch was opened and iteration should continue.
 
-        Only the leader talks to the coordinator; followers learn the outcome from
-        the next `next_phase` broadcast, so this must not itself be collective.
+        The leader advances the coordinator and broadcasts the boolean verdict so
+        every rank agrees on whether to keep looping or exit -- otherwise a leader
+        failure would leave followers blocked in `next_phase`'s broadcast.
         """
         next_epoch = self.source.epoch + 1
         if next_epoch >= self.max_epochs:
             return False
 
+        advanced = True
         if self.source.is_leader:
             logger.info("darl: epoch %d complete, advancing", self.source.epoch)
             try:
                 self.source.session.client.advance_epoch()
             except DarlError as exc:
                 logger.error("darl: advance_epoch failed (%s); stopping", exc)
-                return False
+                advanced = False
+        advanced = bool(self.source._broadcast(advanced))
+        if not advanced:
+            return False
 
         self.source.epoch_complete = False
         self.source.epoch = next_epoch

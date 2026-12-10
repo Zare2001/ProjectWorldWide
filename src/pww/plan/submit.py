@@ -75,6 +75,9 @@ def detect_site() -> str:
 def can_run_here(sub: Submission, *, root: str, site: str) -> tuple[bool, str]:
     """(runnable, reason-if-not)."""
     if sub.site == "(central)":
+        if site != "central":
+            return False, f"this host is {site}, not central; run central services from the " \
+                          f"aggregator VM"
         script = Path(root) / "scripts" / "central_node" / "start_central_services.sh"
         if script.exists():
             return True, ""
