@@ -357,6 +357,14 @@ if [[ "${ENABLE_WANDB:-0}" == "1" ]] || [[ -n "${WANDB_PROJECT:-}" ]]; then
     export WANDB_DIR="${WANDB_DIR:-${STATE_DIR}}"
     SERVER_EXTRA+=(--enable-wandb --wandb-project "${WANDB_PROJECT}" --wandb-run-name "${WANDB_RUN_NAME}")
 fi
+if [[ "${ENABLE_TRACKIO:-0}" == "1" ]] || [[ "${PWW_TRACKER:-}" == "trackio" ]] || [[ "${PWW_TRACKER:-}" == "both" ]]; then
+    export TRACKIO_PROJECT="${TRACKIO_PROJECT:-${WANDB_PROJECT:-pww-diloco-1k}}"
+    export TRACKIO_RUN_NAME="${TRACKIO_RUN_NAME:-${WANDB_RUN_NAME:-central-aggregator}}"
+    SERVER_EXTRA+=(--enable-trackio --project "${TRACKIO_PROJECT}" --run-name "${TRACKIO_RUN_NAME}")
+    [[ -n "${PWW_TRACKER:-}" ]] && SERVER_EXTRA+=(--tracker "${PWW_TRACKER}")
+    [[ -n "${TRACKIO_SPACE_ID:-}" ]] && SERVER_EXTRA+=(--trackio-space-id "${TRACKIO_SPACE_ID}")
+    [[ -n "${TRACKIO_SERVER_URL:-}" ]] && SERVER_EXTRA+=(--trackio-server-url "${TRACKIO_SERVER_URL}")
+fi
 if [[ "${PROTOCOL}" == "http" && "${TRANSPORT}" != "blob" ]]; then
     echo "ERROR: PROTOCOL=http requires TRANSPORT=blob. The HTTP round protocol carries" >&2
     echo "       round config and metrics only; inline would put the whole model in a" >&2
@@ -372,8 +380,7 @@ if [[ "${TRANSPORT}" == "blob" ]]; then
         echo "Starting blob store on port ${BLOB_PORT} (root ${BLOB_ROOT})..."
         nohup "${PYTHON_BIN}" -P -m pww.central.blobstore \
             --port "${BLOB_PORT}" \
-            --root "${BLOB_ROOT}" \
-            --token "${DARL_TOKEN:-}" > "${STATE_DIR}/blob.log" 2>&1 &
+            --root "${BLOB_ROOT}" > "${STATE_DIR}/blob.log" 2>&1 &
         echo $! > "${BLOB_PID_FILE}"
         echo "Blob store started (PID $(cat "${BLOB_PID_FILE}"))."
         sleep 1

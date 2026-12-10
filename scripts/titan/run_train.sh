@@ -623,6 +623,33 @@ if [[ "${ENABLE_WANDB:-0}" == "1" ]] || [[ "${PWW_WANDB:-0}" == "1" ]] || [[ -n 
     done
 fi
 
+# --- Trackio (local SQLite, self-hosted server, or HF Space) ----------------
+if [[ "${ENABLE_TRACKIO:-0}" == "1" ]] || [[ "${PWW_TRACKER:-}" == "trackio" ]] || [[ "${PWW_TRACKER:-}" == "both" ]]; then
+    export PWW_TRACKER="${PWW_TRACKER:-trackio}"
+    export TRACKIO_PROJECT="${TRACKIO_PROJECT:-${WANDB_PROJECT:-pww-diloco-1k}}"
+    if [[ -z "${TRACKIO_RUN_NAME:-}" ]]; then
+        if [[ -n "${WANDB_RUN_NAME:-}" ]]; then
+            export TRACKIO_RUN_NAME="${WANDB_RUN_NAME}"
+        else
+            if grep -qE '^[[:space:]]*enable[[:space:]]*=[[:space:]]*true' <(sed -n '/^\[flower\]/,/^\[/p' "${CONFIG}"); then
+                trackio_base="diloco-${SITE}${REPLICA:+-${REPLICA}}"
+            else
+                trackio_base="central-${SITE}${REPLICA:+-${REPLICA}}"
+            fi
+            trackio_base="${trackio_base}${PWW_GLOBAL_BATCH:+-gb${PWW_GLOBAL_BATCH}}"
+            export TRACKIO_RUN_NAME="${trackio_base}${SLURM_JOB_ID:+-${SLURM_JOB_ID}}"
+        fi
+    fi
+    echo "trackio     : ${TRACKIO_PROJECT} / ${TRACKIO_RUN_NAME}${TRACKIO_SERVER_URL:+ (${TRACKIO_SERVER_URL})}${TRACKIO_SPACE_ID:+ (space ${TRACKIO_SPACE_ID})}"
+    for var in PWW_TRACKER ENABLE_TRACKIO TRACKIO_PROJECT TRACKIO_RUN_NAME \
+               TRACKIO_SPACE_ID TRACKIO_SERVER_URL TRACKIO_WRITE_TOKEN TRACKIO_DIR; do
+        if [[ -n "${!var:-}" ]]; then
+            export "SINGULARITYENV_${var}=${!var}"
+            export "APPTAINERENV_${var}=${!var}"
+        fi
+    done
+fi
+
 echo "=============================================================="
 pww_summary
 cat <<EOF

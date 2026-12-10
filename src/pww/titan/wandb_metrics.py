@@ -29,9 +29,11 @@ all matter.
 from __future__ import annotations
 
 import math
+import os
 from typing import Any, Callable
 
 from ..logging_utils import get_logger
+from ..tracker import init_tracker, resolve_tracker
 from ..wandb_utils import STEP_METRIC, MonotonicStep
 
 logger = get_logger("pww.titan.wandb_metrics")
@@ -87,6 +89,27 @@ def install_metric_hooks(
 
     monotonic = MonotonicStep()
 
+    # Optional Trackio sink alongside (or in place of) torchtitan's built-in WandBLogger,
+    # enabled via PWW_TRACKER=trackio|both or ENABLE_TRACKIO=1 -- zero torchtitan fork.
+    trackio_run = None
+    tracker_choice = resolve_tracker()
+    if tracker_choice in ("trackio", "both"):
+        # Only log on the metrics rank (typically rank 0) to avoid duplicate rows.
+        is_metrics_rank = bool(getattr(proc, "logger", None) is not None)
+        if not is_metrics_rank:
+            try:
+                import torch.distributed as dist
+
+                is_metrics_rank = (not dist.is_initialized()) or dist.get_rank() == 0
+            except Exception:  # noqa: BLE001
+                is_metrics_rank = True
+        if is_metrics_rank:
+            cfg_meta = {}
+            slurm_job_id = os.environ.get("SLURM_JOB_ID") or os.environ.get("SLURM_JOBID")
+            if slurm_job_id:
+                cfg_meta["slurm_job_id"] = slurm_job_id
+            trackio_run = init_tracker(backend="trackio", config=cfg_meta)
+
     # Wrapped rather than replaced: the container fans out to wandb *and* tensorboard,
     # and tensorboard has no monotonicity requirement, so rewriting the step for both
     # is the lesser evil against dropping the row for both.
@@ -95,9 +118,32 @@ def install_metric_hooks(
         original_backend_log = backend.log
 
         def _monotonic_log(metrics: dict[str, Any], step: int) -> None:
-            return original_backend_log(metrics, monotonic(step))
+            mstep = monotonic(step)
+            if trackio_run is not None:
+                trackio_run.log(metrics, step=mstep)
+            return original_backend_log(metrics, mstep)
 
         backend.log = _monotonic_log
+        if trackio_run is not None and hasattr(backend, "close"):
+            original_backend_close = backend.close
+
+            def _close_with_trackio() -> None:
+                try:
+                    trackio_run.finish()
+                finally:
+                    original_backend_close()
+
+            backend.close = _close_with_trackio
+    elif trackio_run is not None:
+        # Plain Trackio mode when neither wandb nor tensorboard was enabled in torchtitan.
+        class _TrackioOnlyLogger:
+            def log(self, metrics: dict[str, Any], step: int) -> None:
+                trackio_run.log(metrics, step=monotonic(step))
+
+            def close(self) -> None:
+                trackio_run.finish()
+
+        proc.logger = _TrackioOnlyLogger()
 
     original_log = proc.log
 
