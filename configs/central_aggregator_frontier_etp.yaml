@@ -1,0 +1,55 @@
+# Central aggregator config for the two-site run with Frontier and ETP.
+#
+# A copy of central_aggregator_twosite_v2.yaml with the default ports (29510 DARL,
+# 29511 Flower, 29512 blob) that the site job scripts assume, and its own run name.
+# Both sites sit behind an HTTP forward proxy, hence blob transport and the HTTP
+# round protocol.
+#
+# Incorporates all convergence & wire-efficiency fixes from the 48-run W&B audit:
+#   - solo-momentum: 0.0            (eliminates 1.9x round-1 overshoot & 10x solo amplification)
+#   - momentum-warmup-rounds: 3     (beta=0 for first 3 merges while momentum buffer warms)
+#   - max-outer-rel: 0.5            (per-tensor relative pseudo-gradient clip before FedMom)
+#   - outer-weight-decay: 0.1       (exact 1x decoupled WD on >=2D weights only; pair with
+#                                    optimizer.weight_decay=0.0 on clients so outer Nesterov
+#                                    never compounds WD by 7x-10x and never decays RMSNorm)
+#   - dynamic-balance: true         (equalizes per-round wall-clock via per-site grad_accum)
+#   - global-wire-dtype: int8_delta (~3x smaller round-trip WAN traffic with bf16 fallback)
+#   - tracker: trackio              (override via PWW_TRACKER=both for W&B + Trackio)
+#
+# Pair with configs/titan/qwen3_0.6b_c4_diloco_v2.toml on the clusters.
+
+darl-port: 29510
+flower-port: 29511
+
+transport: blob
+protocol: http
+storage-dtype: float32
+global-wire-dtype: int8_delta
+
+server-learning-rate: 0.7
+server-momentum: 0.9
+solo-momentum: 0.0
+momentum-warmup-rounds: 3
+max-outer-rel: 0.5
+outer-weight-decay: 0.1
+dynamic-balance: true
+balance-max: 12
+min-site-batch: 64
+# Token-triggered WSD linear cooldown (0 = use client step-based linear last-20% schedule;
+# set e.g. 5000000000 for 5B tokens to drive last-20% cooldown directly off global cum_tokens).
+target-tokens: 0
+wsd-decay-fraction: 0.2
+wsd-min-lr-factor: 0.01
+
+num-rounds: 300
+min-clients: 2
+round-timeout: 1800.0
+keep-rounds: 2
+
+tracker: trackio
+wandb-project: pww-diloco-20k-v2
+wandb-run-name: central-aggregator-frontier-etp
+
+num-samples: 0            # set NUM_SAMPLES at launch
+block-size: 1024
+darl-state-dir: "./runs/darl"

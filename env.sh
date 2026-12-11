@@ -7,7 +7,7 @@
 # Snellius-specific value; if you are tempted to add one, it belongs in the site
 # file instead.
 #
-# Override detection with PWW_SITE=lumi|snellius|frontier.
+# Override detection with PWW_SITE=lumi|snellius|frontier|etp.
 
 # --- Site detection ---------------------------------------------------------
 pww_detect_site() {
@@ -19,6 +19,8 @@ pww_detect_site() {
         echo snellius
     elif [[ -d /lustre/orion ]] || [[ "$(hostname -f 2>/dev/null)" == *frontier* ]]; then
         echo frontier
+    elif [[ -d /nfs/vast/projects ]]; then
+        echo etp
     else
         echo central
     fi
