@@ -68,6 +68,8 @@ main{display:block}
 .feed{margin-left:auto}
 [data-panel]{transition:opacity .5s var(--ease)}
 .feed-stale [data-panel]{opacity:.45}
+.feed-stale .runstate circle{fill:none;stroke:currentColor;stroke-width:1.2}
+.tenth{fill:none;stroke:var(--paper);stroke-width:1;vector-effect:non-scaling-stroke;opacity:.6}
 .h1{font-size:clamp(2.6rem,7vw,6.75rem);margin-top:.9rem;margin-left:-.04em;max-width:17ch;min-height:1.9em;text-wrap:balance}
 .h1.name{min-height:0;max-width:none;display:flex;align-items:center;gap:.22em;margin-left:0}
 .h1.name .dot{width:.2em;height:.2em}

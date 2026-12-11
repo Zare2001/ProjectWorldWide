@@ -1,5 +1,5 @@
 // Live-path check against a simulated running run (never served publicly).
-//   node qa-live.mjs   expects the staging server on 4400 serving stage-live/
+//   node qa-live.mjs   expects: python3 serve.py --port 4401 --bind 127.0.0.1 --dir stage-live
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -39,7 +39,7 @@ const read = () => pg.evaluate(() => ({
   h1: document.querySelector('h1').textContent, feed: document.querySelector('[data-feed]').textContent,
   dashes: document.querySelectorAll('.cur').length, cls: document.documentElement.className, staleDim: getComputedStyle(document.querySelector('[data-panel]')).opacity,
 }));
-await pg.goto('http://127.0.0.1:4400/', { waitUntil: 'load' }); await pg.waitForTimeout(2600);
+await pg.goto('http://127.0.0.1:4401/', { waitUntil: 'load' }); await pg.waitForTimeout(2600);
 console.log('1 live home      ', JSON.stringify(await read()));
 await pg.screenshot({ path: '.look/live-home.png' });
 
@@ -66,7 +66,7 @@ await pg.waitForTimeout(23000);
 console.log('5 feed stopped   ', JSON.stringify(await read()));
 await pg.screenshot({ path: '.look/live-stale.png' });
 
-await pg.goto('http://127.0.0.1:4400/runs/', { waitUntil: 'load' }); await pg.waitForTimeout(2600);
+await pg.goto('http://127.0.0.1:4401/runs/', { waitUntil: 'load' }); await pg.waitForTimeout(2600);
 console.log('6 runs list      ', await pg.evaluate(() => document.querySelector('h1').textContent + ' | ' + document.querySelector('.row.run .st').textContent.trim()));
 await pg.screenshot({ path: '.look/live-runs.png' });
 console.log(errs.length ? errs : 'no errors');

@@ -54,8 +54,19 @@ function makeRun(D, raw) {
   const segs = [];
   for (let i = 0, a = 0; i < n; i++) if (i === LAST || ts[i + 1] - ts[i] > BREAK) { segs.push([a, i]); a = i + 1; }
   const total = (i) => SITES.reduce((a, s) => a + (R.tok[s.id][i] || 0), 0);
-  const UNIT = 160 / Math.max(1, ...Array.from({ length: n }, (_, i) => total(i)));
   const TOP = Math.max(1, ...SITES.flatMap((s) => R.tok[s.id].map((v) => v || 0)));
+  /* per run: its widest round fills the river, but one site alone never takes more than half of it, so a one-site run reads as one stream */
+  const UNIT = Math.min(160 / Math.max(1, ...Array.from({ length: n }, (_, i) => total(i))), 80 / TOP);
+  /** A hairline at every tenth round, so a steady stream still shows its rounds. */
+  function tenths() {
+    let s = '';
+    for (const [a, b] of segs) for (let i = a; i < b; i++) {
+      if ((i + 1) % 10) continue;
+      const x = f1(X(ts[i])), ys = SITES.filter((q) => R.tok[q.id][i] != null).map((q) => stacks[i][q.id]);
+      if (ys.length) s += `<path class="tenth" d="M${x} ${f1(Math.min(...ys.map((y) => y[0])))}L${x} ${f1(Math.max(...ys.map((y) => y[1])))}"/>`;
+    }
+    return s;
+  }
   const GAP = 2;
   function stack(i) {
     const m = SITES.filter((s) => R.tok[s.id][i] != null);
@@ -171,7 +182,7 @@ function makeRun(D, raw) {
   </ul>
   <div class="fig" tabindex="0" role="slider" aria-label="Round the page reads" aria-valuemin="1" aria-valuemax="${n}" aria-valuenow="${n}" aria-valuetext="${esc(rd.tag(LAST))}"${focus ? ` data-site="${focus}"` : ''}>
     <div class="river">
-      <svg viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" aria-label="Tokens per round from each site over the run. ${SITES.map((s) => `${s.name} took part in ${rd.rounds(s.id, LAST)} of ${n} rounds`).join(', ')}.">${bands(focus)}${dry()}${currents()}</svg>
+      <svg viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" aria-label="Tokens per round from each site over the run. ${SITES.map((s) => `${s.name} took part in ${rd.rounds(s.id, LAST)} of ${n} rounds`).join(', ')}.">${bands(focus)}${tenths()}${dry()}${currents()}</svg>
       ${dryLabels()}
     </div>
     ${focus ? '' : `<div class="loss"><span class="ytitle small muted">Train loss per round, log scale</span><div class="plot">
@@ -183,13 +194,13 @@ function makeRun(D, raw) {
     <div class="gauge" aria-hidden="true" style="left:100%"><span class="tag small" data-r="tag">${esc(rd.tag(LAST))}</span></div>
   </div>
   <div class="capact">
-    <p class="cap small muted"><span class="by-mouse">Move along the river to read any round, and click to hold one.</span><span class="by-touch">Drag along the river to read any round.</span> Width is tokens per round. A dotted line is a stretch with no round.${live ? ' White dashes run through the streams that are training now.' : ''} ${focus ? 'Drift ratio is the size of this site\'s weight change in a round, relative to the weights it started from.' : 'Loss is in nats, the natural-log unit of cross-entropy.'}</p>
+    <p class="cap small muted"><span class="by-mouse">Move along the river to read any round, and click to hold one.</span><span class="by-touch">Drag along the river to read any round.</span> Width is tokens per round. A fine line marks every tenth round. A dotted line is a stretch with no round.${live ? ' White dashes run through the streams that are training now.' : ''} ${focus ? 'Drift ratio is the size of this site\'s weight change in a round, relative to the weights it started from.' : 'Loss is in nats, the natural-log unit of cross-entropy.'}</p>
     <div class="steps small"><button class="latest" type="button" data-latest hidden>Back to the ${live ? 'latest' : 'last'} round</button><button class="step" type="button" data-step="-1" aria-label="Earlier round"><span aria-hidden="true">←</span></button><button class="step" type="button" data-step="1" aria-label="Later round" disabled><span aria-hidden="true">→</span></button></div>
   </div>
 </div>`;
   }
   /** The same river, small, for the list of runs. */
-  const thumb = () => `<svg class="thumb" viewBox="0 0 1000 200" preserveAspectRatio="none" aria-hidden="true">${bands(null)}${dry()}</svg>`;
+  const thumb = () => `<svg class="thumb" viewBox="0 0 1000 200" preserveAspectRatio="none" aria-hidden="true">${bands(null)}${tenths()}${dry()}</svg>`;
 
   const word = (STATE[D.state] || D.state).toLowerCase();
   /** First line of a run page: is this live, and which run is it. */
@@ -266,10 +277,11 @@ function makeRun(D, raw) {
 }
 
 /* ====================== all runs ====================== */
-const RUNS = INDEX.runs.filter((r) => !r.skip).map((r) => {
+const LOADED = INDEX.runs.filter((r) => !r.skip).map((r) => {
   const raw = fs.readFileSync(path.join(DATA, 'runs', `${r.id}.json`), 'utf8');
-  return makeRun({ ...JSON.parse(raw), state: r.state }, raw);
-}).sort((a, b) => b.t1 - a.t1);
+  return { raw, D: { ...JSON.parse(raw), state: r.state } };
+});
+const RUNS = LOADED.map(({ D, raw }) => makeRun(D, raw)).sort((a, b) => b.t1 - a.t1);
 if (!RUNS.length) { console.error('W&B holds no aggregator run with rounds.'); process.exit(1); }
 const LIVE = RUNS.filter((r) => r.live);
 const CURRENT = LIVE[0] || RUNS[0];
@@ -288,9 +300,9 @@ function runsPage() {
   <h1 class="h1 display runs-h">${count(RUNS.length, 'run')}, ${LIVE.length ? `${LIVE.length === 1 ? 'one' : LIVE.length} live` : 'none live'}.</h1>
 </section>
 <section class="wrap runlist" aria-label="Runs, newest first">
-  <p class="rhead small muted" aria-hidden="true"><span>Run</span><span>Tokens per round, by site</span><span>Train loss at the end</span><span>State</span><span></span></p>
+  <p class="rhead small muted" aria-hidden="true"><span>Run</span><span>Tokens per round, by site. Each strip spans its own run.</span><span>Train loss at the end</span><span>State</span><span></span></p>
   <ul class="rows">${RUNS.map((r) => r.row()).join('')}</ul>
-  <p class="small muted note">Each strip is that run from its first round to its last, so strips do not share a time scale.${none.length ? ` Not listed: ${none.join(', ')}.` : ''}</p>
+  <p class="small muted note">Each strip has its own scales: it runs from that run's first round to its last, and its widest round sets the width.${none.length ? ` Not listed: ${none.join(', ')}.` : ''}</p>
 </section>`;
 }
 
@@ -300,13 +312,13 @@ const lost = () => `
   <h1 class="h1 name display">This stream runs dry.</h1>
   <div class="bed" aria-hidden="true"></div>
   <p class="lede" style="min-height:0">No page lives at this address.</p>
-  <p><a class="next is-back" href="/" style="margin-top:0"><span class="go nm display"><span>Latest run</span></span><span class="ar back" aria-hidden="true">←</span></a></p>
+  <p><a class="next is-back" href="/" style="margin-top:0"><span class="go nm display"><span>Overview</span></span><span class="ar back" aria-hidden="true">←</span></a></p>
 </section>`;
 
 function footer(run) {
   return `
 <footer class="foot small">
-  <div><h2>Source</h2><p class="muted">Weights &amp; Biases project ${esc(INDEX.project)}. A run here is one central aggregator, the job that merges the sites' weights after every round.${run ? ` This one is ${esc(run.name)}, run id ${esc(run.id)}.` : ''}</p></div>
+  <div><h2>Source</h2><p class="muted">ProjectWorldWide trains one language model across several supercomputers. Data: Weights &amp; Biases project ${esc(INDEX.project)}. A run here is one central aggregator, the job that merges the sites' weights after every round.${run ? ` This one is ${esc(run.name)}, run id ${esc(run.id)}.` : ''}</p></div>
   <div><h2>Feed</h2><p class="muted">A poller on this machine reads W&amp;B once a minute and rebuilds a page when a round arrives. A run is live while W&amp;B reports it running. W&amp;B marks a run crashed when it stopped reporting without being closed.</p></div>
   <div><h2>Left out</h2><p class="muted">Corpus progress and queue waits: the services that hold them cannot be reached from this machine. A value W&amp;B does not hold is shown as a dash with the reason.</p></div>
 </footer>`;
@@ -377,7 +389,7 @@ emit('assets/gsap.min.js', fs.readFileSync(path.join(ROOT, 'node_modules/gsap/di
 const core = fs.readFileSync(path.join(ROOT, 'src/core.js'), 'utf8').replace(/^export /gm, '');
 emit('assets/site.js', `(function(){'use strict';\n${core}\n${fs.readFileSync(path.join(ROOT, 'src/client.js'), 'utf8')}\n})();\n`);
 
-const plain = [{ href: '/', label: 'Latest run', id: 'home' }, { href: '/runs/', label: 'Runs', id: 'runs' }];
+const plain = [{ href: '/', label: 'Overview', id: 'home' }, { href: '/runs/', label: 'Runs', id: 'runs' }];
 const machines = (r) => (r.sites.length === 1 ? r.sites[0].name : `${r.sites.slice(0, -1).map((s) => s.name).join(', ')} and ${r.sites[r.sites.length - 1].name}`);
 for (const r of RUNS) {
   emit(`runs/${r.id}/run.js`, r.runjs);
@@ -397,7 +409,7 @@ for (const r of RUNS) {
 }
 page('runs', shell({ url: '/runs/', current: 'runs', name: 'Runs', nav: plain, kind: 'runs', title: 'Runs · ProjectWorldWide monitor',
   desc: `Every aggregator run of ProjectWorldWide that logged a round: ${RUNS.length} runs with their sites, rounds, final loss and state. ${LIVE.length ? 'One is live.' : 'None is live.'}`, body: runsPage() }));
-fs.writeFileSync(path.join(OUT, '404.html'), shell({ url: '/404', current: '', name: 'Not found', nav: plain, title: 'Page not found · ProjectWorldWide monitor', desc: 'No page lives at this address of the ProjectWorldWide monitor. The latest run is one step back.', body: lost(), index: false }));
+fs.writeFileSync(path.join(OUT, '404.html'), shell({ url: '/404', current: '', name: 'Not found', nav: plain, title: 'Page not found · ProjectWorldWide monitor', desc: 'No page lives at this address of the ProjectWorldWide monitor. The overview is one step back.', body: lost(), index: false }));
 
 /* what open pages poll: which build each run page is on, and when W&B was last read */
 fs.writeFileSync(path.join(OUT, 'build.json'), JSON.stringify({ current: CURRENT.id, list: LIST_HASH, runs: Object.fromEntries(RUNS.map((r) => [r.id, r.hash])) }));

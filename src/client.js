@@ -173,7 +173,9 @@ function ages() {
   }
   if (agoEl && meta.live === '1') {
     const a = t - +meta.last, late = a > 2.5 * +meta.med;
-    put(agoEl, late ? `No round for ${dur(a)}. Rounds came about every ${dur(+meta.med)}.` : `Last round ${dur(a)} ago.`);
+    const lost = html.classList.contains('feed-stale');
+    put(agoEl, lost ? `Feed stopped: W&B not read for ${dur(t - (feed.read_at || 0))}, so this page may be behind.`
+      : late ? `No round for ${dur(a)}. Rounds came about every ${dur(+meta.med)}.` : `Last round ${dur(a)} ago.`);
   }
 }
 function check() {
