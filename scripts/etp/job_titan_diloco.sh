@@ -121,6 +121,15 @@ case "${darl_probe}" in
          exit 1 ;;
 esac
 
+# A chained successor re-registers under the same cluster id; wait (on the host, before
+# any GPU process) until the coordinator no longer sees the predecessor as live. Without
+# this, a link that starts while the walltime-killed predecessor's leases are still
+# running out their TTL is refused (ClusterBusy) and the whole link is lost.
+CLUSTER_ID="${SITE_NAME}${REPLICA:+-${REPLICA}}"
+python3 "${PWW_ROOT}/scripts/titan/wait_darl_free.py" \
+    --url "http://${CENTRAL_IP}:${PWW_DARL_PORT}" --cluster "${CLUSTER_ID}" \
+    || { echo "ERROR: cluster id ${CLUSTER_ID} is held by another live job" >&2; exit 1; }
+
 # Both nodes were calibrated without activation checkpointing and with torch.compile:
 # GH200 98.6K tok/s at 34.6 GiB, 4 x L40S 101.9K tok/s at 35.0 GiB per rank. Without
 # compile the L40S runs out of memory at this batch size.
