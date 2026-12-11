@@ -4,7 +4,7 @@
 :root{
   --paper:#f3f4f0;--ink:#0f1113;--muted:#555b61;--line:rgba(15,17,19,.14);--ghost:#cfd2cb;
   --lumi:#007aff;--lumi2:#0a3f8f;--snellius:#b97a00;--frontier:#c2187a;--other:#5a6068;
-  --m:clamp(1rem,3.2vw,3rem);--gap:clamp(1rem,2vw,2rem);--sec:clamp(3.5rem,8vw,7.5rem);
+  --m:clamp(1rem,3.2vw,3rem);--gap:clamp(1rem,2vw,2rem);--sec:clamp(3.5rem,8vw,7.5rem);--gut:6.5rem;
   --ease:cubic-bezier(.16,1,.3,1);
   --sans:'Instrument Sans','Instrument Fallback',system-ui,sans-serif;
 }
@@ -59,7 +59,7 @@ main{display:block}
 .hero .reading .v{font-size:clamp(1.75rem,3.1vw,3.1rem)}
 .hero .reading dd{min-height:0;flex-wrap:nowrap;white-space:nowrap}
 .hero.site .who{grid-column:1/7}
-.hero.site .readings{grid-column:7/13;grid-template-columns:repeat(3,1fr)}
+.hero.site .readings{grid-column:8/13}
 .hero.site{align-items:start}
 .hero.site .lede{margin-top:.6rem}
 .stamp{display:flex;flex-wrap:wrap;gap:.25rem 1rem;align-items:baseline;min-height:1.4em}
@@ -92,7 +92,7 @@ main{display:block}
 .by-touch{display:none}
 @media (hover:none){.by-mouse{display:none}.by-touch{display:inline}}
 
-.fig{position:relative;margin-top:.25rem;padding-top:1.75rem;touch-action:pan-y;cursor:ew-resize;user-select:none;-webkit-user-select:none}
+.fig{position:relative;margin-top:.25rem;margin-right:var(--gut);padding-top:1.75rem;touch-action:pan-y;cursor:ew-resize;user-select:none;-webkit-user-select:none}
 .fig:focus-visible{outline-offset:6px}
 .river{position:relative;border-top:1px solid var(--line)}
 .river svg{width:100%;height:clamp(8.5rem,15vw,14rem);overflow:visible}
@@ -108,7 +108,8 @@ main{display:block}
 .loss svg{width:100%;height:clamp(5.5rem,8vw,7.25rem);overflow:visible}
 .loss path{fill:none;stroke:var(--ink);stroke-width:1.5;vector-effect:non-scaling-stroke;stroke-linejoin:round}
 .loss .grid{stroke:var(--line);stroke-width:1}
-.ylab{position:absolute;right:.5rem;translate:0 -105%;line-height:1.1}
+/* every chart keeps its labels in one margin right of the plot, so no line runs through them */
+.ylab{position:absolute;left:calc(100% + .6rem);translate:0 -50%;line-height:1.1;white-space:nowrap}
 .ytitle{position:absolute;left:0;top:.35rem;background:var(--paper);padding-right:.4rem;z-index:3}
 .pull{position:absolute;top:0;bottom:0;border-left:1px dashed var(--ink)}
 .pull span{position:absolute;top:.2rem;left:.3rem;white-space:nowrap;background:var(--paper)}
@@ -127,7 +128,9 @@ main{display:block}
 /* readings */
 .readings{display:grid;grid-template-columns:repeat(4,1fr);gap:0 var(--gap);margin-top:clamp(2rem,4vw,3.5rem)}
 .readings.three{grid-template-columns:repeat(3,1fr)}
-.readings.four{margin-top:0}
+.readings.six{margin-top:0;grid-template-columns:repeat(6,1fr)}
+.readings.six .reading .v{font-size:clamp(1.75rem,3.1vw,3.1rem)}
+.readings.six .reading dd{flex-wrap:wrap}
 .reading{position:relative;padding-top:.8rem;min-width:0}
 .rule{position:absolute;left:0;right:0;top:0;height:1px;background:var(--ink);transform-origin:left}
 .reading dt{color:var(--muted)}
@@ -154,12 +157,52 @@ main{display:block}
 .row:active .nm{translate:1.3rem 0}
 .st{display:flex;align-items:center;gap:.55rem}
 .glyph{width:.85rem;height:.85rem;flex:none}
-[data-state=absent] .gf,[data-state=absent] .gt,[data-state=solo] .gt{display:none}
+[data-state=absent] .gf,[data-state=absent] .gt{display:none}
 .row .val .v{font-size:clamp(1.25rem,2vw,1.75rem)}
 .ar{justify-self:end;font-size:clamp(1.25rem,2vw,1.75rem);transition:translate .6s var(--ease);display:inline-block;margin-right:.6rem}
 .next:hover .ar.back,.next:focus-visible .ar.back{translate:-.6rem 0}
 .ar.back{margin-right:0;margin-left:.6rem}
 .row:hover .ar,.row:focus-visible .ar,.next:hover .ar,.next:focus-visible .ar{translate:.6rem 0}
+
+/* tabs of a run: the river shrinks to a band and charts share its time axis */
+.river.strip svg{height:clamp(2.75rem,4.6vw,4.25rem)}
+.loss path.ln{stroke-width:2;mix-blend-mode:multiply}
+.loss path.ev{stroke-width:1.25;stroke-dasharray:4 3;stroke:var(--muted)}
+.loss.tall svg{height:clamp(9rem,15vw,13.5rem)}
+.loss.mid svg{height:clamp(7rem,11vw,10rem)}
+.loss path.pt{stroke-linecap:round;stroke-width:5}
+/* the views of one run */
+.tabs{margin-bottom:1.1rem;border-bottom:1px solid var(--line)}
+.tabs ul{gap:clamp(1.1rem,2vw,1.9rem)}
+.tabs a{padding:.35rem 0 .6rem}
+.tabs a::after{bottom:-1px}
+.tabs a[aria-current]{font-weight:600}
+.hero.sub{align-items:start}
+.hero.sub .h1{font-size:clamp(2.1rem,5.3vw,5.1rem);max-width:none;min-height:2.05em;text-wrap:pretty}
+.reading.wide dd{flex-wrap:wrap;white-space:normal;row-gap:.1rem}
+.feed.late{color:var(--ink);font-weight:600}
+.loss path.ln.lumi{stroke:var(--lumi)}.loss path.ln.lumi2{stroke:var(--lumi2)}.loss path.ln.snellius{stroke:var(--snellius)}.loss path.ln.frontier{stroke:var(--frontier)}.loss path.ln.other{stroke:var(--other)}
+.plot.none{padding:.6rem 0 1.2rem}
+.hero.solo .h1{grid-column:1/13}
+.rhead.hwhead,.row.hw{display:grid;grid-template-columns:minmax(0,2.6fr) repeat(5,minmax(0,2fr)) 2.5rem;gap:0 var(--gap)}
+.hwhead{padding-bottom:.6rem}
+.row.hw{align-items:baseline;padding:clamp(.9rem,1.5vw,1.3rem) 0}
+.row.hw .nm{font-size:clamp(1.4rem,2.2vw,2rem)}
+.row.hw:hover .nm,.row.hw:focus-visible .nm{translate:.6rem 0}
+.cell .lab{display:none}
+.cell .v{font-size:clamp(1.25rem,2vw,1.75rem)}
+.cell .v.none{color:var(--muted)}
+.row.hw[data-state=absent] .nm{color:var(--muted)}
+.row.hw[data-state=absent] .cell~.cell{visibility:hidden}
+.facts{display:grid;grid-template-columns:1fr 1fr;gap:0 calc(var(--gap)*2);border-top:1px solid var(--ink)}
+.note a{text-decoration:underline;text-underline-offset:.18em}
+.note a:hover{text-decoration-thickness:2px}
+.facts h3{font-weight:400;color:var(--muted);padding-bottom:.7rem;border-bottom:1px solid var(--ink);min-height:3.4em;display:flex;align-items:flex-end}
+.fact{display:flex;justify-content:space-between;align-items:baseline;gap:1.5rem;padding:.7rem 0;border-bottom:1px solid var(--line)}
+.fact dt{color:var(--muted);font-size:.875rem}
+.fact dd{text-align:right;overflow-wrap:anywhere}
+.fact dd .v{font-size:1.0625rem;font-weight:600;letter-spacing:-.01em}
+.fact dd .v.display{font-size:1.5rem;font-weight:inherit;letter-spacing:0}
 
 /* the list of runs: each one is its own small river */
 .h1.runs-h{min-height:0;max-width:none}
@@ -221,7 +264,7 @@ main{display:block}
 .slot p{background:var(--paper);padding:.45rem .8rem;max-width:48ch}
 .slot strong{font-weight:600}
 
-.next{position:relative;display:flex;justify-content:space-between;align-items:baseline;gap:1rem;border-top:1px solid var(--ink);padding:clamp(1rem,2vw,1.75rem) 0;margin-top:var(--sec)}
+.next{position:relative;display:flex;justify-content:space-between;align-items:baseline;gap:1rem;border-top:1px solid var(--ink);padding:clamp(1rem,2vw,1.75rem) 0;margin-top:clamp(2.5rem,5vw,4.5rem)}
 .next .nm{font-size:clamp(2.1rem,5.2vw,4.75rem);display:inline-flex;align-items:center;gap:clamp(.6rem,1.2vw,1.1rem)}
 .next .go{display:inline-block;transition:translate .6s var(--ease)}
 .next.is-back::after{transform-origin:right}
@@ -261,7 +304,7 @@ main{display:block}
 @keyframes pww-sweep{from{left:0}to{left:100vw}}
 
 @media (max-width:1099px){
-  .hero.site .readings{grid-template-columns:repeat(3,1fr)}
+  .readings.six{grid-template-columns:repeat(3,1fr);gap:1.5rem var(--gap)}
   .row{grid-template-columns:minmax(0,4fr) minmax(0,4fr) minmax(0,4fr) 2.5rem}
   .hero{display:block}
   .hero .readings{grid-template-columns:repeat(4,1fr);margin-top:1.75rem}
@@ -280,10 +323,27 @@ main{display:block}
   .row .nm{grid-column:1}.row .ar{grid-column:2;grid-row:1}
   .row .st,.row .val{grid-column:1/3}
   .drylab.thin{display:none}
+  .rhead.hwhead{display:none}
+  .row.hw{grid-template-columns:1fr 1fr;gap:.7rem .75rem}
+  .row.hw .nm{grid-column:1}.row.hw .ar{grid-column:2;grid-row:1}
+  .row.hw .cell{grid-column:auto;display:flex;flex-direction:column}
+  .cell .lab{display:block}
+  .facts{grid-template-columns:1fr}
+  .facts h3{min-height:0}
+  :root{--gut:5.1rem}
+  .ylab{font-size:.72rem;left:calc(100% + .4rem)}
+  .readings.six{grid-template-columns:repeat(2,1fr)}
+  .hero .reading dd{flex-wrap:wrap;white-space:normal}
+  .row.hw[data-state=absent] .cell~.cell{display:none}
+  .hero.sub .h1{min-height:2.05em}
+  .hero.solo .h1{min-height:3.05em}
   .rhead{display:none}
   .row.run{grid-template-columns:1fr 2.5rem;gap:.6rem .75rem}
   .row.run .who{grid-column:1}
-  .row.run .strip,.row.run .val,.row.run .st{grid-column:1/3}
+  .row.run{grid-template-columns:1fr auto}
+  .row.run .strip{grid-column:1/3}
+  .row.run .val{grid-column:1}.row.run .st{grid-column:2;justify-self:end;align-self:baseline}
+  .row.run .strip svg{height:1.6rem}
   .only-phone{display:inline}
   .feed{margin-left:0}
   .nav ul{flex-wrap:wrap;row-gap:0}
@@ -292,8 +352,6 @@ main{display:block}
   .gauge .tag{font-size:.75rem}
   .sechead p{flex-basis:100%}
   .axis .long,.drylab .long{display:none}
-  .hero.site .readings{grid-template-columns:repeat(2,1fr)}
-  .readings.three .reading:last-child{grid-column:1/-1}
   .steps .latest{order:3}
   .curtain{--top:6.4rem}
   .capact{flex-direction:column}

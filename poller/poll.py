@@ -19,20 +19,27 @@ import wb  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, 'data')
 RUNS = os.path.join(DATA, 'runs')
-SCHEMA = 2   # raise to refetch every run
+SCHEMA = 4   # raise to refetch every run
 
 LIST = '''query($e:String!,$p:String!,$c:String){ project(name:$p, entityName:$e){ runCount
   runs(first:100, after:$c, order:"-created_at"){ pageInfo{ hasNextPage endCursor }
     edges{ node{ name displayName state createdAt heartbeatAt historyLineCount } } } } }'''
-KEYS = '''query($e:String!,$p:String!,$n:String!){ project(name:$p, entityName:$e){ run(name:$n){ historyKeys } } }'''
+KEYS = '''query($e:String!,$p:String!,$n:String!){ project(name:$p, entityName:$e){ run(name:$n){ historyKeys config } } }'''
+CONF = '''query($e:String!,$p:String!,$n:String!){ project(name:$p, entityName:$e){ run(name:$n){ config } } }'''
 HIST = '''query($e:String!,$p:String!,$n:String!,$a:Int64!,$b:Int64!,$s:Int!){ project(name:$p, entityName:$e){
   run(name:$n){ history(minStep:$a, maxStep:$b, samples:$s) } } }'''
 
 RUN_FIELDS = {'round': 'round', 'ts': '_timestamp', 'loss': 'train/loss', 'evl': 'eval/loss',
               'tput': 'throughput/tokens_per_s_combined', 'cum': 'train/cum_tokens', 'step': 'train/step',
-              'secs': 'train/round_seconds', 'total': 'train/tokens_this_round'}
+              'secs': 'train/round_seconds', 'total': 'train/tokens_this_round', 'gbs': 'train/global_batch_size',
+              'gbt': 'train/global_batch_tokens', 'lr': 'train/lr', 'steps': 'train/steps_this_round'}
 SITE_FIELDS = {'tok': 'tokens_this_round', 'drift': 'drift_ratio', 'tps': 'tokens_per_s', 'mfu': 'mfu_pct',
-               'mem': 'peak_memory_gib', 'watts': 'power_watts'}
+               'mem': 'peak_memory_gib', 'watts': 'power_watts', 'tfl': 'tflops_per_rank', 'ranks': 'dp_degree', 'bs': 'batch_size'}
+# what a run page says about the aggregator itself, and what the worker runs say about the model they train
+AGG_CONF = ['server_learning_rate', 'server_momentum', 'protocol', 'transport', 'num_rounds', 'round_timeout', 'min_clients', 'config']
+WORKER_CONF = ['model.name', 'model.flavor', 'model.hf_assets_path', 'training.seq_len', 'training.dataset_path', 'training.dtype',
+               'training.steps', 'training.max_norm', 'optimizer.name', 'optimizer.beta1', 'optimizer.beta2', 'optimizer.weight_decay',
+               'lr_scheduler.decay_type', 'flower.wire_dtype']
 
 
 def write(path, obj):
@@ -51,6 +58,24 @@ def read(path, default=None):
         return default
 
 
+def flat(o, pre=''):
+    out = {}
+    for k, x in o.items():
+        if isinstance(x, dict) and set(x) <= {'value', 'desc'}:
+            x = x.get('value')
+        if isinstance(x, dict):
+            out.update(flat(x, pre + k + '.'))
+        else:
+            out[pre + k] = x
+    return out
+
+
+def conf(text, keys):
+    """The chosen settings of a run's W&B config. A path keeps only its last part: the rest names people and projects."""
+    c = flat({k: x for k, x in json.loads(text or '{}').items() if not k.startswith('_')})
+    return {k: (os.path.basename(c[k].rstrip('/')) if isinstance(c[k], str) and '/' in c[k] else c[k]) for k in keys if c.get(k) is not None}
+
+
 def list_runs(cfg):
     out, cursor, count = [], None, 0
     while True:
@@ -67,11 +92,12 @@ def list_runs(cfg):
 def fetch(cfg, node):
     """Full history of one run, or the reason it is not an aggregator run with rounds."""
     v = {'e': cfg['WANDB_ENTITY'], 'p': cfg['WANDB_PROJECT'], 'n': node['name']}
-    hk = wb.gql(KEYS, v)['project']['run']['historyKeys'] or {}
+    got = wb.gql(KEYS, v)['project']['run']
+    hk = got['historyKeys'] or {}
     keys = hk.get('keys') or {}
     sites = sorted(k.split('/')[1] for k in keys if k.startswith('cluster/') and k.endswith('/tokens_this_round'))
     if 'round' not in keys or not sites:
-        return None, 'worker'
+        return {'worker': conf(got['config'], WORKER_CONF)}, 'worker'
     last, rows, a = int(hk.get('lastStep') or 0), [], 0
     while a <= last:
         h = wb.gql(HIST, dict(v, a=a, b=a + 2000, s=2000), timeout=90)['project']['run']['history']
@@ -84,6 +110,7 @@ def fetch(cfg, node):
         return None, 'backfilled'   # every round stamped in the same second: no timing to draw
     col = lambda k: [r.get(k) for r in rows]
     run = {name: col(key) for name, key in RUN_FIELDS.items()}
+    run['conf'] = conf(got['config'], AGG_CONF)
     run['sites'] = {s: {name: col(f'cluster/{s}/{key}') for name, key in SITE_FIELDS.items()} for s in sites}
     return run, None
 
@@ -92,6 +119,7 @@ def one_pass(cfg):
     now = int(time.time())
     index = read(os.path.join(DATA, 'index.json'), {}) or {}
     known = {r['id']: r for r in index.get('runs', [])} if index.get('schema') == SCHEMA else {}
+    workers = (read(os.path.join(DATA, 'workers.json'), {}) or {}) if known else {}
     nodes, count = list_runs(cfg)
     runs, changed = [], False
     for node in nodes:
@@ -107,7 +135,9 @@ def one_pass(cfg):
         else:
             run, why = fetch(cfg, node)
             meta['skip'] = why
-            if run:
+            if run and why == 'worker':
+                workers[rid] = run['worker']
+            elif run:
                 write(os.path.join(RUNS, rid + '.json'), dict(run, **{k: meta[k] for k in ('id', 'name', 'state', 'created', 'heartbeat')}))
             changed = True
         if old and old.get('heartbeat') != meta['heartbeat'] and meta['state'] == 'running':
@@ -115,6 +145,7 @@ def one_pass(cfg):
         runs.append(meta)
     if set(known) != {r['id'] for r in runs}:
         changed = True
+    write(os.path.join(DATA, 'workers.json'), {k: v for k, v in workers.items() if k in {r['id'] for r in runs}})
     write(os.path.join(DATA, 'index.json'), {'schema': SCHEMA, 'project': cfg['WANDB_PROJECT'], 'count': count, 'runs': runs})
     return changed, now
 

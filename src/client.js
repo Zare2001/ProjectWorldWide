@@ -33,7 +33,9 @@ document.addEventListener('click', (e) => {
   const to = $$('.nav a').find((l) => new URL(l.href).pathname === u.pathname);
   curtainTag.textContent = to ? to.textContent : '';
   under();
-  for (const l of $$('.nav a')) { if (new URL(l.href).pathname === u.pathname) l.setAttribute('aria-current', 'page'); else l.removeAttribute('aria-current'); }
+  /* the bar the link sits in moves its mark at once; the other bar is left as it is */
+  const bar = a.closest('.nav');
+  if (bar) for (const l of $$('a', bar)) { if (l === a) l.setAttribute('aria-current', 'page'); else l.removeAttribute('aria-current'); }
   gsap.fromTo(curtain, { xPercent: -100.5, visibility: 'visible' }, { xPercent: 0, duration: 0.5, onComplete() { location.href = a.href; } });
 });
 addEventListener('pageshow', (e) => {
@@ -50,9 +52,9 @@ if (STILL) { /* everything is already in place */ } else if ('IntersectionObserv
     if (!now.length) return;
     now.forEach((el) => seen.unobserve(el));
     const d = arriving ? 0.3 : 0.05, lines = now.filter((el) => !strips.includes(el)), rivers = now.filter((el) => strips.includes(el));
-    if (lines.length) gsap.to(lines, { scaleX: 1, duration: 0.8, stagger: 0.05, delay: d, transformOrigin: 'left center' });
+    if (lines.length) gsap.to(lines, { scaleX: 1, duration: 0.5, stagger: 0.02, delay: d, transformOrigin: 'left center' });
     /* each run's small river flows in from its source, like the large one */
-    if (rivers.length) gsap.fromTo(rivers, { clipPath: 'inset(0% 100% 0% 0%)' }, { clipPath: 'inset(0% 0% 0% 0%)', duration: 0.9, stagger: 0.06, delay: d, onComplete() { rivers.forEach((el) => { el.style.clipPath = 'none'; }); } });
+    if (rivers.length) gsap.fromTo(rivers, { clipPath: 'inset(0% 100% 0% 0%)' }, { clipPath: 'inset(0% 0% 0% 0%)', duration: 0.6, stagger: 0.03, delay: d, onComplete() { rivers.forEach((el) => { el.style.clipPath = 'none'; }); } });
   }, { rootMargin: '0px 0px -6% 0px' });
   [...draws, ...strips].forEach((el) => seen.observe(el));
 } else { gsap.set(draws, { scaleX: 1 }); gsap.set(strips, { clipPath: 'none' }); }
@@ -61,12 +63,12 @@ if (STILL) { /* everything is already in place */ } else if ('IntersectionObserv
 let busy = () => false;
 const fig = $('.fig');
 if (fig && window.RUN) {
-  const R = window.RUN, rd = reader(R), focus = fig.dataset.site || null;
+  const R = window.RUN, rd = reader(R), focus = fig.dataset.site || fig.dataset.view || null;
   const gauge = $('.gauge', fig), river = $('.river svg', fig);
   const latest = $('[data-latest]'), earlier = $('[data-step="-1"]'), later = $('[data-step="1"]');
   const slot = {
     tag: $('[data-r=tag]'), stamp: $('[data-r=stamp]'), sentence: $('[data-r=sentence]'), lede: $('[data-r=lede]'),
-    readings: Object.fromEntries($$('.reading').map((el) => [el.dataset.k, { v: $('.v', el), u: $('.u', el) }])),
+    readings: Object.fromEntries($$('[data-k]').map((el) => [el.dataset.k, { v: $('.v', el), u: $('.u', el) }])),
     rows: $$('.row[data-site]').map((el) => ({ el, id: el.dataset.site, label: $('[data-r=label]', el), value: $('[data-r=value]', el), unit: $('[data-r=unit]', el) })),
   };
   const clamp = (i) => Math.max(0, Math.min(rd.last, Math.round(i)));
@@ -149,8 +151,8 @@ if (fig && window.RUN) {
   } else {
     const d = arriving ? 0.3 : 0.05, f = state.f;
     gsap.set(gauge, { visibility: 'visible', x: 0 });
-    gsap.fromTo(river, { clipPath: 'inset(0% 100% 0% 0%)' }, { clipPath: 'inset(0% 0% 0% 0%)', duration: 1.1, delay: d, onComplete() { gsap.set(river, { clipPath: 'none' }); } });
-    gsap.to(gauge, { x: f * width, duration: 1.1, delay: d, onComplete() { ready = true; place(state.f); } });
+    gsap.fromTo(river, { clipPath: 'inset(0% 100% 0% 0%)' }, { clipPath: 'inset(0% 0% 0% 0%)', duration: 0.7, delay: d, onComplete() { gsap.set(river, { clipPath: 'none' }); } });
+    gsap.to(gauge, { x: f * width, duration: 0.7, delay: d, onComplete() { ready = true; place(state.f); } });
   }
 
   /* idle: a current runs through every stream that is live at the latest round */
@@ -167,6 +169,7 @@ function ages() {
   const t = Date.now() / 1000;
   if (feed) {
     const age = t - (feed.read_at || 0), bad = !feed.read_at || age > 240;
+    for (const el of feedEls) el.classList.toggle('late', bad);
     for (const el of feedEls) put(el, !feed.read_at ? 'W&B not read yet.' : bad ? `W&B not read for ${dur(age)}.` : `W&B read ${dur(age)} ago.`);
     /* a live page that can no longer be refreshed dims what it shows */
     html.classList.toggle('feed-stale', bad && meta.live === '1');

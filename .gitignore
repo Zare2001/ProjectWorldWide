@@ -9,3 +9,4 @@ dist.next/
 dist.prev/
 stage*/
 __pycache__/
+.jury/

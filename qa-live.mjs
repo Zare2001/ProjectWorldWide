@@ -18,7 +18,7 @@ function simulate(upto, ago) {
   const d = JSON.parse(fs.readFileSync(f, 'utf8'));
   const cut = (a) => a.slice(0, upto);
   const shift = now() - ago - d.ts[upto - 1];
-  for (const k of ['round', 'loss', 'evl', 'tput', 'cum', 'step', 'secs', 'total']) d[k] = cut(d[k]);
+  for (const k of ['round', 'loss', 'evl', 'tput', 'cum', 'step', 'secs', 'total', 'gbs', 'gbt', 'lr', 'steps']) d[k] = cut(d[k]);
   d.ts = cut(d.ts).map((t) => t + shift);
   for (const s of Object.values(d.sites)) for (const k of Object.keys(s)) s[k] = cut(s[k]);
   d.state = 'running';
@@ -69,6 +69,13 @@ await pg.screenshot({ path: '.look/live-stale.png' });
 await pg.goto('http://127.0.0.1:4401/runs/', { waitUntil: 'load' }); await pg.waitForTimeout(2600);
 console.log('6 runs list      ', await pg.evaluate(() => document.querySelector('h1').textContent + ' | ' + document.querySelector('.row.run .st').textContent.trim()));
 await pg.screenshot({ path: '.look/live-runs.png' });
+
+// the tabs of the live run speak in the present tense too
+for (const tab of ['training', 'hardware']) {
+  await pg.goto(`http://127.0.0.1:4401/runs/3c2nq5i4/${tab}/`, { waitUntil: 'load' }); await pg.waitForTimeout(2600);
+  console.log(`7 live ${tab}   `, JSON.stringify(await read()));
+}
+await pg.screenshot({ path: '.look/live-hardware.png' });
 console.log(errs.length ? errs : 'no errors');
 await b.close();
 fs.rmSync(SIM, { recursive: true, force: true });

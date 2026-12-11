@@ -68,7 +68,8 @@ export function reader(R) {
 
   /** Line under the status: which round the page is reading. */
   function stamp(i) {
-    const lead = i === last ? `${R.live ? 'Latest' : 'Last'} round, ${i + 1} of ${R.n}.` : `Round ${i + 1} of ${R.n}.`;
+    /* the newest round is read against the plan, so a run that stopped early does not look complete */
+    const lead = i === last ? `${R.live ? 'Latest' : 'Last'} round, ${i + 1} of ${R.plan >= R.n ? `${grp(R.plan)} planned` : R.n}.` : `Round ${i + 1} of ${R.n}.`;
     return `${lead} ${date(R.ts[i])}, ${time(R.ts[i])} ${zone(R.ts[i])}.`;
   }
   const tag = (i) => `Round ${i + 1} · ${when(R.ts[i])}`;
@@ -78,11 +79,11 @@ export function reader(R) {
     const now = isNow(i);
     if (present(id, i)) {
       const others = members(i).filter((x) => x !== id).map(name);
-      const verb = now ? 'Training' : 'Trained', was = now ? 'Training' : 'Was training';
+      const was = now ? 'Training' : 'Was training';
       return {
         state: others.length ? 'federated' : 'solo',
-        label: others.length ? `${verb} with ${list(others)}` : `${verb} alone`,
-        value: mtok(R.tok[id][i]), unit: 'M tok this round',
+        label: R.drift[id][i] == null ? 'In this round' : `Drift ratio ${(R.drift[id][i] * 100).toFixed(4)} %`,
+        value: mtok(R.tok[id][i]), unit: others.length ? `M of ${mtok(members(i).reduce((t, x) => t + R.tok[x][i], 0))} M tok this round` : 'M tok this round',
         line: others.length ? `${was} with ${list(others)}.` : `${was} alone.`,
       };
     }
@@ -95,6 +96,13 @@ export function reader(R) {
     };
   }
 
+  /* tokens a site has added up to and including round i: the sum of its logged rounds */
+  const sums = {};
+  function given(id, i) {
+    if (!sums[id]) { let t = 0; sums[id] = R.tok[id].map((v) => (t += v || 0)); }
+    return sums[id][i];
+  }
+
   const val = (key, label, v, fmt, unit, why = 'Not logged') => (v == null ? { key, label, value: '', why } : { key, label, value: fmt(v), unit });
 
   /** The four readings of the overview. `why` replaces a value the source does not hold. */
@@ -102,7 +110,7 @@ export function reader(R) {
     return [
       val('loss', 'Train loss', R.loss[i], (v) => v.toFixed(3), 'nat'),
       val('eval', 'Eval loss', R.evl[i], (v) => v.toFixed(3), 'nat', 'Not evaluated'),
-      val('tput', 'Combined throughput', R.tput[i], grp, 'tok/s'),
+      val('tput', SITES.length > 1 ? 'Combined throughput' : 'Throughput', R.tput[i], grp, 'tok/s'),
       val('cum', 'Tokens trained', R.cum[i], (v) => (v / 1e9).toFixed(2), 'B tok'),
     ];
   }
@@ -111,15 +119,56 @@ export function reader(R) {
   function siteReadings(id, i) {
     const p = present(id, i), why = p ? 'Not logged' : 'Absent', h = R.hw[id];
     const at = (a) => (p && a ? a[i] : null);
+    /* a site's number is read against the total it is part of, when there is more than one site */
+    const many = SITES.length > 1, all = members(i).reduce((t, x) => t + R.tok[x][i], 0);
     return [
-      val('tok', 'Tokens this round', at(R.tok[id]), mtok, 'M tok', why),
+      val('tok', 'Tokens this round', at(R.tok[id]), mtok, many && all ? `M of ${mtok(all)} M tok` : 'M tok', why),
       val('drift', 'Drift ratio', at(R.drift[id]), (v) => (v * 100).toFixed(4), '%', why),
       { key: 'rounds', label: 'Rounds taken part in', value: String(rounds(id, i)), unit: `of ${i + 1}` },
-      val('tps', 'Throughput', at(h.tps), grp, 'tok/s', why),
+      val('given', 'Tokens contributed so far', given(id, i), (v) => (v / 1e9).toFixed(2), many && R.cum[i] != null ? `B of ${(R.cum[i] / 1e9).toFixed(2)} B tok` : 'B tok'),
+      val('tps', 'Throughput', at(h.tps), grp, many && R.tput[i] != null ? `tok/s of ${grp(R.tput[i])}` : 'tok/s', why),
+      val('tfl', 'Compute per rank', at(h.tfl), (v) => v.toFixed(1), 'TFLOP/s', why),
       val('mfu', 'Model FLOPs utilisation', at(h.mfu), (v) => v.toFixed(1), '%', why),
       val('mem', 'Peak GPU memory', at(h.mem), (v) => v.toFixed(1), 'GiB', why),
       val('watts', 'Power of one GPU', at(h.watts), grp, 'W', why),
+      val('ranks', 'Ranks', at(h.ranks), String, 'ranks', why),
     ];
+  }
+
+  /** Training tab: what one optimiser step was made of. It changes when a site joins or leaves. */
+  const few = ['no', 'one', 'two', 'three', 'four', 'five', 'six'];
+  function batchSentence(i) {
+    const m = members(i).length, b = R.gbs[i];
+    if (b == null) return 'No batch size was logged this round.';
+    return `Each step ${isNow(i) ? 'draws' : 'drew'} ${grp(b)} sequences from ${few[m] || m} ${m === 1 ? 'site' : 'sites'}.`;
+  }
+  function trainingReadings(i) {
+    const m = SITES.filter((s) => present(s.id, i) && R.bs[s.id] && R.bs[s.id][i] != null);
+    const [loss, evl] = readings(i);
+    return [
+      loss, evl,
+      val('lr', 'Learning rate', R.lr[i], (v) => (v * 1e4).toFixed(2), '× 10⁻⁴'),
+      val('split', 'Batch size by site', m.length ? m : null, (a) => a.map((s) => grp(R.bs[s.id][i])).join(' + '), m.length ? `seq, ${m.map((s) => s.name).join(' + ')}` : ''),
+    ];
+  }
+
+  /** Hardware tab: what every site's machines reported with the round. */
+  function speedSentence(i) {
+    const m = members(i).map(name), now = isNow(i), v = R.tput[i];
+    if (!m.length || v == null) return sentence(i);
+    return `${list(m)} ${m.length === 1 ? (now ? 'is' : 'was') : (now ? 'are' : 'were')} processing ${grp(v)} tokens a second.`;
+  }
+  function hardwareReadings(i) {
+    return SITES.flatMap((s) => {
+      const p = present(s.id, i), why = p ? 'Not logged' : 'Absent in this round', h = R.hw[s.id], at = (a) => (p && a ? a[i] : null);
+      return [
+        val(`tps:${s.id}`, 'Throughput', at(h.tps), grp, 'tok/s', why),
+        val(`tfl:${s.id}`, 'Compute per rank', at(h.tfl), (v) => v.toFixed(1), 'TFLOP/s', why),
+        val(`mfu:${s.id}`, 'Model FLOPs utilisation', at(h.mfu), (v) => v.toFixed(1), '%', why),
+        val(`watts:${s.id}`, 'Power of one GPU', at(h.watts), grp, 'W', why),
+        val(`ranks:${s.id}`, 'Ranks', at(h.ranks), String, 'ranks', why),
+      ];
+    });
   }
 
   /** Round whose time is nearest to fraction f of the axis. */
@@ -137,13 +186,15 @@ export function reader(R) {
   /** Everything a page says for round i. `focus` is the site of a site page. */
   function view(i, focus) {
     const v = { tag: tag(i), stamp: stamp(i), rows: {} };
-    if (focus) { v.lede = site(focus, i).line; v.readings = siteReadings(focus, i); } else { v.sentence = sentence(i); v.readings = readings(i); }
+    if (focus === '@training') { v.sentence = batchSentence(i); v.readings = trainingReadings(i); }
+    else if (focus === '@hardware') { v.sentence = speedSentence(i); v.readings = hardwareReadings(i); }
+    else if (focus) { v.lede = site(focus, i).line; v.readings = siteReadings(focus, i); } else { v.sentence = sentence(i); v.readings = readings(i); }
     for (const s of SITES) v.rows[s.id] = site(s.id, i);
     return v;
   }
   /** The same for a moment inside a stretch without rounds: nothing is carried over from its neighbours. */
   function gapView(g, f, focus) {
-    const keys = focus ? ['tok', 'drift', 'rounds', 'tps', 'mfu', 'mem', 'watts'] : ['loss', 'eval', 'tput', 'cum'];
+    const keys = view(last, focus).readings.map((r) => r.key);
     const row = { state: 'absent', label: 'No round logged', value: '', unit: '' };
     return {
       tag: `No round · ${when(R.t0 + f * (R.t1 - R.t0))}`,
@@ -153,5 +204,5 @@ export function reader(R) {
     };
   }
 
-  return { last, name, present, members, rounds, sentence, stamp, tag, site, readings, siteReadings, nearest, frac, gapAt, view, gapView };
+  return { last, name, present, members, rounds, sentence, stamp, tag, site, readings, siteReadings, trainingReadings, hardwareReadings, batchSentence, speedSentence, nearest, frac, gapAt, view, gapView };
 }

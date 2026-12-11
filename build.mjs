@@ -16,6 +16,11 @@ const json = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } 
 const INDEX = json(path.join(DATA, 'index.json'), null);
 if (!INDEX) { console.error('No data/index.json yet. Run: python3 poller/poll.py'); process.exit(1); }
 const FEED = json(path.join(DATA, 'feed.json'), {});
+const WORKERS = Object.values(json(path.join(DATA, 'workers.json'), {}));
+/** A setting every worker run in the project agrees on, or null. Worker runs log each site's own steps. */
+const same = (k) => (WORKERS.length && WORKERS[0][k] !== undefined && WORKERS.every((w) => JSON.stringify(w[k]) === JSON.stringify(WORKERS[0][k])) ? WORKERS[0][k] : null);
+const listed = (a) => a.filter(Boolean).join(', ');
+const num = (v) => (typeof v === 'number' ? v.toLocaleString('en-US') : v);
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const f1 = (v) => +v.toFixed(2);
 const sha = (s) => crypto.createHash('sha1').update(s).digest('hex').slice(0, 8);
@@ -25,7 +30,8 @@ const glyph = '<svg class="glyph" viewBox="0 0 12 12" aria-hidden="true"><rect c
 const sglyph = (state) => `<svg class="glyph" viewBox="0 0 12 12" aria-hidden="true">${state === 'running'
   ? '<circle cx="6" cy="6" r="5.5" fill="currentColor"/>'
   : `<rect x=".5" y=".5" width="11" height="11" fill="none" stroke="currentColor"/><path d="${state === 'finished' ? 'M2.6 6.3l2.3 2.3 4.5-5' : 'M3 3l6 6M9 3l-6 6'}" fill="none" stroke="currentColor" stroke-width="1.4"/>`}</svg>`;
-const reading = (r) => `<div class="reading" data-k="${r.key}"><span class="rule" aria-hidden="true"></span><dt class="small">${r.label}</dt><dd><span class="v display${r.why ? ' none' : ''}">${r.why ? DASH : r.value}</span><span class="u">${r.why || r.unit}</span></dd></div>`;
+const reading = (r) => `<div class="reading${r.key === 'split' ? ' wide' : ''}" data-k="${r.key}"><span class="rule" aria-hidden="true"></span><dt class="small">${r.label}</dt><dd><span class="v display${r.why ? ' none' : ''}">${r.why ? DASH : r.value}</span><span class="u">${r.why || r.unit}</span></dd></div>`;
+const fact = (label, value, unit = '') => (value == null || value === '' ? '' : `<div class="fact"><dt>${label}</dt><dd><span class="v${/^[\d.,]+$/.test(String(value)) ? ' display' : ''}">${esc(value)}</span>${unit ? ` <span class="u">${unit}</span>` : ''}</dd></div>`);
 const feedLine = () => `<span class="feed" data-feed>${FEED.read_at ? `W&amp;B read ${when(FEED.read_at)} ${zone(FEED.read_at)}.` : 'W&amp;B not read yet.'}</span>`;
 
 /* ====================== one run ====================== */
@@ -38,11 +44,15 @@ function makeRun(D, raw) {
   const SITES = siteList(Object.keys(D.sites));
   const live = D.state === 'running';
   const pick = (k) => Object.fromEntries(SITES.map((s) => [s.id, D.sites[s.id][k]]));
+  /* the rounds the sites' own schedule allows: their planned steps over the steps of a round, when every round had the same */
+  const perRound = [...new Set(D.steps.filter((v) => v != null))], LIMIT = (D.conf && D.conf.num_rounds) || 0;
+  const PLAN = perRound.length === 1 && typeof same('training.steps') === 'number' ? Math.min(Math.round(same('training.steps') / perRound[0]), LIMIT || Infinity) : 0;
   const R = {
     n, t0: ts[0] - MED, t1: ts[n - 1], ts, med: MED, live, sites: SITES,
+    gbs: D.gbs, gbt: D.gbt, lr: D.lr, steps: D.steps,
     loss: D.loss, evl: D.evl, tput: D.tput.map((v) => (v == null ? null : Math.round(v))), cum: D.cum, step: D.step,
-    tok: pick('tok'), drift: pick('drift'),
-    hw: Object.fromEntries(SITES.map((s) => [s.id, { tps: D.sites[s.id].tps, mfu: D.sites[s.id].mfu, mem: D.sites[s.id].mem, watts: D.sites[s.id].watts }])),
+    tok: pick('tok'), drift: pick('drift'), bs: pick('bs'), plan: PLAN,
+    hw: Object.fromEntries(SITES.map((s) => [s.id, { tps: D.sites[s.id].tps, mfu: D.sites[s.id].mfu, mem: D.sites[s.id].mem, watts: D.sites[s.id].watts, tfl: D.sites[s.id].tfl, ranks: D.sites[s.id].ranks }])),
   };
   const rd = reader(R);
   const LAST = n - 1;
@@ -149,10 +159,12 @@ function makeRun(D, raw) {
     .map((g) => `<span class="drylab small${g.x1 - g.x0 < 220 ? ' tight' : ''}${g.x1 - g.x0 < 240 ? ' thin' : ''}" style="left:${f1((g.x0 + g.x1) / 20)}%"><span class="long">No round logged for </span>${dur(g.s)}</span>`).join('');
 
   const pts = (p) => p.map(([x, y]) => `${f1(x)} ${f1(y)}`).join('L');
-  const losses = R.loss.filter((v) => v != null);
+  const losses = [...R.loss, ...R.evl].filter((v) => v != null);
+  const hasEval = R.evl.some((v) => v != null);
   const LMAX = Math.max(...losses), LMIN = Math.min(...losses) * 0.97;
   const LY = (v) => (Math.log(LMAX / v) / Math.log(LMAX / LMIN)) * 100;
-  const lossPaths = () => segs.map(([a, b]) => { const p = []; for (let i = a; i <= b; i++) if (R.loss[i] != null) p.push([X(ts[i]), LY(R.loss[i])]); return p.length > 1 ? `<path d="M${pts(p)}"/>` : ''; }).join('');
+  const lossLine = (arr, cls) => segs.map(([a, b]) => { const q = []; for (let i = a; i <= b; i++) if (arr[i] != null) q.push([X(ts[i]), LY(arr[i])]); return q.length > 1 ? `<path${cls ? ` class="${cls}"` : ''} d="M${pts(q)}"/>` : q.length && !cls ? `<path class="pt" d="M${pts(q)}h0"/>` : ''; }).join('');
+  const lossPaths = () => (hasEval ? lossLine(R.evl, 'ev') : '') + lossLine(R.loss, '');
   let lossGrid = [3, 4, 5, 7, 10].filter((v) => v > LMIN * 1.03 && v <= LMAX);
   if (lossGrid.length < 2) lossGrid = Array.from({ length: 30 }, (_, k) => 2 + k * 0.5).filter((v) => v > LMIN * 1.02 && v <= LMAX).slice(0, 4);
   const pulls = () => { let s = ''; for (let i = 1; i < n; i++) if (R.step[i] != null && R.step[i - 1] != null && R.step[i] < R.step[i - 1]) s += `<span class="pull" style="left:${f1(X(ts[i]) / 10)}%"><span class="small">Step went from ${grp(R.step[i - 1])} to ${grp(R.step[i])}</span></span>`; return s; };
@@ -171,30 +183,60 @@ function makeRun(D, raw) {
   }
 
   const first = R.loss.find((v) => v != null), lastLoss = [...R.loss].reverse().find((v) => v != null);
-  function figure(focus) {
+  /** One chart under the river, on the river's time axis. `series` is one line per entry; `step` draws a level per round. */
+  function track({ title, unit, series, step = false, fmt = grp, aria, size = '' }) {
+    const all = series.flatMap((q) => (q.arr || []).filter((v) => v != null));
+    if (!all.length) return `<div class="loss"><span class="ytitle small muted">${title}</span><div class="plot none"><p class="small muted">${DASH} Not logged in this run.</p></div></div>`;
+    const max = Math.max(...all), top = max * 1.14, Y = (v) => 100 - (v / top) * 100;
+    const p10 = 10 ** Math.floor(Math.log10(max / 2)), unitStep = [5, 2.5, 2, 1].map((m) => m * p10).find((v) => v <= max / 2) || p10;
+    const levels = [...new Set(all)].sort((x, y) => x - y);
+    /* a level chart names its own levels; any other chart gets round numbers */
+    const grid = step && levels.length <= 4 ? levels : [1, 2, 3, 4].map((k) => +(k * unitStep).toPrecision(6)).filter((v) => v <= max * 1.001).slice(-3);
+    let paths = '';
+    for (const q of series) for (const [a2, b2] of segs) {
+      let run = [];
+      const flush = () => { if (run.length) paths += `<path class="ln${run.length === 1 ? ' pt' : ''}${q.hue ? ` ${q.hue}` : ''}" d="M${pts(run)}${run.length === 1 ? 'h0' : ''}"/>`; run = []; };
+      for (let i = a2; i <= b2; i++) {
+        const v = q.arr ? q.arr[i] : null;
+        if (v == null) { flush(); continue; }
+        if (step) run.push([span(i, a2)[0], Y(v)], [X(ts[i]), Y(v)]); else { if (!run.length && i === a2) run.push([span(i, a2)[0], Y(v)]); run.push([X(ts[i]), Y(v)]); }
+      }
+      flush();
+    }
+    /* two labels that would touch keep the upper one */
+    const named = [...grid].reverse().filter((v, k, a) => k === 0 || a.slice(0, k).every((u) => Math.abs(Y(u) - Y(v)) >= 15));
+    return `<div class="loss${size ? ` ${size}` : ''}"><span class="ytitle small muted">${title}</span><div class="plot">
+      <svg viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="${esc(aria)}">${grid.map((v) => `<line class="grid" x1="0" x2="1000" y1="${f1(Y(v))}" y2="${f1(Y(v))}" vector-effect="non-scaling-stroke"/>`).join('')}${paths}</svg>
+      ${named.map((v) => `<span class="ylab small muted" style="top:${f1(Y(v))}%"><span class="n">${fmt(v)}</span> ${unit}</span>`).join('')}
+    </div></div>`;
+  }
+  const lossTrack = (tall = false) => `<div class="loss${tall === 'mid' ? ' mid' : tall ? ' tall' : ''}"><span class="ytitle small muted">${hasEval ? 'Loss, log scale. Train solid, eval dashed.' : 'Train loss per round, log scale'}</span><div class="plot">
+      <svg viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="${hasEval ? 'Train and eval loss' : 'Train loss'} per round. Train loss went from ${first.toFixed(2)} nat at the first round to ${lastLoss.toFixed(2)} nat at round ${n}.">${lossGrid.map((v) => `<line class="grid" x1="0" x2="1000" y1="${f1(LY(v))}" y2="${f1(LY(v))}" vector-effect="non-scaling-stroke"/>`).join('')}${lossPaths()}</svg>
+      ${lossGrid.map((v) => `<span class="ylab small muted" style="top:${f1(LY(v))}%"><span class="n">${v}</span> nat</span>`).join('')}
+      ${pulls()}
+    </div></div>`;
+
+  /** The river with the charts that share its time axis. `strip` shrinks the river to a band. */
+  function figure({ focus = null, view = null, strip = false, labels = !strip, tracks = [], cap = '' }) {
     const me = focus && SITES.find((s) => s.id === focus);
     const legend = focus
       ? `<li>${dot(me.hue)}${me.name}</li>${SITES.length > 1 ? '<li><span class="dot" style="background:var(--ghost)" aria-hidden="true"></span>Other sites</li>' : ''}`
-      : SITES.map((s) => `<li>${dot(s.hue)}${s.name}</li>`).join('');
+      : SITES.length > 1 ? SITES.map((s) => `<li>${dot(s.hue)}${s.name}</li>`).join('') : '';
     return `
 <div class="figure" data-panel>
-  <ul class="legend small">${legend}
+  <ul class="legend small"${legend ? '' : ' aria-hidden="true"'}>${legend}
   </ul>
-  <div class="fig" tabindex="0" role="slider" aria-label="Round the page reads" aria-valuemin="1" aria-valuemax="${n}" aria-valuenow="${n}" aria-valuetext="${esc(rd.tag(LAST))}"${focus ? ` data-site="${focus}"` : ''}>
-    <div class="river">
+  <div class="fig" tabindex="0" role="slider" aria-label="Round the page reads" aria-valuemin="1" aria-valuemax="${n}" aria-valuenow="${n}" aria-valuetext="${esc(rd.tag(LAST))}"${focus ? ` data-site="${focus}"` : ''}${view ? ` data-view="${view}"` : ''}>
+    <div class="river${strip ? ' strip' : ''}">
       <svg viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" aria-label="Tokens per round from each site over the run. ${SITES.map((s) => `${s.name} took part in ${rd.rounds(s.id, LAST)} of ${n} rounds`).join(', ')}.">${bands(focus)}${tenths()}${dry()}${currents()}</svg>
-      ${dryLabels()}
+      ${labels ? dryLabels() : ''}
     </div>
-    ${focus ? '' : `<div class="loss"><span class="ytitle small muted">Train loss per round, log scale</span><div class="plot">
-      <svg viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="Train loss per round, from ${first.toFixed(2)} nat at the first round to ${lastLoss.toFixed(2)} nat at round ${n}.">${lossGrid.map((v) => `<line class="grid" x1="0" x2="1000" y1="${f1(LY(v))}" y2="${f1(LY(v))}" vector-effect="non-scaling-stroke"/>`).join('')}${lossPaths()}</svg>
-      ${lossGrid.map((v) => `<span class="ylab small muted" style="top:${f1(LY(v))}%"><span class="n">${v}</span> nat</span>`).join('')}
-      ${pulls()}
-    </div></div>`}
+    ${tracks.join('\n    ')}
     <div class="axis small muted" aria-hidden="true">${ticks().map((k, i) => `<span${k.x > 560 || i % 2 ? ' class="late"' : ''} style="left:${f1(k.x / 10)}%">${k.label}</span>`).join('')}<span class="end" style="left:100%"><span class="short">${day(R.t1)}, </span>${time(R.t1)}<span class="long"> ${zone(R.t1)}</span></span></div>
     <div class="gauge" aria-hidden="true" style="left:100%"><span class="tag small" data-r="tag">${esc(rd.tag(LAST))}</span></div>
   </div>
   <div class="capact">
-    <p class="cap small muted"><span class="by-mouse">Move along the river to read any round, and click to hold one.</span><span class="by-touch">Drag along the river to read any round.</span> Width is tokens per round. A fine line marks every tenth round. A dotted line is a stretch with no round.${live ? ' White dashes run through the streams that are training now.' : ''} ${focus ? 'Drift ratio is the size of this site\'s weight change in a round, relative to the weights it started from.' : 'Loss is in nats, the natural-log unit of cross-entropy.'}</p>
+    <p class="cap small muted"><span class="by-mouse">Move along the ${strip ? 'charts' : 'river'} to read any round, and click to hold one.</span><span class="by-touch">Drag along the ${strip ? 'charts' : 'river'} to read any round.</span> ${cap}</p>
     <div class="steps small"><button class="latest" type="button" data-latest hidden>Back to the ${live ? 'latest' : 'last'} round</button><button class="step" type="button" data-step="-1" aria-label="Earlier round"><span aria-hidden="true">←</span></button><button class="step" type="button" data-step="1" aria-label="Later round" disabled><span aria-hidden="true">→</span></button></div>
   </div>
 </div>`;
@@ -218,48 +260,127 @@ function makeRun(D, raw) {
     <span class="ar" aria-hidden="true">→</span></a></li>`;
   }
 
+  /** The views of one run. They sit with the run, so the top bar can stay the same on every page. */
+  const tabs = (cur, home = false, here = null) => `<nav class="nav tabs small" aria-label="Views of this run"><ul>${[['river', home ? '/' : base, 'River'], ['training', `${base}training/`, 'Training'], ['hardware', `${base}hardware/`, 'Hardware']]
+    .map(([id, href, label]) => `<li><a href="${href}"${id === cur ? ' aria-current="page"' : ''}><span class="in">${label}</span></a></li>`).join('')}${here ? `<li><a href="${base}${here.id}/" aria-current="page">${dot(here.hue)}<span class="in">${here.name}</span></a></li>` : ''}</ul></nav>`;
+  const next = (href, hint, label) => `<div class="wrap"><a class="next" href="${href.startsWith('/') ? href : base + href}"><span class="go"><span class="small muted">${hint}</span><br><span class="nm display"><span>${label}</span></span></span><span class="ar" aria-hidden="true">→</span></a></div>`;
+  const stampLine = (home = false) => `<p class="stamp small muted">${status(home)}<span data-r="stamp">${rd.stamp(LAST)}</span>${feedLine()}</p>`;
+  const BAND = 'The band on top is tokens per round, by site.';
+
   function overview(home) {
+    const one = SITES.length === 1;
     return `
 <section class="state wrap">
-  <p class="stamp small muted">${status(home)}<span data-r="stamp">${rd.stamp(LAST)}</span>${feedLine()}</p>
+  ${tabs('river', home)}
+  ${stampLine(home)}
   <div class="hero" data-panel>
     <h1 class="h1 display" data-r="sentence">${rd.sentence(LAST)}</h1>
     <dl class="readings">${rd.readings(LAST).map(reading).join('')}</dl>
   </div>
-  ${figure(null)}
+  ${figure({ strip: one, labels: true, tracks: [lossTrack(one || 'mid')], cap: `${one ? 'The band on top is tokens per round.' : 'Width is tokens per round.'} A fine line marks every tenth round. A dotted line is a stretch with no round.${live ? ' White dashes run through the streams that are training now.' : ''}` })}
 </section>
 <section class="sec wrap" aria-labelledby="sites">
-  <div class="sechead"><h2 class="h2 display" id="sites">${SITES.length === 1 ? 'Site' : 'Sites'}</h2><p class="small muted">${SITES.length === 1 ? 'The row follows' : 'Each row follows'} the round the gauge is on.</p></div>
+  <div class="sechead"><h2 class="h2 display" id="sites">${one ? 'Site' : 'Sites'}</h2><p class="small muted">${one ? 'The row follows' : 'Each row follows'} the round the gauge is on.</p></div>
   <ul class="rows" data-panel>${SITES.map(siteRow).join('')}</ul>
+  <p class="small muted note">A ticked box is a site that took part in the round, an empty box one that did not. Drift ratio is the size of a site's weight change in a round, relative to the weights it started from.</p>
 </section>
-<div class="wrap"><a class="next" href="/runs/"><span class="go"><span class="small muted">Every run in the project</span><br><span class="nm display"><span>Runs</span></span></span><span class="ar" aria-hidden="true">→</span></a></div>`;
+${next('training/', 'Loss, batch size and learning rate', 'Training')}`;
   }
 
   function sitePage(s) {
     const v = rd.site(s.id, LAST), all = rd.siteReadings(s.id, LAST);
     const k = SITES.findIndex((x) => x.id === s.id), nx = SITES[k + 1];
     const hw = Object.values(R.hw[s.id]).some((a) => a && a.some((x) => x != null));
+    const power = R.hw[s.id].watts && R.hw[s.id].watts.some((x) => x != null);
     return `
 <section class="state wrap">
-  <p class="stamp small muted">${status(false)}<span data-r="stamp">${rd.stamp(LAST)}</span>${feedLine()}</p>
+  ${tabs('', false, s)}
+  ${stampLine()}
   <div class="hero site" data-panel>
     <div class="who"><h1 class="h1 name display">${dot(s.hue)}<span>${s.name}</span></h1>
     <p class="lede" data-r="lede">${v.line}</p></div>
-    <dl class="readings three">${all.slice(0, 3).map(reading).join('')}</dl>
+    <dl class="readings">${all.slice(0, 4).map(reading).join('')}</dl>
   </div>
-  ${figure(s.id)}
+  ${figure({ focus: s.id, tracks: power ? [track({ title: `Power of one ${s.name} GPU per round`, unit: 'W', series: [{ hue: s.hue, arr: R.hw[s.id].watts }], aria: `Power of one ${s.name} GPU per round, in watts.` })] : [],
+    cap: 'Width is tokens per round. Drift ratio is the size of this site\'s weight change in a round, relative to the weights it started from.' })}
 </section>${hw ? `
 <section class="sec wrap" aria-labelledby="hardware">
   <div class="sechead"><h2 class="h2 display" id="hardware">Hardware</h2><p class="small muted">As ${s.name} reported it with the round the gauge is on.</p></div>
-  <dl class="readings four" data-panel>${all.slice(3).map(reading).join('')}</dl>
-  <p class="small muted note">Model FLOPs utilisation is the share of the GPU's peak arithmetic the training used. Memory is the most the job reserved on a GPU. Power is one GPU's draw when the round was reported.</p>
+  <dl class="readings six" data-panel>${all.slice(4).map(reading).join('')}</dl>
+  <p class="small muted note">Model FLOPs utilisation is the share of the GPU's peak arithmetic the training used. Memory is the most the job reserved on a GPU. Power is one GPU's draw when the round was reported. A rank is one training process, normally on one GPU, and compute per rank is its arithmetic in trillions of floating-point operations a second.</p>
 </section>` : ''}
-<div class="wrap"><a class="next${nx ? '' : ' is-back'}" href="${nx ? `${base}${nx.id}/` : base}"><span class="go"><span class="small muted">${nx ? 'Next site' : 'Back to'}</span><br><span class="nm display">${nx ? dot(nx.hue) : ''}<span>${nx ? nx.name : 'Overview'}</span></span></span><span class="ar${nx ? '' : ' back'}" aria-hidden="true">${nx ? '→' : '←'}</span></a></div>`;
+<div class="wrap"><a class="next${nx ? '' : ' is-back'}" href="${nx ? `${base}${nx.id}/` : base}"><span class="go"><span class="small muted">${nx ? 'Next site' : 'Back to'}</span><br><span class="nm display">${nx ? dot(nx.hue) : ''}<span>${nx ? nx.name : 'River'}</span></span></span><span class="ar${nx ? '' : ' back'}" aria-hidden="true">${nx ? '→' : '←'}</span></a></div>`;
   }
 
+  /** Training: is it learning, and what was a step made of. Ends with what is trained and how it was set up. */
+  function training() {
+    const lrx = (v) => String(+(v * 1e4).toFixed(2));
+    const peak = Math.max(...R.lr.filter((v) => v != null), 0), sizes = [...new Set(R.gbs.filter((v) => v != null))];
+    const moves = sizes.length > 1;
+    return `
+<section class="state wrap">
+  ${tabs('training')}
+  ${stampLine()}
+  <div class="hero sub" data-panel>
+    <h1 class="h1 display" data-r="sentence">${rd.batchSentence(LAST)}</h1>
+    <dl class="readings">${rd.trainingReadings(LAST).map(reading).join('')}</dl>
+  </div>
+  ${figure({ view: '@training', strip: true, tracks: [
+    lossTrack('mid'),
+    moves ? track({ title: 'Global batch size per round', unit: 'seq', series: [{ arr: R.gbs }], step: true, aria: `Global batch size per round. It took ${sizes.length} different values, from ${grp(Math.min(...sizes))} to ${grp(Math.max(...sizes))} sequences.` }) : '',
+    track({ title: 'Learning rate per round', unit: '× 10⁻⁴', fmt: lrx, series: [{ arr: R.lr }], aria: `Learning rate per round, with a peak of ${lrx(peak)} times ten to the minus four.` }),
+  ].filter(Boolean), cap: `${BAND}${moves ? ' The global batch is the sum of the batches of the sites in a round, so it steps when a site joins or leaves.' : sizes.length ? ` The global batch size stayed at ${grp(sizes[0])} sequences for the whole run.` : ''}` })}
+</section>
+${settings()}
+${next('hardware/', 'Tokens a second and TFLOP/s, site by site', 'Hardware')}`;
+  }
+
+  /** Hardware: is it running. One chart, then every site side by side for the round the gauge is on. */
+  function hardware() {
+    const all = rd.hardwareReadings(LAST);
+    const cell = (r) => `<span class="cell" data-k="${r.key}"><span class="lab small muted">${r.label}</span><span><span class="v display${r.why ? ' none' : ''}">${r.why ? DASH : r.value}</span> <span class="u">${r.why || r.unit}</span></span></span>`;
+    return `
+<section class="state wrap">
+  ${tabs('hardware')}
+  ${stampLine()}
+  <div class="hero sub solo" data-panel>
+    <h1 class="h1 display" data-r="sentence">${rd.speedSentence(LAST)}</h1>
+  </div>
+  ${figure({ view: '@hardware', strip: true, tracks: [
+    track({ size: 'mid', title: `Throughput per ${SITES.length === 1 ? 'round' : 'site'}`, unit: 'tok/s', series: SITES.map((q) => ({ hue: q.hue, arr: R.hw[q.id].tps })), aria: `Throughput per round for ${SITES.map((q) => q.name).join(', ')}, in tokens a second.` }),
+  ], cap: BAND })}
+</section>
+<section class="sec wrap" aria-labelledby="persite">
+  <div class="sechead"><h2 class="h2 display" id="persite">${SITES.length === 1 ? 'The site' : 'Site by site'}</h2><p class="small muted">As reported with the round the gauge is on.</p></div>
+  <p class="rhead hwhead small muted" aria-hidden="true"><span>Site</span><span>Throughput</span><span>Compute per rank</span><span>Model FLOPs utilisation</span><span>Power of one GPU</span><span>Ranks</span><span></span></p>
+  <ul class="rows" data-panel>${SITES.map((q, k) => `<li><a class="row hw" href="${base}${q.id}/" data-site="${q.id}" data-state="${rd.site(q.id, LAST).state}">
+    <span class="nm display">${dot(q.hue)}<span>${q.name}</span></span>${all.slice(k * 5, k * 5 + 5).map(cell).join('')}
+    <span class="ar" aria-hidden="true">→</span></a></li>`).join('')}</ul>
+  <p class="small muted note">A rank is one training process, normally on one GPU. Compute per rank is the arithmetic one rank did, in trillions of floating-point operations a second (TFLOP/s). Model FLOPs utilisation is the share of the GPU's peak arithmetic the training used. Power is one GPU's draw when the round was reported. Each site's page has its GPU memory and its power over the run.</p>
+</section>
+${next('/runs/', 'Every run in the project', 'Runs')}`;
+  }
+
+  /** How this run was set up, from the aggregator's own config and log. The model is the same in every run, so it sits with the list of runs. */
+  function settings() {
+    const c = D.conf || {};
+    const steps = [...perRound].sort((x, y) => x - y);
+    const name = same('model.name'), flavour = same('model.flavor');
+    return `
+<section class="sec wrap" aria-labelledby="settings">
+  <div class="sechead"><h2 class="h2 display" id="settings">Settings of this run</h2><p class="small muted">From the aggregator's own settings and what it logged. They do not change during a run.</p></div>
+  <dl class="facts">${fact('Steps per round', steps.length ? (steps.length === 1 ? grp(steps[0]) : `${grp(steps[0])} to ${grp(steps[steps.length - 1])}`) : null, 'steps')}${fact('Rounds the sites\' schedule allows', PLAN ? grp(PLAN) : null, 'rounds')}${fact('Round limit of the aggregator', LIMIT ? grp(LIMIT) : null, 'rounds')}${fact('Aggregator learning rate', c.server_learning_rate)}${fact('Aggregator momentum', c.server_momentum)}${fact('Sites needed for a round', c.min_clients)}${fact('Round timeout', num(c.round_timeout), 's')}${fact('Link to the sites', listed([c.protocol, c.transport && `weights by ${c.transport}`]))}${fact('Config file', c.config)}</dl>
+  ${name ? `<p class="small muted note">Every run in this project trains the same model, ${esc(name)}${flavour ? ` in its ${esc(flavour)} flavour` : ''}. <a href="/runs/#model">The model and its optimizer are with the list of runs.</a></p>` : ''}
+</section>`;
+  }
+
+  const trained = [...R.cum].reverse().find((v) => v != null);
+  const C = D.conf || {};
+  const differs = listed([C.server_learning_rate != null && `Aggregator learning rate ${C.server_learning_rate}`, C.server_momentum != null && `momentum ${C.server_momentum}`, perRound.length === 1 && `${grp(perRound[0])} steps a round`, C.protocol]);
   function row() {
     return `<li><a class="row run" href="${base}">
-    <span class="who"><span class="nm display">${esc(short)}</span><span class="small muted">${date(ts[0])} · ${n} rounds over ${dur(ts[LAST] - ts[0])}</span>
+    <span class="who"><span class="nm display">${esc(short)}</span><span class="small muted">${date(ts[0])} · ${n} rounds${trained != null ? ` and ${(trained / 1e9).toFixed(2)} B tok` : ''} over ${dur(ts[LAST] - ts[0])}</span>
+      ${differs ? `<span class="small muted">${differs}</span>` : ''}
       <span class="small sitesof">${SITES.map((s) => `<span>${dot(s.hue)}${s.name}</span>`).join('')}</span></span>
     <span class="strip">${thumb()}</span>
     <span class="val"><span class="v display">${lastLoss.toFixed(3)}</span> <span class="u">nat<span class="only-phone"> train loss at the end</span></span></span>
@@ -270,10 +391,11 @@ function makeRun(D, raw) {
   const round = (a, d) => (a ? a.map((x) => (x == null ? null : +x.toFixed(d))) : null);
   const each = (o, f) => Object.fromEntries(Object.entries(o).map(([k, a]) => [k, f(a)]));
   const runjs = `window.RUN=${JSON.stringify({ ...R, step: undefined, loss: round(R.loss, 4), evl: round(R.evl, 4), drift: each(R.drift, (a) => round(a, 7)),
-    hw: each(R.hw, (h) => ({ tps: round(h.tps, 0), mfu: round(h.mfu, 1), mem: round(h.mem, 1), watts: round(h.watts, 0) })) })};`;
+    hw: each(R.hw, (h) => ({ tps: round(h.tps, 0), mfu: round(h.mfu, 1), mem: round(h.mem, 1), watts: round(h.watts, 0), tfl: round(h.tfl, 1), ranks: h.ranks })),
+    lr: round(R.lr, 8) })};`;
 
   return { id: D.id, name: D.name, short, state: D.state, live, base, n, sites: SITES, t0: ts[0], t1: ts[LAST], med: MED, segs: segs.length,
-    hash: sha(raw + D.state), overview, sitePage, row, runjs };
+    hash: sha(raw + D.state), overview, sitePage, training, hardware, row, runjs };
 }
 
 /* ====================== all runs ====================== */
@@ -289,6 +411,17 @@ const skipped = (why) => INDEX.runs.filter((r) => r.skip === why).length;
 const LIST_HASH = sha(RUNS.map((r) => r.hash).join(''));
 const count = (k, one, many = `${one}s`) => `${k} ${k === 1 ? one : many}`;
 
+/** What every run in the project trains. Shown once, with the list of runs. */
+function modelSection() {
+  const name = same('model.name'), b1 = same('optimizer.beta1'), b2 = same('optimizer.beta2'), wd = same('optimizer.weight_decay'), clip = same('training.max_norm');
+  if (!WORKERS.length || !name) return '';
+  return `
+<section class="sec wrap" aria-labelledby="model">
+  <div class="sechead"><h2 class="h2 display" id="model">The model</h2><p class="small muted">From the worker runs, which log each site's own steps. All ${WORKERS.length} in the project agree on these.</p></div>
+  <dl class="facts">${fact('Model', listed([name, same('model.flavor') && `${same('model.flavor')} flavour`]))}${fact('Tokenizer', same('model.hf_assets_path'))}${fact('Sequence length', num(same('training.seq_len')), 'tok')}${fact('Dataset', same('training.dataset_path'))}${fact('Training precision', same('training.dtype'))}${fact('Optimizer', same('optimizer.name') ? listed([same('optimizer.name'), b1 != null && b2 != null && `betas ${b1} and ${b2}`, wd != null && `weight decay ${wd}`, clip != null && `gradient clip ${clip}`]) : null)}${fact('Learning-rate schedule', same('lr_scheduler.decay_type'))}${fact('Steps planned per site', num(same('training.steps')), 'steps')}</dl>
+</section>`;
+}
+
 function runsPage() {
   const none = [];
   if (skipped('worker')) none.push(`${count(skipped('worker'), 'worker run')} that hold one site's own training steps`);
@@ -302,8 +435,9 @@ function runsPage() {
 <section class="wrap runlist" aria-label="Runs, newest first">
   <p class="rhead small muted" aria-hidden="true"><span>Run</span><span>Tokens per round, by site. Each strip spans its own run.</span><span>Train loss at the end</span><span>State</span><span></span></p>
   <ul class="rows">${RUNS.map((r) => r.row()).join('')}</ul>
-  <p class="small muted note">Each strip has its own scales: it runs from that run's first round to its last, and its widest round sets the width.${none.length ? ` Not listed: ${none.join(', ')}.` : ''}</p>
-</section>`;
+  <p class="small muted note">Each strip has its own scales: it runs from that run's first round to its last, and its widest round sets the width.${none.length ? ` Not listed: ${none.join(', ')}.` : ''} The line under a run's name holds the settings that differ between runs.</p>
+</section>
+${modelSection()}`;
 }
 
 const lost = () => `
@@ -315,12 +449,20 @@ const lost = () => `
   <p><a class="next is-back" href="/" style="margin-top:0"><span class="go nm display"><span>Overview</span></span><span class="ar back" aria-hidden="true">←</span></a></p>
 </section>`;
 
-function footer(run) {
+function footer(run, home) {
+  const which = run ? ` This run is ${esc(run.name)}, id ${esc(run.id)}.` : '';
+  const left = '<div><h2>Left out</h2><p class="muted">Corpus progress and queue waits: the services that hold them cannot be reached from this machine. A value W&amp;B does not hold is shown as a dash with the reason.</p></div>';
+  if (!home) return `
+<footer class="foot small">
+  <div><h2>Source</h2><p class="muted">Weights &amp; Biases project ${esc(INDEX.project)}.${which}</p></div>
+  <div><h2>Feed</h2><p class="muted">Read from W&amp;B once a minute. Loss is in nats, the natural-log unit of cross-entropy.</p></div>
+  ${left}
+</footer>`;
   return `
 <footer class="foot small">
-  <div><h2>Source</h2><p class="muted">ProjectWorldWide trains one language model across several supercomputers. Data: Weights &amp; Biases project ${esc(INDEX.project)}. A run here is one central aggregator, the job that merges the sites' weights after every round.${run ? ` This one is ${esc(run.name)}, run id ${esc(run.id)}.` : ''}</p></div>
-  <div><h2>Feed</h2><p class="muted">A poller on this machine reads W&amp;B once a minute and rebuilds a page when a round arrives. A run is live while W&amp;B reports it running. W&amp;B marks a run crashed when it stopped reporting without being closed.</p></div>
-  <div><h2>Left out</h2><p class="muted">Corpus progress and queue waits: the services that hold them cannot be reached from this machine. A value W&amp;B does not hold is shown as a dash with the reason.</p></div>
+  <div><h2>Source</h2><p class="muted">ProjectWorldWide trains one language model across several supercomputers. Data: Weights &amp; Biases project ${esc(INDEX.project)}. A run here is one central aggregator, the job that merges the sites' weights after every round.${which}</p></div>
+  <div><h2>Feed</h2><p class="muted">A poller on this machine reads W&amp;B once a minute and rebuilds a page when a round arrives. A run is live while W&amp;B reports it running. W&amp;B marks a run crashed when it stopped reporting without being closed. Loss is in nats, the natural-log unit of cross-entropy.</p></div>
+  ${left}
 </footer>`;
 }
 
@@ -369,7 +511,7 @@ ${index ? `<link rel="canonical" href="${BASE}${url}">` : '<meta name="robots" c
 </header>
 <main id="main" tabindex="-1">${body}
 </main>
-${footer(run)}
+${footer(run, home)}
 <div class="curtain" aria-hidden="true"><span class="tag small"></span></div>
 <div class="sweep" aria-hidden="true"><span class="tag small">${esc(name)}</span></div>
 <script src="${v('assets/gsap.min.js')}" defer></script>
@@ -389,21 +531,23 @@ emit('assets/gsap.min.js', fs.readFileSync(path.join(ROOT, 'node_modules/gsap/di
 const core = fs.readFileSync(path.join(ROOT, 'src/core.js'), 'utf8').replace(/^export /gm, '');
 emit('assets/site.js', `(function(){'use strict';\n${core}\n${fs.readFileSync(path.join(ROOT, 'src/client.js'), 'utf8')}\n})();\n`);
 
-const plain = [{ href: '/', label: 'Overview', id: 'home' }, { href: '/runs/', label: 'Runs', id: 'runs' }];
+const plain = [{ href: '/', label: 'Overview', id: 'overview' }, { href: '/runs/', label: 'Runs', id: 'runs' }];
 const machines = (r) => (r.sites.length === 1 ? r.sites[0].name : `${r.sites.slice(0, -1).map((s) => s.name).join(', ')} and ${r.sites[r.sites.length - 1].name}`);
 for (const r of RUNS) {
   emit(`runs/${r.id}/run.js`, r.runjs);
-  const navOf = (home) => [{ href: home ? '/' : r.base, label: 'Overview', id: 'overview' }, ...r.sites.map((s) => ({ href: `${r.base}${s.id}/`, label: s.name, id: s.id, hue: s.hue })), { href: '/runs/', label: 'Runs', id: 'runs' }];
   const desc = `${r.n} rounds on ${machines(r)} from ${date(r.t0)}: run ${r.short} of ProjectWorldWide, with tokens, loss and throughput for every round.`;
-  page(`runs/${r.id}`, shell({ url: r.base, current: 'overview', name: 'Overview', nav: navOf(false), run: r, kind: 'run', title: `${r.short} · ProjectWorldWide monitor`, desc, body: r.overview(false) }));
+  const of = (o) => shell({ nav: plain, current: 'runs', run: r, kind: 'run', ...o });
+  page(`runs/${r.id}`, of({ url: r.base, name: 'River', title: `${r.short} · ProjectWorldWide monitor`, desc, body: r.overview(false) }));
+  page(`runs/${r.id}/training`, of({ url: `${r.base}training/`, name: 'Training', title: `Training in ${r.short} · ProjectWorldWide monitor`,
+    desc: `Loss, global batch size and learning rate for every round of run ${r.short}, with the model and the settings it trained with.`, body: r.training() }));
+  page(`runs/${r.id}/hardware`, of({ url: `${r.base}hardware/`, name: 'Hardware', title: `Hardware in ${r.short} · ProjectWorldWide monitor`,
+    desc: `Tokens a second, TFLOP a second per rank and model FLOPs utilisation for every site and round of run ${r.short}.`, body: r.hardware() }));
   for (const s of r.sites) {
-    page(`runs/${r.id}/${s.id}`, shell({
-      url: `${r.base}${s.id}/`, current: s.id, name: s.name, nav: navOf(false), run: r, kind: 'run', title: `${s.name} in ${r.short} · ProjectWorldWide monitor`,
-      desc: `${s.name} in run ${r.short} of ProjectWorldWide: the rounds it took part in, the tokens it added per round, its drift and what its hardware reported.`, body: r.sitePage(s),
-    }));
+    page(`runs/${r.id}/${s.id}`, of({ url: `${r.base}${s.id}/`, name: s.name, title: `${s.name} in ${r.short} · ProjectWorldWide monitor`,
+      desc: `${s.name} in run ${r.short} of ProjectWorldWide: the rounds it took part in, the tokens it added per round, its drift and what its hardware reported.`, body: r.sitePage(s) }));
   }
   if (r === CURRENT) {
-    page('', shell({ url: '/', current: 'overview', name: 'Overview', nav: navOf(true), run: r, kind: 'run', home: true, title: 'ProjectWorldWide monitor: one model, several supercomputers',
+    page('', shell({ url: '/', current: 'overview', name: 'Overview', nav: plain, run: r, kind: 'run', home: true, title: 'ProjectWorldWide monitor: one model, several supercomputers',
       desc: `One language model, pre-trained across supercomputers. ${r.live ? 'A run is live' : 'No run is live'}: see which sites trained, the loss, the throughput and every earlier run.`, body: r.overview(true) }));
   }
 }

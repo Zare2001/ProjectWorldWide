@@ -104,3 +104,18 @@ A generic model would land on a dark dashboard of equal cards with a tab bar. Ch
 - Tried and dropped: one width scale across all runs. Two runs have rounds twenty times larger, so every other run became a hairline. Width is scaled per run and the Runs page says so.
 - Left open: site pages look much like the overview; state glyphs read as checkboxes.
 - Checked with `qa-live.mjs` on a simulated running run: status line, move to a new round, no reload while a round is held, dimming when the feed stops.
+
+## Tabs of a run
+
+- Pages: the top bar is Overview and Runs on every page. Each run has its own tabs: River (`/runs/<id>/`), Training (`/runs/<id>/training/`), Hardware (`/runs/<id>/hardware/`); a site page adds its site as a fourth tab. The gauge drives every tab.
+- River answers who is in, Training whether it is learning, Hardware how fast. One question per tab is the rule for adding anything.
+- Training: loss (train solid, eval dashed), global batch size as levels, learning rate, on the river's time axis under a thin band of the river. The batch chart is left out when the size never changed, and the caption says so. Readings: train loss, eval loss, learning rate, batch size by site. Closes with the settings of this run.
+- Hardware: one chart, tokens a second per site. The table follows the gauge: throughput, compute per rank (TFLOP/s), model FLOPs utilisation, power of one GPU, ranks. TFLOP/s has no chart: it has the shape of throughput.
+- Site page: its numbers are read against the total they are part of. Power over the run sits here, because one GPU's draw compares least between different machines.
+- The model is the same in every run (all worker runs agree), so it is shown once, with the list of runs. W&B holds no architecture fields; only name, flavour, tokenizer, sequence length, dataset and optimizer are shown.
+- New fields read from W&B: `train/lr`, `train/global_batch_size`, `train/global_batch_tokens`, `train/steps_this_round`, per site `tflops_per_rank`, `dp_degree`, `batch_size`; the aggregator's config (eight settings, no hosts or paths) and the worker runs' config (fourteen settings, paths cut to their last part) in `data/workers.json`.
+- "N of M planned" in the status line: M is the planned steps per site over the steps of a round, when every round had the same number; otherwise the line reads "N of N". The aggregator's own round limit is a row in the settings.
+- Chart labels stand in one margin right of every plot (`--gut`), so no line runs through them and the gauge sits at the same place on every page.
+- Two critics (fresh, evidence only) judged "informative, too much or too little" per page: 7.65, then 7.75 after the first fixes. Cards in `.jury/` (not in git). The fixes after the second card are not re-scored.
+- Left out on purpose: time per round, which site a round waited for and why a run crashed (the last two are not in W&B); peak memory and batch per site in the Hardware table (kept to five columns).
+- Checked with `qa-tabs.mjs` (gauge on every tab, desktop and phone) and `qa-live.mjs` (simulated running run, tabs included).
