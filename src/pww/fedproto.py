@@ -96,6 +96,17 @@ under `--dynamic-balance`. Absent (or <= 0) leaves the cluster's local setting
 untouched. Sent back in fit metrics so the server can normalise measured step
 time back to a 1-microbatch baseline."""
 
+LR_MULT = "pww_lr_mult"
+"""Server-driven WSD learning-rate multiplier in (0, 1] under `--target-tokens`.
+Holds at 1.0 across the stable plateau regardless of `training.steps`, then decays
+linearly to `wsd_min_lr_factor` over the last `wsd_decay_fraction` of `target_tokens`.
+Absent (or <= 0) leaves the cluster's local step-based LR schedule active."""
+
+LR_MULT_END = "pww_lr_mult_end"
+"""Predicted WSD multiplier at the END of this round (from the previous round's token
+count). Clients interpolate linearly from `LR_MULT` to this across their inner steps,
+so large-H rounds get a smooth cooldown. Absent falls back to a flat `LR_MULT`."""
+
 # --- metrics: cluster -> central node --------------------------------------
 
 DELTA_BLOB = "pww_delta_blob"

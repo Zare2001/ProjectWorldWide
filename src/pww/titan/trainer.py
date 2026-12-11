@@ -59,6 +59,14 @@ class FederatedTrainer:
         self.rounds_done = 0
         self._rejoin_steps_remaining = 0
         self._rejoin_warmup_total = 0
+        self._token_lr_mult: float | None = None
+        self._token_lr_mult_end: float | None = None
+        # LR (param group 0) last set by the token-WSD override. The scheduler steps
+        # after every optimizer step and rewrites param_groups, so while the override
+        # is active this -- not param_groups -- is the LR the model trained at, and the
+        # one reported to the server (QSR's H scaling and outer WD both read it).
+        self._applied_lr: float | None = None
+        self._base_lrs: list[float] | None = None
 
         # Patched in so loss survives train_step, which logs and returns None.
         self._loss_sum = 0.0
@@ -268,6 +276,8 @@ class FederatedTrainer:
             trainer.gc_handler.run(trainer.step)
             self._step_sum = 0.0
             self._step_count = 0
+            if self._token_lr_mult is not None:
+                self._apply_token_lr_mult(trainer.step, self._round_lr_mult(steps_done))
             saved_lrs: list[tuple[dict[str, Any], float]] | None = None
             if self._rejoin_steps_remaining > 0:
                 step_idx = self._rejoin_warmup_total - self._rejoin_steps_remaining + 1
@@ -413,6 +423,83 @@ class FederatedTrainer:
         )
         return self.trainer.step
 
+    def set_token_lr_mult(self, mult: float | None, end: float | None = None) -> float | None:
+        """Set or clear the server-driven WSD token-cooldown LR multiplier in (0, 1].
+
+        `end` is the server's predicted multiplier at the end of this round; the
+        phase interpolates linearly from `mult` to `end` over its inner steps.
+        Omitted, the multiplier is flat for the round.
+        """
+        if mult is None or float(mult) <= 0.0:
+            self._token_lr_mult = None
+            self._token_lr_mult_end = None
+            self._applied_lr = None
+            return None
+        val = max(1e-6, min(1.0, float(mult)))
+        end_val = val if end is None or float(end) <= 0.0 else max(1e-6, min(1.0, float(end)))
+        prev = (self._token_lr_mult, self._token_lr_mult_end)
+        self._token_lr_mult = val
+        self._token_lr_mult_end = end_val
+        if prev[0] is None or abs(prev[0] - val) > 1e-4 or abs((prev[1] or 0.0) - end_val) > 1e-4:
+            logger.info("token-triggered WSD LR multiplier %.4f -> %.4f this round", val, end_val)
+        return val
+
+    def _round_lr_mult(self, steps_done: int) -> float:
+        """Multiplier for the inner step after `steps_done` steps of this phase: linear
+        from the round's start value toward its predicted end, so step H would land on
+        the end value (= the next round's start when the prediction holds)."""
+        start = self._token_lr_mult
+        if start is None:
+            return 1.0
+        end = self._token_lr_mult_end if self._token_lr_mult_end is not None else start
+        frac = min(1.0, max(0.0, steps_done / float(max(1, self.inner_steps))))
+        return start + (end - start) * frac
+
+    def _capture_base_lrs(self) -> list[float]:
+        if self._base_lrs is not None:
+            return self._base_lrs
+        schedulers = getattr(self.trainer, "lr_schedulers", None)
+        base: list[float] = []
+        for sched in getattr(schedulers, "schedulers", []) or []:
+            base.extend(float(x) for x in getattr(sched, "base_lrs", []))
+        if not base:
+            optimizers = getattr(self.trainer, "optimizers", None)
+            opt_list = getattr(optimizers, "optimizers", None)
+            if opt_list is None and optimizers is not None:
+                opt_list = [optimizers] if hasattr(optimizers, "param_groups") else list(optimizers)
+            for opt in opt_list or []:
+                for g in getattr(opt, "param_groups", []):
+                    base.append(float(g.get("initial_lr", g.get("lr", 0.0))))
+        self._base_lrs = base
+        return base
+
+    def _apply_token_lr_mult(self, step: int, mult: float | None = None) -> None:
+        """Apply `base_lr * warmup(step) * mult` across every optimizer param group
+        (`mult` defaults to the round's start multiplier)."""
+        if self._token_lr_mult is None:
+            return
+        warmup = int(getattr(getattr(self.job_config, "lr_scheduler", None), "warmup_steps", 0) or 0)
+        warm_scale = min(1.0, float(step) / float(warmup)) if warmup > 0 and step < warmup else 1.0
+        eff = warm_scale * (self._token_lr_mult if mult is None else float(mult))
+        base_lrs = self._capture_base_lrs()
+        optimizers = getattr(self.trainer, "optimizers", None)
+        opt_list = getattr(optimizers, "optimizers", None)
+        if opt_list is None and optimizers is not None:
+            opt_list = [optimizers] if hasattr(optimizers, "param_groups") else list(optimizers)
+        idx = 0
+        for opt in opt_list or []:
+            for g in getattr(opt, "param_groups", []):
+                if idx < len(base_lrs):
+                    g["lr"] = base_lrs[idx] * eff
+                    if idx == 0:
+                        self._applied_lr = float(g["lr"])
+                idx += 1
+        if idx != len(base_lrs) and not getattr(self, "_warned_lr_groups", False):
+            self._warned_lr_groups = True
+            logger.warning(
+                "token-WSD override: %d optimizer param group(s) but %d captured base LR(s); "
+                "groups beyond the captured ones keep the scheduler's LR", idx, len(base_lrs))
+
     def _log_step(self, step: int, steps_done: int) -> None:
         """Per-step loss on stdout, and the first non-finite step of a phase.
 
@@ -554,6 +641,8 @@ class FederatedTrainer:
         return new_accum
 
     def _current_lr(self) -> float | None:
+        if self._token_lr_mult is not None and self._applied_lr is not None:
+            return self._applied_lr
         try:
             schedulers = self.trainer.lr_schedulers
             return float(schedulers.schedulers[0].optimizer.param_groups[0]["lr"])
@@ -606,7 +695,9 @@ class FederatedTrainer:
         schedulers = getattr(self.trainer, "lr_schedulers", None)
         try:
             groups = schedulers.schedulers[0].optimizer.param_groups   # type: ignore[union-attr]
-            out["lr"] = float(groups[0]["lr"])
+            out["lr"] = (self._applied_lr
+                         if self._token_lr_mult is not None and self._applied_lr is not None
+                         else float(groups[0]["lr"]))
         except Exception:                                             # noqa: BLE001
             pass
 

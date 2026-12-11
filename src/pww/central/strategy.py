@@ -189,7 +189,12 @@ if HAS_FLWR:
             # instead of idling at the barrier). Adapts immediately when sites join/leave.
             dynamic_balance: bool = False,
             balance_max: int = 8,
+            min_site_batch: int = 0,
             throughput_registry: str | Path | None = None,
+            # --- Token-triggered WSD linear cooldown. 0 = off (use client step schedule).
+            target_tokens: int = 0,
+            wsd_decay_fraction: float = 0.2,
+            wsd_min_lr_factor: float = 0.01,
             # --- QSR + Jensen-gauge dispersion control. 0 = off, every run before it.
             qsr_h0: int = 0,
             qsr_max: int = 500,
@@ -199,6 +204,18 @@ if HAS_FLWR:
             jensen_hi: float = 0.06,
             jensen_warmup_rounds: int = 5,
             pure_eval_every: int = 5,
+            # --- Global-model evaluation schedule. Both 0 = every merge (the old
+            # behaviour). Otherwise evaluate at the first merge past each multiple of
+            # eval_every_tokens global tokens, and/or every eval_every_rounds merges,
+            # and always after the final merge. QSR/Jensen runs ignore it: the gauge
+            # needs the global model scored every round.
+            eval_every_tokens: int = 0,
+            eval_every_rounds: int = 0,
+            # Under a schedule, score the global model on ONE site (the fastest)
+            # instead of all: every site holds the same model and the same windows,
+            # so extra sites repeat identical work on the round's critical path.
+            eval_single_site: bool = True,
+            num_rounds: int = 0,
             darl_settle: Any = None,
             control: dict[str, Any] | None = None,
         ) -> None:
@@ -245,6 +262,7 @@ if HAS_FLWR:
             self._global_fp32: NDArrays | None = None
             self._inline_round = 0
             self._inline_global_step = 0
+            self._inline_total_tokens = 0
             self.solo_full_step = bool(solo_full_step)
             self.solo_momentum = (
                 None if solo_momentum is None else float(solo_momentum)
@@ -254,13 +272,26 @@ if HAS_FLWR:
             self.outer_weight_decay = max(0.0, float(outer_weight_decay))
             self.dynamic_balance = bool(dynamic_balance)
             self.balance_max = max(1, int(balance_max))
+            self.min_site_batch = max(0, int(min_site_batch))
+            self.target_tokens = max(0, int(target_tokens))
+            self.wsd_decay_fraction = max(1e-6, min(1.0, float(wsd_decay_fraction)))
+            self.wsd_min_lr_factor = max(0.0, min(1.0, float(wsd_min_lr_factor)))
             self._cid_to_cluster: dict[str, str] = {}
             self._cluster_step_s: dict[str, float] = {}
+            self._cluster_base_batch: dict[str, int] = {}
+            # Last grad_accum each cluster reported running at (its own setting until
+            # the server first sends one). Floor-only mode never sends less than this.
+            self._cluster_accum: dict[str, int] = {}
             self.all_exhausted: bool = False
-            self._site_step_priors: dict[str, float] = (
-                self._load_step_priors(Path(throughput_registry))
-                if throughput_registry else {}
+            # Tokens the last merged round added; predicts where this round ends so the
+            # WSD cooldown can be interpolated per inner step instead of per round.
+            self._last_round_tokens: int = 0
+            step_priors, batch_priors = (
+                self._load_site_priors(Path(throughput_registry))
+                if throughput_registry else ({}, {})
             )
+            self._site_step_priors: dict[str, float] = step_priors
+            self._site_batch_priors: dict[str, int] = batch_priors
             self.checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir else None
             self.keep_ephemeral = max(0, int(keep_ephemeral))
             self.persist_every = max(0, int(persist_every))
@@ -326,6 +357,12 @@ if HAS_FLWR:
             # blob path would need a second published blob per round. Costs one
             # fp32 model copy in RAM (~2.4 GiB at 0.6B).
             self.pure_eval_every = max(0, int(pure_eval_every))
+            self.eval_every_tokens = max(0, int(eval_every_tokens))
+            self.eval_every_rounds = max(0, int(eval_every_rounds))
+            self.eval_single_site = bool(eval_single_site)
+            self.num_rounds = max(0, int(num_rounds))
+            self._last_eval_tokens: int | None = None
+            self._last_eval_merge: int | None = None
             # darl_settle(tag, merged_clusters): tells the DARL coordinator which
             # clusters' updates a round merged. The clusters mark their blocks pending
             # under the round's tag (proto.DARL_TAG) and this call commits them, or
@@ -471,6 +508,45 @@ if HAS_FLWR:
             self.control["h_multiplier"] = self._h_multiplier
             return chosen
 
+        @property
+        def target_tokens_reached(self) -> bool:
+            """True once the merged global model has seen `--target-tokens`. Derived from
+            the persisted token count, so a resumed server knows it too."""
+            return self.target_tokens > 0 and self.total_tokens >= self.target_tokens
+
+        @property
+        def total_tokens(self) -> int:
+            if self.transport == proto.TRANSPORT_BLOB:
+                return self.state.total_tokens if self.state is not None else self._inline_total_tokens
+            return self._inline_total_tokens
+
+        def _wsd_lr_multiplier_at(self, tokens: float) -> float:
+            """Linear last-N% WSD LR multiplier at a given cum_tokens count."""
+            t_total = float(self.target_tokens)
+            t_decay_start = (1.0 - self.wsd_decay_fraction) * t_total
+            if tokens <= t_decay_start:
+                return 1.0
+            denom = max(1.0, t_total - t_decay_start)
+            progress = min(1.0, max(0.0, (tokens - t_decay_start) / denom))
+            return 1.0 - progress * (1.0 - self.wsd_min_lr_factor)
+
+        def _wsd_lr_multiplier(self) -> tuple[float, float]:
+            """(start, predicted end) WSD LR multipliers for this round, or (0, 0) when off.
+
+            The end is predicted from the previous round's token count; clients
+            interpolate linearly across their inner steps, so a large-H run still gets
+            a smooth cooldown instead of one flat LR per round. A cohort change makes
+            the prediction off by one round's worth; the next round's start corrects it.
+            """
+            if self.target_tokens <= 0:
+                return 0.0, 0.0
+            t_now = float(self.total_tokens)
+            start = self._wsd_lr_multiplier_at(t_now)
+            end = self._wsd_lr_multiplier_at(t_now + float(self._last_round_tokens))
+            self.control["wsd_lr_mult"] = float(start)
+            self.control["wsd_lr_mult_end"] = float(end)
+            return float(start), float(end)
+
         def _round_config(self, server_round: int) -> dict[str, Scalar]:
             config: dict[str, Scalar] = {
                 proto.TRANSPORT: self.transport,
@@ -489,6 +565,10 @@ if HAS_FLWR:
                 # The gauge needs theta_i scored every round; one extra ~512-window
                 # validation pass per site, seconds against a multi-minute phase.
                 config[proto.LOCAL_EVAL] = "1"
+            lr_mult, lr_mult_end = self._wsd_lr_multiplier()
+            if lr_mult > 0.0:
+                config[proto.LR_MULT] = lr_mult
+                config[proto.LR_MULT_END] = lr_mult_end
             if self.on_fit_config_fn is not None:
                 config.update(self.on_fit_config_fn(server_round))
             if self.transport != proto.TRANSPORT_BLOB:
@@ -512,11 +592,11 @@ if HAS_FLWR:
                 config[proto.GLOBAL_DELTA_FROM] = self.merge_round - 1
 
         @staticmethod
-        def _load_step_priors(path: Path) -> dict[str, float]:
+        def _load_site_priors(path: Path) -> tuple[dict[str, float], dict[str, int]]:
             """Parse PWW_TPUT_<SITE> and PWW_BATCH_<SITE> from site_throughput.env
-            into baseline 1-microbatch step times (seconds/step) keyed by lowercase site."""
+            into (baseline step_s, baseline accum=1 batch_seqs) keyed by lowercase site."""
             if not path.is_file():
-                return {}
+                return {}, {}
             tput: dict[str, float] = {}
             batch: dict[str, float] = {}
             for raw in path.read_text(errors="replace").splitlines():
@@ -534,48 +614,101 @@ if HAS_FLWR:
                     tput[key[len("PWW_TPUT_"):].lower()] = num
                 elif key.startswith("PWW_BATCH_"):
                     batch[key[len("PWW_BATCH_"):].lower()] = num
-            priors: dict[str, float] = {}
+            step_priors: dict[str, float] = {}
+            batch_priors: dict[str, int] = {}
+            for site, b in batch.items():
+                if b > 0:
+                    batch_priors[site] = int(round(b))
             for site, tp in tput.items():
                 if site in batch and tp > 0 and batch[site] > 0:
-                    priors[site] = batch[site] / tp
-            return priors
+                    step_priors[site] = batch[site] / tp
+            return step_priors, batch_priors
 
-        def _step_time_for_cid(self, cid: str) -> float | None:
+        def _lookup_prior(self, cid: str, live: dict[str, Any], priors: dict[str, Any]):
             cluster = self._cid_to_cluster.get(cid, cid)
-            if cluster in self._cluster_step_s:
-                return self._cluster_step_s[cluster]
+            if cluster in live:
+                return live[cluster]
             low = cluster.lower()
-            if low in self._site_step_priors:
-                return self._site_step_priors[low]
+            if low in priors:
+                return priors[low]
             # Prefix match for replica/job-suffixed cluster names (e.g. "gh200-a" -> "gh200")
-            for site, step_s in sorted(self._site_step_priors.items(), key=lambda kv: -len(kv[0])):
+            for site, val in sorted(priors.items(), key=lambda kv: -len(kv[0])):
                 if "_" not in site and (low.startswith(site + "-") or low.startswith(site + "_")):
-                    return step_s
+                    return val
             return None
 
+        def _step_time_for_cid(self, cid: str) -> float | None:
+            return self._lookup_prior(cid, self._cluster_step_s, self._site_step_priors)
+
+        def _base_batch_for_cid(self, cid: str) -> int | None:
+            val = self._lookup_prior(cid, self._cluster_base_batch, self._site_batch_priors)
+            return int(val) if val is not None and int(val) > 0 else None
+
+        def _floor_accum_for_cid(self, cid: str) -> int:
+            if self.min_site_batch <= 0:
+                return 1
+            base_batch = self._base_batch_for_cid(cid)
+            if base_batch is None or base_batch <= 0:
+                return 1
+            needed = int(math.ceil(self.min_site_batch / float(base_batch)))
+            if needed > self.balance_max:
+                log(WARNING,
+                    "site %s needs grad_accum %d to reach --min-site-batch %d at %d seqs "
+                    "per microbatch, but --balance-max caps it at %d (%d seqs/step)",
+                    self._cid_to_cluster.get(cid, cid), needed, self.min_site_batch,
+                    base_batch, self.balance_max, base_batch * self.balance_max)
+            return max(1, min(self.balance_max, needed))
+
         def _dynamic_grad_accums(self, clients: list[ClientProxy], server_round: int) -> dict[str, int]:
-            """Compute per-client gradient_accumulation_steps for this round's live cohort."""
-            if not self.dynamic_balance or not clients:
+            """Compute per-client gradient_accumulation_steps for this round's live cohort.
+
+            Enforces `--min-site-batch` (even when solo) and, when `--dynamic-balance` is
+            enabled with >= 2 calibrated sites, equalises per-round wall-clock across live
+            peers on top of each site's batch floor.
+            """
+            if (not self.dynamic_balance and self.min_site_batch <= 0) or not clients:
                 return {}
+            floors = {c.cid: self._floor_accum_for_cid(c.cid) for c in clients}
+            if not self.dynamic_balance:
+                # Floor only: the server does not own accumulation here, so send a value
+                # only where it RAISES what the site already runs; otherwise leave the
+                # site's own PWW_GRAD_ACCUM / global_batch_size untouched.
+                plan: dict[str, int] = {}
+                for c in clients:
+                    current = self._cluster_accum.get(self._cid_to_cluster.get(c.cid, c.cid), 1)
+                    if floors[c.cid] > current:
+                        plan[c.cid] = floors[c.cid]
+                if plan:
+                    parts = [f"{self._cid_to_cluster.get(cid, cid)}={acc}x (floor)"
+                             for cid, acc in plan.items()]
+                    log(INFO, "Round %s site batch floor grad_accum: %s", server_round, ", ".join(parts))
+                return plan
             if len(clients) == 1:
-                # Solo round: no barrier peer to match, keep accum=1.
-                return {clients[0].cid: 1}
+                if any(a > 1 for a in floors.values()):
+                    parts = [
+                        f"{self._cid_to_cluster.get(c.cid, c.cid)}={floors[c.cid]}x (floor)"
+                        for c in clients
+                    ]
+                    log(INFO, "Round %s site batch floor grad_accum: %s", server_round, ", ".join(parts))
+                return floors
             known: dict[str, float] = {}
             for c in clients:
                 st = self._step_time_for_cid(c.cid)
                 if st is not None and st > 0:
                     known[c.cid] = st
             if len(known) < 2:
-                return {c.cid: 1 for c in clients}
-            slowest = max(known.values())
+                return floors
+            # Match the slowest effective step time AFTER respecting each site's floor.
+            slowest = max(st * floors[cid] for cid, st in known.items())
             plan: dict[str, int] = {}
             parts: list[str] = []
             for c in clients:
                 st = known.get(c.cid)
+                fl = floors[c.cid]
                 if st is None:
-                    acc = 1
+                    acc = fl
                 else:
-                    acc = max(1, min(self.balance_max, int(round(slowest / st))))
+                    acc = max(fl, min(self.balance_max, int(round(slowest / st))))
                 plan[c.cid] = acc
                 name = self._cid_to_cluster.get(c.cid, c.cid)
                 parts.append(f"{name}={acc}x" + (f" ({st:.3f}s)" if st is not None else " (uncalibrated)"))
@@ -587,6 +720,14 @@ if HAS_FLWR:
             self, server_round: int, parameters: Parameters, client_manager: ClientManager
         ) -> list[tuple[ClientProxy, FitIns]]:
             self.initial_parameters = parameters
+            if self.target_tokens_reached:
+                # The HTTP loop stops before calling us; under gRPC (start_server has
+                # no stop hook) the remaining rounds become empty no-ops instead of
+                # training past the token budget at the minimum LR.
+                log(INFO, "Round %s: target_tokens=%s already reached (cum_tokens=%s); "
+                    "dispatching no further training", server_round,
+                    f"{self.target_tokens:,}", f"{self.total_tokens:,}")
+                return []
             if self.transport != proto.TRANSPORT_BLOB and self._global_fp32 is None:
                 # Round 1 only: adopt whatever the initial parameters are, then own
                 # them from here.
@@ -623,7 +764,9 @@ if HAS_FLWR:
             accums = self._dynamic_grad_accums(clients, server_round)
             if accums:
                 return [
-                    (client, FitIns(outgoing, {**config, proto.GRAD_ACCUM: accums[client.cid]}))
+                    (client, FitIns(outgoing, (
+                        {**config, proto.GRAD_ACCUM: accums[client.cid]}
+                        if client.cid in accums else config)))
                     for client in clients
                 ]
             return [(client, FitIns(outgoing, config)) for client in clients]
@@ -633,6 +776,10 @@ if HAS_FLWR:
         ) -> list[tuple[ClientProxy, EvaluateIns]]:
             if self.fraction_evaluate == 0.0 or not self._has_global:
                 return []
+            if not self._eval_due(server_round):
+                return []
+            self._last_eval_tokens = self.total_tokens
+            self._last_eval_merge = self.merge_round
             # Pure-average round: score theta_bar itself instead of the momentum-
             # stepped w_next, so the Jensen gauge is uncontaminated. See __init__.
             # The published global model is untouched -- this substitutes only what
@@ -666,7 +813,44 @@ if HAS_FLWR:
             clients = client_manager.sample(
                 num_clients=sample_size, min_num_clients=minimum
             )
+            if self._eval_scheduled and self.eval_single_site and len(clients) > 1:
+                clients = [self._fastest_client(clients)]
+            log(INFO, "Round %s: evaluating global model (merge %d, %s tokens) on %s",
+                server_round, self.merge_round, f"{self.total_tokens:,}",
+                [self._cid_to_cluster.get(c.cid, c.cid) for c in clients])
             return [(client, EvaluateIns(parameters, config)) for client in clients]
+
+        @property
+        def _eval_scheduled(self) -> bool:
+            """A sparse evaluation schedule is in force (not every merge)."""
+            return (self.eval_every_tokens > 0 or self.eval_every_rounds > 0) and self.qsr_h0 <= 0
+
+        def _eval_due(self, server_round: int) -> bool:
+            """Whether this round's merged model should be scored on the val set."""
+            if not self._eval_scheduled:
+                return True
+            if self._last_eval_merge is not None and self.merge_round == self._last_eval_merge:
+                return False          # nothing merged since the last evaluation
+            final = (bool(getattr(self, "all_exhausted", False)) or self.target_tokens_reached
+                     or (self.num_rounds > 0 and server_round >= self.num_rounds))
+            if final:
+                return True
+            if self.eval_every_rounds > 0 and self.merge_round % self.eval_every_rounds == 0:
+                return True
+            if self.eval_every_tokens > 0:
+                prev = self._last_eval_tokens or 0
+                if self.total_tokens // self.eval_every_tokens > prev // self.eval_every_tokens:
+                    return True
+            return False
+
+        def _fastest_client(self, clients: list[ClientProxy]) -> ClientProxy:
+            """Site with the highest measured throughput (seqs/s at accum 1); evaluation
+            sits on the round's critical path, so it goes where it finishes first."""
+            def rate(c: ClientProxy) -> float:
+                st = self._step_time_for_cid(c.cid)
+                bb = self._base_batch_for_cid(c.cid)
+                return (bb / st) if st and bb else 0.0
+            return max(clients, key=rate)
 
         def aggregate_fit(
             self,
@@ -715,9 +899,20 @@ if HAS_FLWR:
                 and all(bool(res.metrics.get(proto.EXHAUSTED, False)) for _, res in results)
             )
             metrics = self._aggregate_metrics(results)
+            tokens_before = self.total_tokens
             if self.transport == proto.TRANSPORT_BLOB:
-                return self._aggregate_blob(server_round, results, metrics)
-            return self._aggregate_inline(server_round, results, metrics)
+                out = self._aggregate_blob(server_round, results, metrics)
+            else:
+                out = self._aggregate_inline(server_round, results, metrics)
+            if self.total_tokens > tokens_before:
+                self._last_round_tokens = int(self.total_tokens - tokens_before)
+            if self.target_tokens_reached:
+                log(
+                    INFO,
+                    "Round %s reached target_tokens=%s (cum_tokens=%s)",
+                    server_round, f"{self.target_tokens:,}", f"{self.total_tokens:,}",
+                )
+            return out
 
         def _observe_fit_results(self, results) -> None:
             """Capture what QSR and the Jensen gauge need from this round's replies.
@@ -754,6 +949,15 @@ if HAS_FLWR:
                     self._cluster_step_s[key] = (
                         base_step_s if prev is None else 0.5 * prev + 0.5 * base_step_s
                     )
+                if key and acc > 0:
+                    self._cluster_accum[key] = int(acc)
+                seq_len = int(res.metrics.get(proto.SEQ_LEN, 0) or 0)
+                toks = int(res.metrics.get(proto.TOKENS, res.num_examples) or 0)
+                exhausted = bool(res.metrics.get(proto.EXHAUSTED, False))
+                if key and steps > 0 and seq_len > 0 and toks > 0 and not exhausted:
+                    est_base_batch = int(round(toks / float(steps * seq_len * acc)))
+                    if est_base_batch > 0:
+                        self._cluster_base_batch[key] = est_base_batch
 
             scored = []
             for _, res in results:
@@ -907,7 +1111,7 @@ if HAS_FLWR:
             payload["meta"] = np.array(
                 [merge_round, len(self._global_fp32),
                  0 if self.v_vector is None else len(self.v_vector),
-                 self._inline_global_step], dtype=np.int64)
+                 self._inline_global_step, self._inline_total_tokens], dtype=np.int64)
             # QSR/Jensen controller state. Without this a server restart forgets the
             # observed eta_max and the multiplier, so the first post-restart round
             # would run at h0 -- harmless once, but the controller's memory should
@@ -1005,6 +1209,7 @@ if HAS_FLWR:
             self.v_vector = None
             self._inline_round = 0
             self._inline_global_step = 0
+            self._inline_total_tokens = 0
             if candidates:
                 log(ERROR, "every checkpoint in %s contains nan/inf -- cold starting from "
                     "a client instead", self.checkpoint_dir)
@@ -1020,6 +1225,8 @@ if HAS_FLWR:
                 # global_step was added after the initial checkpoint format; older
                 # checkpoints have only 3 elements in the meta array.
                 self._inline_global_step = int(meta[3]) if len(meta) > 3 else 0
+                # cum_tokens drives --target-tokens; checkpoints before it have 4 elements.
+                self._inline_total_tokens = int(meta[4]) if len(meta) > 4 else 0
                 # Older checkpoints predate the QSR/Jensen controller state.
                 if "qsr" in data:
                     qsr = data["qsr"]
@@ -1557,10 +1764,11 @@ if HAS_FLWR:
                         v_next[idx] = v_next[idx] * wd_scale
 
             previous = (self.v_vector, self._global_fp32, self._inline_round,
-                        self._inline_global_step, self.initial_parameters)
+                        self._inline_global_step, self._inline_total_tokens, self.initial_parameters)
             self.v_vector = v_next
             self._global_fp32 = w_next
             self._inline_round += 1
+            self._inline_total_tokens += int(sum(res.num_examples for _, res in usable))
 
             # Advance the global step by the LARGEST number of steps any cluster
             # took, not the token-weighted average.
@@ -1597,7 +1805,7 @@ if HAS_FLWR:
                 # the pool. A full disk therefore stops progress, loudly, and does not
                 # lose data silently.
                 (self.v_vector, self._global_fp32, self._inline_round,
-                 self._inline_global_step, self.initial_parameters) = previous
+                 self._inline_global_step, self._inline_total_tokens, self.initial_parameters) = previous
                 log(ERROR,
                     "Round %s: the merged model could not be saved, so this round is "
                     "NOT merged: the global model stays at merge round %d and the "

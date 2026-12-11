@@ -241,9 +241,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="Upper bound on per-site gradient accumulation assigned by --dynamic-balance.",
     )
     g.add_argument(
+        "--min-site-batch", type=int, default=0,
+        help="Minimum per-site sequences/step floor (e.g. 64 = 131K tok/step at seq_len=2048). "
+             "Raises small sites' grad_accum (up to --balance-max) even when running solo, "
+             "and composes with --dynamic-balance when multiple sites are live. 0 disables.",
+    )
+    g.add_argument(
         "--throughput-registry", type=str, default=None,
-        help="Optional path to site_throughput.env used as cold-start step-time priors "
-             "for --dynamic-balance (defaults to configs/site_throughput.env when present).",
+        help="Optional path to site_throughput.env used as cold-start step-time and batch "
+             "priors for --dynamic-balance / --min-site-batch (defaults to "
+             "configs/site_throughput.env when present).",
+    )
+    g.add_argument(
+        "--target-tokens", type=int, default=0,
+        help="Enable token-triggered WSD linear cooldown over this total global token budget "
+             "(0 disables and uses each site's step-based schedule). Holds LR at 1.0x peak "
+             "throughout the stable plateau regardless of training.steps, decays linearly over "
+             "the last --wsd-decay-fraction of tokens to --wsd-min-lr-factor, and stops cleanly "
+             "once cum_tokens >= target_tokens. Sites still stop at their own "
+             "training.steps, so set that ABOVE what the token budget needs or the run "
+             "ends (all sites exhausted) before the cooldown completes.",
+    )
+    g.add_argument(
+        "--wsd-decay-fraction", type=float, default=0.2,
+        help="Fraction of --target-tokens spent in linear WSD cooldown (default: 0.2 = last 20%%).",
+    )
+    g.add_argument(
+        "--wsd-min-lr-factor", type=float, default=0.01,
+        help="Final LR multiplier at cum_tokens == --target-tokens (default: 0.01).",
     )
 
     g = parser.add_argument_group("QSR + Jensen dispersion control")
@@ -296,6 +321,25 @@ def build_parser() -> argparse.ArgumentParser:
              "spend the controller's whole downward range on a transient. Observed on "
              "the first DCLT run: +0.4048 then +0.1286, multiplier floored, and the "
              "next ordinary round read -0.0571.",
+    )
+    g.add_argument(
+        "--eval-every-tokens", type=int, default=0,
+        help="Score the merged global model on the validation set at the first merge "
+             "past each multiple of this many global tokens (e.g. 33554432 ~= every 50 "
+             "centralized steps at gb=32, seq 2048 x 10), and always after the final "
+             "merge. Token-based so arms with different H report at comparable token "
+             "positions. 0 (and --eval-every-rounds 0) = every merge. Ignored under "
+             "QSR/Jensen (--qsr-h0 > 0), whose gauge needs every round scored.",
+    )
+    g.add_argument(
+        "--eval-every-rounds", type=int, default=0,
+        help="Also score the global model every Nth merge. Combines with "
+             "--eval-every-tokens (either triggers). 0 disables.",
+    )
+    g.add_argument(
+        "--eval-all-sites", action="store_true",
+        help="Under an eval schedule, evaluate on every live site instead of only the "
+             "fastest one (they hold the same model and score the same windows).",
     )
     g.add_argument(
         "--pure-eval-every", type=int, default=5,
@@ -1008,13 +1052,17 @@ def main() -> None:
         outer_weight_decay=args.outer_weight_decay,
         dynamic_balance=args.dynamic_balance,
         balance_max=args.balance_max,
+        min_site_batch=args.min_site_batch,
         throughput_registry=(
             args.throughput_registry
             or (
                 str(Path(__file__).resolve().parents[3] / "configs" / "site_throughput.env")
-                if args.dynamic_balance else None
+                if (args.dynamic_balance or args.min_site_batch > 0) else None
             )
         ),
+        target_tokens=args.target_tokens,
+        wsd_decay_fraction=args.wsd_decay_fraction,
+        wsd_min_lr_factor=args.wsd_min_lr_factor,
         qsr_h0=args.qsr_h0,
         qsr_max=args.qsr_max,
         qsr_warmup_steps=args.qsr_warmup_steps,
@@ -1023,6 +1071,10 @@ def main() -> None:
         jensen_hi=args.jensen_hi,
         jensen_warmup_rounds=args.jensen_warmup_rounds,
         pure_eval_every=args.pure_eval_every,
+        eval_every_tokens=args.eval_every_tokens,
+        eval_every_rounds=args.eval_every_rounds,
+        eval_single_site=not args.eval_all_sites,
+        num_rounds=args.num_rounds,
         control=control,
     )
 

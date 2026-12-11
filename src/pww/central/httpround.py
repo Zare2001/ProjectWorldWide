@@ -198,7 +198,10 @@ def _jsonable(config: dict) -> dict:
     return out
 
 
-def make_handler(token: str, manager: HttpClientManager, state: RoundState):
+def make_handler(token: str, manager: HttpClientManager, state: RoundState,
+                 run_info: Any = None):
+    """`run_info`, if given, is a no-argument callable returning the run's identity
+    for `GET /run` (what a standing lane probes before training; see lane_probe.py)."""
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -225,6 +228,18 @@ def make_handler(token: str, manager: HttpClientManager, state: RoundState):
         def do_GET(self):                          # noqa: N802 - BaseHTTPRequestHandler API
             if self.path.startswith("/health"):
                 self._send(200, {"ok": True, "round": state.server_round})
+                return
+            if self.path.startswith("/run"):
+                # Token-checked: it names the run, and a lane that is refused here
+                # stops its chain instead of burning allocation on a server it
+                # cannot join anyway.
+                if not self._authorised():
+                    self._send(401, {"error": "bad token"})
+                    return
+                info = dict(run_info() if run_info is not None else {})
+                info["state"] = "finished" if state.finished else "active"
+                info["round"] = state.server_round
+                self._send(200, info)
                 return
             self._send(404, {"error": "not found"})
 
@@ -346,6 +361,11 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
         while manager.num_available() < min_clients:
             time.sleep(2.0)
 
+        if getattr(strategy, "target_tokens_reached", False):
+            # Also covers a server resumed after the budget was already spent.
+            logger.info("target_tokens reached before round %d; stopping HTTP round "
+                        "protocol cleanly", server_round)
+            break
         fit_ins = strategy.configure_fit(server_round, parameters, manager)
         if not fit_ins:
             continue
@@ -361,11 +381,15 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
             e_results, e_failures = _collect("evaluate", server_round, eval_ins)
             strategy.aggregate_evaluate(server_round, e_results, e_failures)
 
-        if getattr(strategy, "all_exhausted", False):
+        if getattr(strategy, "all_exhausted", False) or getattr(strategy, "target_tokens_reached", False):
+            reason = (
+                "target_tokens reached"
+                if getattr(strategy, "target_tokens_reached", False)
+                else "all participating cluster(s) reported exhausted"
+            )
             logger.info(
-                "all participating cluster(s) reported exhausted at round %d; "
-                "stopping HTTP round protocol cleanly",
-                server_round,
+                "%s at round %d; stopping HTTP round protocol cleanly",
+                reason, server_round,
             )
             break
 
@@ -380,7 +404,19 @@ def serve(strategy, *, host: str, port: int, token: str, num_rounds: int,
     """Start the endpoint and drive the rounds. Blocks, like start_server does."""
     manager = HttpClientManager()
     state = RoundState()
-    httpd = ThreadingHTTPServer((host, port), make_handler(token, manager, state))
+    def run_info() -> dict:
+        gs = getattr(strategy, "state", None)
+        instance = str(getattr(gs, "instance_id", "") or "") if gs is not None else ""
+        run_id = str(getattr(strategy, "run_id", "") or "")
+        return {
+            # What a lane keys its checkpoint on: the blob namespace AND the identity
+            # of the global state, so a fresh run under the same --run-id is new.
+            "run_id": f"{run_id}:{instance}" if instance else run_id,
+            "cum_tokens": int(getattr(strategy, "total_tokens", 0) or 0),
+            "target_tokens": int(getattr(strategy, "target_tokens", 0) or 0),
+        }
+
+    httpd = ThreadingHTTPServer((host, port), make_handler(token, manager, state, run_info))
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     logger.info("HTTP round endpoint on http://%s:%d | token %s",

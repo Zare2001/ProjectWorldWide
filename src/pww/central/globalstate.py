@@ -40,6 +40,7 @@ import json
 import os
 import shutil
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -137,6 +138,11 @@ class GlobalState:
         self.model_numel = 0
         self.last_merged_clusters: list[str] = []
         self.last_clipped_tensors = 0
+        # Identity of THIS global state: minted once, persisted, and kept across a
+        # server restart that resumes it. Standing lanes compare it to the run they
+        # last trained in, so "same run, resumed" and "a new run on the same
+        # --run-id" are told apart (production leaves --run-id at "pww").
+        self.instance_id = uuid.uuid4().hex[:12]
         self._load_meta()
 
     # --- paths ------------------------------------------------------------
@@ -187,6 +193,9 @@ class GlobalState:
         self.global_step = int(raw.get("global_step", 0))
         self.keys = tuple(raw.get("keys", ()))
         self.total_tokens = int(raw.get("total_tokens", 0))
+        # Older states have none; keep the fresh one minted in __init__ and persist it
+        # at the next save, so the id is stable from then on.
+        self.instance_id = str(raw.get("instance_id") or self.instance_id)
         self.model_numel = int(raw.get("model_numel", 0))
         stored = raw.get("storage_dtype")
         if stored in DTYPES:
@@ -210,6 +219,7 @@ class GlobalState:
             "keys": list(self.keys),
             "model_numel": self.model_numel,
             "total_tokens": self.total_tokens,
+            "instance_id": self.instance_id,
             "updated_at": time.time(),
             "clusters": {name: rec.to_dict() for name, rec in self.clusters.items()},
         }

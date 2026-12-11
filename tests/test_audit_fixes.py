@@ -1017,7 +1017,9 @@ def _():
         assert args.max_outer_rel == 0.5
         assert args.outer_weight_decay == 0.1
         assert args.dynamic_balance is True
-        assert args.balance_max == 8
+        assert args.balance_max == 12
+        assert args.min_site_batch == 64
+        assert args.target_tokens == 0
         assert args.tracker == "trackio"
 
 
@@ -1282,6 +1284,316 @@ def _():
     val.validate([], 200)  # next round
     assert len(seen_batches) == 3
     assert seen_batches[0] == seen_batches[1] == seen_batches[2] == [[[0], [1]], [[2], [3]]], seen_batches
+
+
+@check("Minimum site batch floor enforces solo batch >= min_site_batch and composes with dynamic_balance")
+def _():
+    import types
+    from flwr.common import Code, FitRes, Parameters, Status
+    from pww.central.globalstate import GlobalState
+    from pww.central.httpround import HttpClientManager
+    from pww.central.strategy import FedMom
+
+    reg = Path(__file__).resolve().parents[1] / "configs" / "site_throughput.env"
+    p_empty = Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        blobs = root / "blobs"
+        blobs.mkdir()
+        state = GlobalState(root / "state")
+        state.initialise_from_file(_write_pww(root / "init.pww", {"w": torch.ones((4, 4))}))
+        strategy = FedMom(
+            transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+            blob_url="http://127.0.0.1:9999", run_id="floor",
+            dynamic_balance=True, balance_max=8, min_site_batch=64,
+            throughput_registry=reg,
+        )
+        # Solo GH200 (base_batch=8) -> 8x (64 seqs); solo Snellius (32) -> 2x; solo Frontier (64) -> 1x
+        for site, want in [("gh200", 8), ("snellius", 2), ("frontier", 1)]:
+            mgr = HttpClientManager()
+            mgr.touch(site)
+            ins = strategy.configure_fit(1, p_empty, mgr)
+            assert ins[0][1].config[proto.GRAD_ACCUM] == want, (site, ins[0][1].config)
+
+        # Multi-site GH200 + Snellius: GH200 floor=8 (1.328s) > Snellius floor=2 (0.712s) -> Snellius=4x!
+        mgr2 = HttpClientManager()
+        mgr2.touch("gh200")
+        mgr2.touch("snellius")
+        ins2 = strategy.configure_fit(2, p_empty, mgr2)
+        by_cid = {p.cid: fi.config[proto.GRAD_ACCUM] for p, fi in ins2}
+        assert by_cid == {"gh200": 8, "snellius": 4}, by_cid
+
+        # Unlisted site learns base_batch live from fit metrics (16 seqs/step -> floor 4x for 64)
+        ok = Status(code=Code.OK, message="")
+        res_new = FitRes(
+            status=ok, parameters=p_empty, num_examples=16 * 2048 * 10,
+            metrics={
+                proto.CLUSTER: "newbox", proto.STEPS: 10, proto.SEQ_LEN: 2048,
+                proto.TOKENS: 16 * 2048 * 10, proto.GRAD_ACCUM: 1, "seconds": 5.0,
+            },
+        )
+        strategy._observe_fit_results([(types.SimpleNamespace(cid="newbox"), res_new)])
+        mgr3 = HttpClientManager()
+        mgr3.touch("newbox")
+        ins3 = strategy.configure_fit(3, p_empty, mgr3)
+        assert ins3[0][1].config[proto.GRAD_ACCUM] == 4, ins3[0][1].config
+
+
+@check("Token-triggered WSD linear cooldown holds 1.0x until 80%, decays linearly to 0.01x, and stops cleanly")
+def _():
+    import types
+    from flwr.common import Parameters
+    from pww.central.globalstate import Contribution, GlobalState
+    from pww.central.httpround import HttpClientManager
+    from pww.central.strategy import FedMom
+    from pww.titan.trainer import FederatedTrainer
+
+    p_empty = Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        blobs = root / "blobs"
+        blobs.mkdir()
+        state = GlobalState(root / "state")
+        state.initialise_from_file(_write_pww(root / "init.pww", {"w": torch.ones((4, 4))}))
+        strategy = FedMom(
+            transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+            blob_url="http://127.0.0.1:9999", run_id="wsd",
+            target_tokens=1000, wsd_decay_fraction=0.2, wsd_min_lr_factor=0.01,
+        )
+        mgr = HttpClientManager()
+        mgr.touch("a")
+
+        # 0% and 80% of target_tokens -> stable plateau lr_mult == 1.0
+        state.total_tokens = 0
+        assert abs(strategy.configure_fit(1, p_empty, mgr)[0][1].config[proto.LR_MULT] - 1.0) < 1e-6
+        state.total_tokens = 800
+        assert abs(strategy.configure_fit(2, p_empty, mgr)[0][1].config[proto.LR_MULT] - 1.0) < 1e-6
+
+        # 90% (midpoint of last-20% cooldown) -> linear midpoint 0.505
+        state.total_tokens = 900
+        assert abs(strategy.configure_fit(3, p_empty, mgr)[0][1].config[proto.LR_MULT] - 0.505) < 1e-6
+
+        # 100% -> 0.01, and the budget is spent: no further training is dispatched
+        state.total_tokens = 1000
+        assert abs(strategy._wsd_lr_multiplier_at(1000) - 0.01) < 1e-6
+        assert strategy.target_tokens_reached and strategy.configure_fit(4, p_empty, mgr) == []
+
+        # Per-step interpolation: with no previous round known, end == start ...
+        state.total_tokens = 800
+        cfg = strategy.configure_fit(5, p_empty, mgr)[0][1].config
+        assert abs(cfg[proto.LR_MULT_END] - 1.0) < 1e-6, cfg
+        # ... and once a 100-token round was merged, end is predicted one round ahead.
+        strategy._last_round_tokens = 100
+        cfg = strategy.configure_fit(6, p_empty, mgr)[0][1].config
+        assert abs(cfg[proto.LR_MULT] - 1.0) < 1e-6 and abs(cfg[proto.LR_MULT_END] - 0.505) < 1e-6, cfg
+        state.total_tokens = 950  # prediction overshoots the target -> clamps at min factor
+        cfg = strategy.configure_fit(7, p_empty, mgr)[0][1].config
+        assert abs(cfg[proto.LR_MULT] - 0.2575) < 1e-6 and abs(cfg[proto.LR_MULT_END] - 0.01) < 1e-6, cfg
+
+    # Client-side FederatedTrainer applies warmup * token_lr_mult cleanly across param groups
+    p1 = torch.nn.Parameter(torch.ones((4, 4)))
+    opt = torch.optim.AdamW([{"params": [p1], "lr": 4.5e-4}], lr=4.5e-4)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambda s: 0.001)  # would decay early!
+    fake_trainer = types.SimpleNamespace(
+        job_config=types.SimpleNamespace(lr_scheduler=types.SimpleNamespace(warmup_steps=10)),
+        optimizers=types.SimpleNamespace(optimizers=[opt]),
+        lr_schedulers=types.SimpleNamespace(schedulers=[sched]),
+        forward_backward_step=lambda *a, **kw: torch.tensor(0.0),
+        metrics_processor=types.SimpleNamespace(log_validation=lambda *a, **kw: None, ntokens_since_last_log=0),
+    )
+    ft = FederatedTrainer(fake_trainer, inner_steps=5)
+    ft.set_token_lr_mult(1.0)
+    ft._apply_token_lr_mult(step=5)    # mid-warmup -> 0.5 * 4.5e-4
+    assert abs(opt.param_groups[0]["lr"] - 2.25e-4) < 1e-9, opt.param_groups[0]["lr"]
+    ft._apply_token_lr_mult(step=5000) # past step-based decay -> still 1.0 * 4.5e-4!
+    assert abs(opt.param_groups[0]["lr"] - 4.5e-4) < 1e-9, opt.param_groups[0]["lr"]
+    ft.set_token_lr_mult(0.505)
+    ft._apply_token_lr_mult(step=5000)
+    assert abs(opt.param_groups[0]["lr"] - 4.5e-4 * 0.505) < 1e-9, opt.param_groups[0]["lr"]
+
+    # Within a round the client walks linearly from start toward the predicted end.
+    ft.set_token_lr_mult(1.0, 0.505)
+    mults = [ft._round_lr_mult(i) for i in range(5)]  # inner_steps=5
+    want = [1.0 - 0.495 * i / 5 for i in range(5)]
+    assert all(abs(a - b) < 1e-9 for a, b in zip(mults, want)), mults
+    ft._apply_token_lr_mult(step=5000, mult=mults[4])
+    assert abs(opt.param_groups[0]["lr"] - 4.5e-4 * want[4]) < 1e-9, opt.param_groups[0]["lr"]
+    ft.set_token_lr_mult(0.3)  # no end given -> flat round
+    assert ft._round_lr_mult(0) == ft._round_lr_mult(4) == 0.3
+
+
+@check("Audit fixes: floor-only never lowers a site's accum; target reached stops dispatch (also after resume); applied LR is reported")
+def _():
+    import types
+    from flwr.common import Code, FitRes, Parameters, Status
+    from pww.central.globalstate import GlobalState
+    from pww.central.httpround import HttpClientManager
+    from pww.central.strategy import FedMom
+    from pww.titan.trainer import FederatedTrainer
+
+    reg = Path(__file__).resolve().parents[1] / "configs" / "site_throughput.env"
+    p_empty = Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE)
+    ok = Status(code=Code.OK, message="")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        blobs = root / "blobs"
+        blobs.mkdir()
+        state = GlobalState(root / "state")
+        state.initialise_from_file(_write_pww(root / "init.pww", {"w": torch.ones((4, 4))}))
+        # Floor only (no dynamic balance): Snellius runs its own accum=4 (128 seqs/step),
+        # floor 64 needs only 2x -> the server must NOT send 2 and halve its batch.
+        strategy = FedMom(
+            transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+            blob_url="http://127.0.0.1:9999", run_id="floor-only",
+            dynamic_balance=False, min_site_batch=64, throughput_registry=reg,
+        )
+        res = FitRes(status=ok, parameters=p_empty, num_examples=128 * 2048 * 10, metrics={
+            proto.CLUSTER: "snellius", proto.STEPS: 10, proto.SEQ_LEN: 2048,
+            proto.TOKENS: 128 * 2048 * 10, proto.GRAD_ACCUM: 4, "seconds": 14.0})
+        strategy._observe_fit_results([(types.SimpleNamespace(cid="snellius"), res)])
+        mgr = HttpClientManager()
+        mgr.touch("snellius")
+        mgr.touch("gh200")
+        by_cid = {c.cid: fi.config for c, fi in strategy.configure_fit(1, p_empty, mgr)}
+        assert proto.GRAD_ACCUM not in by_cid["snellius"], by_cid["snellius"]
+        assert by_cid["gh200"][proto.GRAD_ACCUM] == 8, by_cid["gh200"]   # 8 seqs -> raised to 8x
+
+        # Target reached: no dispatch, and a fresh strategy over the same persisted
+        # state (= a resumed server) knows it without another merge.
+        tgt = FedMom(transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+                     blob_url="http://127.0.0.1:9999", run_id="tgt", target_tokens=1000)
+        state.total_tokens = 999
+        assert not tgt.target_tokens_reached and tgt.configure_fit(1, p_empty, mgr)
+        state.total_tokens = 1000
+        resumed = FedMom(transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+                         blob_url="http://127.0.0.1:9999", run_id="tgt", target_tokens=1000)
+        assert resumed.target_tokens_reached and resumed.configure_fit(2, p_empty, mgr) == []
+
+    # Reported LR follows the override, not the scheduler that rewrites param_groups.
+    p1 = torch.nn.Parameter(torch.ones((4, 4)))
+    opt = torch.optim.AdamW([{"params": [p1], "lr": 6e-4}], lr=6e-4)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambda s: 0.001)
+    fake_trainer = types.SimpleNamespace(
+        job_config=types.SimpleNamespace(lr_scheduler=types.SimpleNamespace(warmup_steps=0)),
+        optimizers=types.SimpleNamespace(optimizers=[opt]),
+        lr_schedulers=types.SimpleNamespace(schedulers=[sched]),
+        forward_backward_step=lambda *a, **kw: torch.tensor(0.0),
+        metrics_processor=types.SimpleNamespace(log_validation=lambda *a, **kw: None, ntokens_since_last_log=0),
+    )
+    ft = FederatedTrainer(fake_trainer, inner_steps=5)
+    ft.set_token_lr_mult(0.5, 0.5)
+    ft._apply_token_lr_mult(step=10, mult=0.5)
+    sched.step()  # scheduler rewrites param_groups after the optimizer step
+    assert abs(ft._current_lr() - 3e-4) < 1e-12, ft._current_lr()
+    ft.set_token_lr_mult(None)
+    assert abs(ft._current_lr() - opt.param_groups[0]["lr"]) < 1e-12
+
+
+@check("Eval schedule: token/round triggers, final merge always, single fastest site, QSR ignores it")
+def _():
+    import types
+    from flwr.common import Parameters
+    from pww.central.globalstate import GlobalState
+    from pww.central.httpround import HttpClientManager
+    from pww.central.strategy import FedMom
+
+    reg = Path(__file__).resolve().parents[1] / "configs" / "site_throughput.env"
+    p_empty = Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        blobs = root / "blobs"
+        blobs.mkdir()
+        state = GlobalState(root / "state")
+        state.initialise_from_file(_write_pww(root / "init.pww", {"w": torch.ones((4, 4))}))
+
+        def make(**kw):
+            st = FedMom(transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+                        blob_url="http://127.0.0.1:9999", run_id="ev",
+                        throughput_registry=reg, **kw)
+            return st
+
+        mgr = HttpClientManager()
+        mgr.touch("snellius")
+        mgr.touch("gh200")
+
+        # Default (no schedule): every merge, every site.
+        st = make()
+        state.round, state.total_tokens = 1, 10
+        assert len(st.configure_evaluate(1, p_empty, mgr)) == 2
+
+        # Token schedule: 100-token interval.
+        st = make(eval_every_tokens=100, num_rounds=50)
+        due = []
+        for r, toks in enumerate([40, 80, 120, 160, 199, 205, 330], start=1):
+            state.round, state.total_tokens = r, toks
+            due.append(bool(st.configure_evaluate(r, p_empty, mgr)))
+        assert due == [False, False, True, False, False, True, True], due
+        # Same merge twice (a round that merged nothing) is not re-scored.
+        assert st.configure_evaluate(8, p_empty, mgr) == []
+        # Single site, and it is the fastest: Snellius 89.8 seq/s > GH200 48.2 seq/s.
+        state.round, state.total_tokens = 9, 420
+        ins = st.configure_evaluate(9, p_empty, mgr)
+        assert [c.cid for c, _ in ins] == ["snellius"], [c.cid for c, _ in ins]
+        # Final merge is always scored: last configured round, or all sites exhausted.
+        state.round, state.total_tokens = 10, 430
+        assert st.configure_evaluate(50, p_empty, mgr)
+        state.round, state.total_tokens = 11, 440
+        st.all_exhausted = True
+        assert st.configure_evaluate(11, p_empty, mgr)
+        st.all_exhausted = False
+
+        # Round schedule combines with tokens (either triggers).
+        st = make(eval_every_rounds=3)
+        hits = []
+        for r in range(12, 18):
+            state.round, state.total_tokens = r, 1000 + r
+            hits.append(bool(st.configure_evaluate(r, p_empty, mgr)))
+        assert hits == [True, False, False, True, False, False], hits
+
+        # QSR/Jensen needs every round scored: the schedule is ignored.
+        st = make(eval_every_tokens=10**9, qsr_h0=100)
+        state.round, state.total_tokens = 20, 5
+        assert len(st.configure_evaluate(20, p_empty, mgr)) == 2
+
+
+@check("Standing lanes: round server GET /run (active/finished, token), lane_probe codes, GlobalState instance_id persists")
+def _():
+    import importlib.util
+    import threading
+    from http.server import ThreadingHTTPServer
+    from pww.central.globalstate import GlobalState
+    from pww.central.httpround import HttpClientManager, RoundState, make_handler
+
+    spec = importlib.util.spec_from_file_location(
+        "lane_probe", Path(__file__).resolve().parents[1] / "src" / "pww" / "lane_probe.py")
+    lp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lp)
+
+    with tempfile.TemporaryDirectory() as td:
+        # instance_id: minted once, persisted, identical after a resume; new state -> new id.
+        st = GlobalState(Path(td) / "state")
+        st.initialise_from_file(_write_pww(Path(td) / "init.pww", {"w": torch.ones((2, 2))}))
+        first = st.instance_id
+        assert first and GlobalState(Path(td) / "state").instance_id == first
+        assert GlobalState(Path(td) / "other").instance_id != first
+
+    state = RoundState()
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(
+        "tok", HttpClientManager(), state, lambda: {"run_id": "pww:abc"}))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        code, body = lp.probe(url, "tok", use_proxy=False, timeout=5)
+        assert code == lp.ACTIVE and body["run_id"] == "pww:abc", (code, body)
+        code, _ = lp.probe(url, "wrong", use_proxy=False, timeout=5)
+        assert code == lp.REFUSED, code
+        state.finished = True
+        code, body = lp.probe(url, "tok", use_proxy=False, timeout=5)
+        assert code == lp.IDLE and body["state"] == "finished", (code, body)
+    finally:
+        httpd.shutdown()
+    code, body = lp.probe("http://127.0.0.1:9", "tok", use_proxy=False, timeout=2)
+    assert code == lp.IDLE and body["state"] == "unreachable", (code, body)
 
 
 if __name__ == "__main__":

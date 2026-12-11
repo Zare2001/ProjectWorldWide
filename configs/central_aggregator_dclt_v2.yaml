@@ -20,7 +20,11 @@ momentum-warmup-rounds: 3
 max-outer-rel: 0.5
 outer-weight-decay: 0.1
 dynamic-balance: true
-balance-max: 8
+balance-max: 12
+min-site-batch: 64
+target-tokens: 0
+wsd-decay-fraction: 0.2
+wsd-min-lr-factor: 0.01
 
 # --- QSR + Jensen dispersion control ---
 qsr-h0: 100

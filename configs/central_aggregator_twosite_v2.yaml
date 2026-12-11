@@ -4,11 +4,10 @@
 #   - solo-momentum: 0.0            (eliminates 1.9x round-1 overshoot & 10x solo amplification)
 #   - momentum-warmup-rounds: 3     (beta=0 for first 3 merges while momentum buffer warms)
 #   - max-outer-rel: 0.5            (per-tensor relative pseudo-gradient clip before FedMom)
-#   - outer-weight-decay: 0.1
-dynamic-balance: true
-balance-max: 8       (exact 1x decoupled WD on >=2D weights only; pair with
+#   - outer-weight-decay: 0.1       (exact 1x decoupled WD on >=2D weights only; pair with
 #                                    optimizer.weight_decay=0.0 on clients so outer Nesterov
 #                                    never compounds WD by 7x-10x and never decays RMSNorm)
+#   - dynamic-balance: true         (equalizes per-round wall-clock via per-site grad_accum)
 #   - global-wire-dtype: int8_delta (~3x smaller round-trip WAN traffic with bf16 fallback)
 #   - tracker: trackio              (override via PWW_TRACKER=both for W&B + Trackio)
 #
@@ -29,7 +28,13 @@ momentum-warmup-rounds: 3
 max-outer-rel: 0.5
 outer-weight-decay: 0.1
 dynamic-balance: true
-balance-max: 8
+balance-max: 12
+min-site-batch: 64
+# Token-triggered WSD linear cooldown (0 = use client step-based linear last-20% schedule;
+# set e.g. 5000000000 for 5B tokens to drive last-20% cooldown directly off global cum_tokens).
+target-tokens: 0
+wsd-decay-fraction: 0.2
+wsd-min-lr-factor: 0.01
 
 num-rounds: 300
 min-clients: 2

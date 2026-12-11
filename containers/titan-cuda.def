@@ -85,7 +85,7 @@ From: ubuntu:24.04
 
     # Flower client/server half for cross-site DiLoCo outer rounds.
     pip install --no-cache-dir -c /tmp/base-torch-constraint.txt \
-        "flwr>=1.20"
+        "flwr==1.46.0"
 
     rm -f /tmp/base-torch-constraint.txt
 

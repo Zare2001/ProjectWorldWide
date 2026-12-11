@@ -252,6 +252,19 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
             self.federated.set_grad_accum(requested)
         return requested
 
+    def _apply_lr_mult(self, config: dict) -> tuple[float, float]:
+        """Adopt the server's WSD token-cooldown LR multipliers for this round as
+        (start, end); (-1.0, -1.0) = use the local step schedule."""
+        raw = config.get(proto.LR_MULT, -1.0)
+        start = float(raw) if raw is not None else -1.0
+        if start <= 0.0:
+            self.federated.set_token_lr_mult(None)
+            return -1.0, -1.0
+        raw_end = config.get(proto.LR_MULT_END, start)
+        end = float(raw_end) if raw_end is not None and float(raw_end) > 0.0 else start
+        self.federated.set_token_lr_mult(start, end)
+        return start, end
+
     def _local_endpoint_eval(self, config: dict, metrics: dict) -> None:
         """Score this cluster's own endpoint for the Jensen gauge, when asked.
 
@@ -407,6 +420,7 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
 
         inner_steps = self._apply_round_length(config)
         grad_accum = self._apply_grad_accum(config)
+        lr_mult, lr_mult_end = self._apply_lr_mult(config)
         local_eval = self._wants_local_eval(config)
         if str(config.get(proto.NEED_INIT, "")) == "1":
             # Cold start: this cluster's freshly initialised weights become the global
@@ -417,7 +431,8 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
             self._broadcast(CMD_FIT, reference=str(reference), write_full=True,
                             global_step=self._global_step_for(config),
                             inner_steps=inner_steps, local_eval=local_eval,
-                            grad_accum=grad_accum)
+                            grad_accum=grad_accum, lr_mult=lr_mult,
+                            lr_mult_end=lr_mult_end)
             stream_write_full(
                 self.trainer.model_parts, reference,
                 meta={"cluster": self.cluster_id, "round": base_round},
@@ -432,7 +447,8 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
             self._broadcast(CMD_FIT, reference=str(reference),
                             global_step=self._global_step_for(config),
                             inner_steps=inner_steps, local_eval=local_eval,
-                            grad_accum=grad_accum)
+                            grad_accum=grad_accum, lr_mult=lr_mult,
+                            lr_mult_end=lr_mult_end)
             stream_apply_global(self.trainer.model_parts, reference)
             self.federated.decay_inner_momentum()
             seeded = False
@@ -485,11 +501,13 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
         self._check_transport_ceiling()
         inner_steps = self._apply_round_length(config)
         grad_accum = self._apply_grad_accum(config)
+        lr_mult, lr_mult_end = self._apply_lr_mult(config)
         local_eval = self._wants_local_eval(config)
         self._broadcast(CMD_FIT, has_parameters=bool(parameters),
                         global_step=self._global_step_for(config),
                         inner_steps=inner_steps, local_eval=local_eval,
-                        grad_accum=grad_accum)
+                        grad_accum=grad_accum, lr_mult=lr_mult,
+                        lr_mult_end=lr_mult_end)
         if parameters:
             self.set_parameters(parameters)
             self.federated.decay_inner_momentum()
@@ -623,6 +641,8 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
         inner_steps: int = -1,
         local_eval: bool = False,
         grad_accum: int = -1,
+        lr_mult: float = -1.0,
+        lr_mult_end: float = -1.0,
     ) -> None:
         """Tell the other ranks which collectives to enter, and over which file.
 
@@ -650,7 +670,7 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
         if dist.is_initialized() and dist.get_world_size() > 1:
             dist.broadcast_object_list(
                 [(command, has_parameters, gather_only, reference, write_full,
-                  global_step, inner_steps, local_eval, grad_accum)],
+                  global_step, inner_steps, local_eval, grad_accum, lr_mult, lr_mult_end)],
                 src=0, group=self._control_group,
             )
 
@@ -677,7 +697,7 @@ def broadcast_stop(control_group: Any | None = None) -> None:
     """
     if dist.is_initialized() and dist.get_world_size() > 1:
         dist.broadcast_object_list(
-            [(CMD_STOP, False, False, "", False, -1, -1, False, -1)],
+            [(CMD_STOP, False, False, "", False, -1, -1, False, -1, -1.0, -1.0)],
             src=0, group=control_group,
         )
 
@@ -700,7 +720,7 @@ def run_worker_loop(
         # 300s watchdog SIGABRTed the fast site mid-run. See _broadcast.
         dist.broadcast_object_list(box, src=0, group=control_group)
         (command, has_parameters, gather_only, reference, write_full,
-         global_step, inner_steps, local_eval, grad_accum) = box[0]
+         global_step, inner_steps, local_eval, grad_accum, lr_mult, lr_mult_end) = box[0]
 
         # Every rank owns an LR scheduler, so every rank has to be moved -- aligning only
         # rank 0 would leave the shards optimising at different learning rates within a
@@ -713,6 +733,10 @@ def run_worker_loop(
             federated.inner_steps = inner_steps
         if grad_accum > 0:
             federated.set_grad_accum(grad_accum)
+        if lr_mult > 0.0:
+            federated.set_token_lr_mult(lr_mult, lr_mult_end)
+        else:
+            federated.set_token_lr_mult(None)
 
         if command == CMD_STOP:
             return

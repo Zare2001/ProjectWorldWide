@@ -25,6 +25,28 @@
 #   touch logs/chain-<lane>.stop      # this link finishes, nothing more is submitted
 # The sentinel is checked before every resubmission. Remove it to resume chaining.
 #
+# STANDING LANES (PWW_CHAIN_STANDING=1)
+# -------------------------------------
+# A lane that is submitted once and then follows the federation by itself, for a
+# site where nobody can (or may) submit per run and no watcher can live on a login
+# node -- e.g. Frontier, where only the account holder may submit. Before resubmitting,
+# each link asks the central node (src/pww/lane_probe.py, GET /run):
+#
+#   ACTIVE   train. If the run's id differs from the one this lane last trained in,
+#            this link starts fresh (PWW_FRESH_RUN=1, checkpoint MOVED aside, never
+#            deleted) and joins the new run. Successor queued as usual.
+#   IDLE     no run, or central unreachable: don't train; queue the successor at
+#            now+PWW_CHAIN_BACKOFF_MIN (default 45) and exit within seconds. After
+#            PWW_CHAIN_MAX_IDLE (default 24) idle links IN A ROW the chain ends.
+#   CLOSED   the central node closed the federation: submit nothing further.
+#   REFUSED  bad token: submit nothing further (retrying cannot fix it).
+#
+# The account holder keeps every limit: they submit the lane, fix its shape and
+# links (PWW_CHAIN_LINKS), its idle budget, and can stop it with the stop file. The
+# central node can only say "train now", "not now" or "over".
+#   PWW_CHAIN_PROBE_URL   default http://${PWW_CENTRAL_IP}:${PWW_FLOWER_PORT}
+#   PWW_CHAIN_USE_PROXY=1 probe through PWW_HTTP_PROXY / http_proxy (Frontier, LUMI)
+#
 # WHAT IT DELIBERATELY DOES NOT PROPAGATE
 # ---------------------------------------
 #   PWW_FRESH_RUN / PWW_FRESH_DELETE   they belong to the FIRST link only. Copied
@@ -62,6 +84,12 @@ LANE="${PWW_CHAIN_LANE:-lane}"
 SCRIPT="${PWW_CHAIN_SCRIPT:-}"
 LEAD_S="${PWW_CHAIN_LEAD_S:-0}"
 STOP="${PWW_CHAIN_STOP:-${PWW_ROOT}/logs/chain-${LANE}.stop}"
+STANDING="${PWW_CHAIN_STANDING:-0}"
+IDLE_N="${PWW_CHAIN_IDLE:-0}"
+MAX_IDLE="${PWW_CHAIN_MAX_IDLE:-24}"
+BACKOFF_MIN="${PWW_CHAIN_BACKOFF_MIN:-45}"
+PROBE_URL="${PWW_CHAIN_PROBE_URL:-http://${PWW_CENTRAL_IP:-${CENTRAL_IP:-145.38.206.143}}:${PWW_FLOWER_PORT:-29511}}"
+RUN_FILE="${PWW_ROOT}/logs/chain-${LANE}.run_id"
 
 [[ -n "${SCRIPT}" ]] || { echo "PWW_CHAIN_SCRIPT is required" >&2; exit 2; }
 [[ -x "${SCRIPT}" || -r "${SCRIPT}" ]] || { echo "no such job script: ${SCRIPT}" >&2; exit 2; }
@@ -72,7 +100,11 @@ STOP="${PWW_CHAIN_STOP:-${PWW_ROOT}/logs/chain-${LANE}.stop}"
 # split back here. IFS is scoped to the read.
 IFS='|' read -r -a CHAIN_ARGS <<< "${PWW_CHAIN_ARGS:-}"
 
+# resubmit [BEGIN_MINUTES] [NEXT_IDLE]: queue the successor. Without BEGIN_MINUTES
+# it begins one walltime (minus the lead) from now; NEXT_IDLE is the successor's
+# count of consecutive idle links (standing lanes only).
 resubmit() {
+    local begin_override="${1:-}" next_idle="${2:-0}"
     local remaining=$(( LINKS - 1 ))
     [[ "${remaining}" -ge 1 ]] || { echo "chain ${LANE}: last link, nothing to submit"; return 0; }
     if [[ -e "${STOP}" ]]; then
@@ -98,6 +130,7 @@ resubmit() {
         print s + days*86400 }')"
     [[ "${secs}" -gt 0 ]] 2>/dev/null || { echo "chain ${LANE}: cannot read -t from PWW_CHAIN_ARGS" >&2; return 0; }
     local begin_min=$(( (secs - LEAD_S + 59) / 60 ))
+    [[ -n "${begin_override}" ]] && begin_min="${begin_override}"
     [[ "${begin_min}" -ge 1 ]] || begin_min=1
 
     # ALL, so the successor inherits the submitting environment (PATH, module state,
@@ -115,12 +148,14 @@ resubmit() {
     for var in DARL_TOKEN CONFIG PWW_DARL_PORT PWW_FLOWER_PORT PWW_GRAD_ACCUM \
                PWW_VAL_WINDOWS REPLICA PWW_DUMP ENABLE_WANDB WANDB_PROJECT \
                WANDB_API_KEY PWW_CHAIN_SCRIPT PWW_CHAIN_LANE PWW_CHAIN_ARGS \
-               PWW_CHAIN_LEAD_S PWW_CHAIN_STOP; do
+               PWW_CHAIN_LEAD_S PWW_CHAIN_STOP PWW_CHAIN_STANDING PWW_CHAIN_MAX_IDLE \
+               PWW_CHAIN_BACKOFF_MIN PWW_CHAIN_PROBE_URL PWW_CHAIN_USE_PROXY \
+               PWW_HTTP_PROXY PWW_CENTRAL_IP PWW_FLOWER_PORT CENTRAL_IP; do
         [[ -n "${!var:-}" ]] && exports="${exports},${var}=${!var}"
     done
     exports="${exports},PWW_CHAIN_LINKS=${remaining}"
     # Explicitly OFF, and last, so it beats anything ALL carried in.
-    exports="${exports},PWW_FRESH_RUN=0,PWW_FRESH_DELETE=0"
+    exports="${exports},PWW_FRESH_RUN=0,PWW_FRESH_DELETE=0,PWW_CHAIN_IDLE=${next_idle}"
 
     echo "chain ${LANE}: submitting link $(( remaining )) more, --begin=now+${begin_min}minutes"
     # The checkout's copy, not "$0": under Slurm "$0" is the node-local spool copy,
@@ -139,6 +174,54 @@ resubmit() {
                "${self}" || echo "chain ${LANE}: sbatch failed; this link still runs" >&2
 }
 
-resubmit
+if [[ "${STANDING}" == "1" ]]; then
+    probe_args=(--url "${PROBE_URL}")
+    probe_env=()
+    if [[ "${PWW_CHAIN_USE_PROXY:-0}" == "1" ]]; then
+        probe_args+=(--use-proxy)
+        proxy="${PWW_HTTP_PROXY:-${http_proxy:-}}"
+        [[ -n "${proxy}" ]] && probe_env=(http_proxy="${proxy}" https_proxy="${proxy}")
+    fi
+    probe_out="$(env ${probe_env[@]+"${probe_env[@]}"} python3 "${PWW_ROOT}/src/pww/lane_probe.py" \
+                 "${probe_args[@]}")" && probe_rc=0 || probe_rc=$?
+    echo "chain ${LANE}: central at ${PROBE_URL} says ${probe_out:-<nothing>} (rc ${probe_rc})"
+    case "${probe_rc}" in
+        0)
+            run_id="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("run_id",""))' \
+                      "${probe_out}" 2>/dev/null || true)"
+            last_run=""
+            [[ -r "${RUN_FILE}" ]] && last_run="$(cat "${RUN_FILE}")"
+            if [[ -n "${run_id}" && -n "${last_run}" && "${run_id}" != "${last_run}" ]]; then
+                # A NEW run: this lane's checkpoint belongs to the old one. Moved aside
+                # by run_train.sh (.superseded), never deleted -- and for this link only;
+                # resubmit() pins PWW_FRESH_RUN=0 for the successor.
+                echo "chain ${LANE}: run changed (${last_run} -> ${run_id}); starting this link fresh"
+                export PWW_FRESH_RUN=1 PWW_FRESH_DELETE=0
+            fi
+            [[ -n "${run_id}" ]] && printf '%s\n' "${run_id}" > "${RUN_FILE}"
+            resubmit "" 0
+            ;;
+        11)
+            echo "chain ${LANE}: the federation is closed; submitting nothing further"
+            exit 0
+            ;;
+        12)
+            echo "chain ${LANE}: the central node refused this lane's token; stopping the chain" >&2
+            exit 0
+            ;;
+        *)
+            next=$(( IDLE_N + 1 ))
+            if [[ "${next}" -gt "${MAX_IDLE}" ]]; then
+                echo "chain ${LANE}: ${IDLE_N} idle links in a row (max ${MAX_IDLE}); ending the chain"
+            else
+                echo "chain ${LANE}: no run to join (idle ${next}/${MAX_IDLE}); next try in ${BACKOFF_MIN} min"
+                resubmit "${BACKOFF_MIN}" "${next}"
+            fi
+            exit 0
+            ;;
+    esac
+else
+    resubmit
+fi
 echo "chain ${LANE}: link starting (${LINKS} remaining including this one) -> ${SCRIPT}"
 exec "${SCRIPT}"
