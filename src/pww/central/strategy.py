@@ -256,6 +256,7 @@ if HAS_FLWR:
             self.balance_max = max(1, int(balance_max))
             self._cid_to_cluster: dict[str, str] = {}
             self._cluster_step_s: dict[str, float] = {}
+            self.all_exhausted: bool = False
             self._site_step_priors: dict[str, float] = (
                 self._load_step_priors(Path(throughput_registry))
                 if throughput_registry else {}
@@ -696,6 +697,7 @@ if HAS_FLWR:
                     "deadline.", server_round, exc)
 
         def _aggregate_fit(self, server_round, results, failures):
+            self.all_exhausted = False
             if failures:
                 self._log_failures(server_round, failures)
             if not results:
@@ -708,6 +710,10 @@ if HAS_FLWR:
                 return self._current_parameters(), {}
 
             self._observe_fit_results(results)
+            self.all_exhausted = (
+                not failures
+                and all(bool(res.metrics.get(proto.EXHAUSTED, False)) for _, res in results)
+            )
             metrics = self._aggregate_metrics(results)
             if self.transport == proto.TRANSPORT_BLOB:
                 return self._aggregate_blob(server_round, results, metrics)

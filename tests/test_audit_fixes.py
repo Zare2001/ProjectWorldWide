@@ -1155,6 +1155,135 @@ def _():
     assert unloaded_keys(eager, set(comp_blob_keys)) == []
 
 
+@check("HTTP server stops cleanly after final merge+eval when all clusters report EXHAUSTED=True")
+def _():
+    import time, types
+    from flwr.common import FitRes, Parameters, Status, Code
+    from pww.central.globalstate import GlobalState
+    from pww.central.httpround import HttpClientManager, RoundState, run_rounds
+    from pww.central.strategy import FedMom
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        blobs = root / "blobs"
+        blobs.mkdir()
+        state = GlobalState(root / "state")
+        init_path = _write_pww(root / "init.pww", {"w": torch.ones((4, 4))})
+        state.initialise_from_file(init_path)
+
+        strategy = FedMom(
+            transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+            blob_url="http://127.0.0.1:9999", run_id="exh",
+        )
+        # Case 1: Only 1 of 2 exhausted -> all_exhausted must be False
+        ok = Status(code=Code.OK, message="")
+        p_empty = Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE)
+        r_a = FitRes(status=ok, parameters=p_empty, num_examples=0, metrics={proto.CLUSTER: "a", proto.EXHAUSTED: True})
+        r_b = FitRes(status=ok, parameters=p_empty, num_examples=0, metrics={proto.CLUSTER: "b", proto.EXHAUSTED: False})
+        strategy.aggregate_fit(1, [(types.SimpleNamespace(cid="a"), r_a), (types.SimpleNamespace(cid="b"), r_b)], [])
+        assert strategy.all_exhausted is False
+
+        # Case 2: All exhausted, but with a failure -> all_exhausted must be False
+        strategy.aggregate_fit(2, [(types.SimpleNamespace(cid="a"), r_a)], [RuntimeError("timeout")])
+        assert strategy.all_exhausted is False
+
+        # Case 3: run_rounds stops after round 1 (out of 5) once all live clusters report EXHAUSTED=True
+        mgr = HttpClientManager()
+        mgr.touch("a")
+        rs = RoundState()
+        rounds_seen = []
+
+        def fake_driver():
+            # Wait for round 1 fit, reply exhausted=True, then reply evaluate
+            for _ in range(200):
+                with rs.lock:
+                    if rs.server_round == 1 and rs.kind == "fit":
+                        rounds_seen.append((rs.server_round, rs.kind))
+                        rs.results["a"] = {
+                            "num_examples": 0,
+                            "metrics": {proto.CLUSTER: "a", proto.EXHAUSTED: True},
+                        }
+                        rs.lock.notify_all()
+                        break
+                time.sleep(0.01)
+            for _ in range(200):
+                with rs.lock:
+                    if rs.server_round == 1 and rs.kind == "evaluate":
+                        rounds_seen.append((rs.server_round, rs.kind))
+                        rs.results["a"] = {"loss": 4.5, "num_examples": 100, "metrics": {proto.CLUSTER: "a"}}
+                        rs.lock.notify_all()
+                        break
+                time.sleep(0.01)
+
+        t = threading.Thread(target=fake_driver, daemon=True)
+        t.start()
+        run_rounds(strategy, mgr, rs, num_rounds=5, round_timeout=5.0, min_clients=1)
+        t.join(timeout=2.0)
+        assert strategy.all_exhausted is True
+        assert rs.finished is True
+        assert rounds_seen == [(1, "fit"), (1, "evaluate")], rounds_seen
+
+
+@check("Validation dataloader rewinds before every validate() call for centralized and DCLT evals")
+def _():
+    import types
+    from torch.utils.data import IterableDataset
+    from torchdata.stateful_dataloader import StatefulDataLoader
+    from pww.titan.trainer import reset_validation_dataloader
+    from pww.titan.wandb_metrics import install_metric_hooks
+
+    class DummyHFDataset(IterableDataset):
+        def __init__(self):
+            self._sample_idx = 0
+            self._token_buffer = []
+
+        def __iter__(self):
+            while self._sample_idx < 50:
+                self._token_buffer.append(self._sample_idx)
+                v = self._sample_idx
+                self._sample_idx += 1
+                yield torch.tensor([v])
+
+    ds = DummyHFDataset()
+    dl = StatefulDataLoader(ds, batch_size=2)
+    seen_batches = []
+
+    class DummyValidator:
+        def __init__(self, loader):
+            self.validation_dataloader = loader
+
+        def validate(self, model_parts, step):
+            batch_vals = []
+            for i, batch in enumerate(self.validation_dataloader):
+                if i >= 2:
+                    break
+                batch_vals.append(batch.tolist())
+            seen_batches.append(batch_vals)
+
+    val = DummyValidator(dl)
+    # Direct helper rewind check
+    val.validate([], 1)
+    assert ds._sample_idx > 0 and len(ds._token_buffer) > 0
+    reset_validation_dataloader(val)
+    assert ds._sample_idx == 0 and ds._token_buffer == []
+
+    # Hooked via install_metric_hooks (covers centralized + federated runs)
+    seen_batches.clear()
+    fake_proc = types.SimpleNamespace(
+        logger=None,
+        log=lambda *a, **kw: None,
+        log_validation=lambda *a, **kw: None,
+        ntokens_since_last_log=0,
+    )
+    fake_trainer = types.SimpleNamespace(metrics_processor=fake_proc, validator=val)
+    install_metric_hooks(fake_trainer)
+    val.validate([], 100)  # endpoint_eval
+    val.validate([], 100)  # global_eval
+    val.validate([], 200)  # next round
+    assert len(seen_batches) == 3
+    assert seen_batches[0] == seen_batches[1] == seen_batches[2] == [[[0], [1]], [[2], [3]]], seen_batches
+
+
 if __name__ == "__main__":
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
     sys.exit(1 if FAILED else 0)

@@ -361,10 +361,18 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
             e_results, e_failures = _collect("evaluate", server_round, eval_ins)
             strategy.aggregate_evaluate(server_round, e_results, e_failures)
 
+        if getattr(strategy, "all_exhausted", False):
+            logger.info(
+                "all participating cluster(s) reported exhausted at round %d; "
+                "stopping HTTP round protocol cleanly",
+                server_round,
+            )
+            break
+
     with state.lock:
         state.finished = True
         state.lock.notify_all()
-    logger.info("HTTP round protocol finished after %d round(s)", num_rounds)
+    logger.info("HTTP round protocol finished after %d round(s)", server_round if num_rounds > 0 else 0)
 
 
 def serve(strategy, *, host: str, port: int, token: str, num_rounds: int,

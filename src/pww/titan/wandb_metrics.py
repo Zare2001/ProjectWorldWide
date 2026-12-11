@@ -210,4 +210,31 @@ def install_metric_hooks(
         return original_log_validation(loss, step, *args, **kwargs)
 
     proc.log_validation = _log_validation
+
+    # Rewind TorchTitan's validation dataset before every validate() call on BOTH
+    # centralized and federated runs so every eval step (and both sides of DCLT's
+    # Jensen gauge) scores the exact same deterministic held-out windows.
+    validator = getattr(trainer, "validator", None)
+    if validator is not None and not getattr(validator, "_pww_rewind_hooked", False):
+        orig_validate = getattr(validator, "validate", None)
+        if callable(orig_validate):
+            def _rewinding_validate(*args, **kwargs):
+                dl = getattr(validator, "validation_dataloader", None)
+                ds = getattr(dl, "dataset", None)
+                if ds is not None:
+                    if hasattr(ds, "_sample_idx"):
+                        ds._sample_idx = 0
+                    if hasattr(ds, "_token_buffer"):
+                        ds._token_buffer = []
+                    data = getattr(ds, "_data", None)
+                    if data is not None and hasattr(data, "set_epoch"):
+                        try:
+                            data.set_epoch(0)
+                        except Exception:                              # noqa: BLE001
+                            pass
+                return orig_validate(*args, **kwargs)
+
+            validator.validate = _rewinding_validate
+            validator._pww_rewind_hooked = True
+
     proc._pww_hooked = True

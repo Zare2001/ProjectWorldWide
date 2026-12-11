@@ -290,6 +290,9 @@ class FederatedTrainer:
             steps_done += 1
             self._log_step(trainer.step, steps_done)
 
+        if trainer.step >= self.job_config.training.steps:
+            exhausted = True
+
         # Checkpoint first, then commit the leases it covers: {weights, committed
         # blocks} then fail together, so a crash loses the same work from both
         # sides and the epoch stays exactly-once. Committing first would silently
@@ -750,6 +753,34 @@ class FederatedTrainer:
         self._validation_loss = float("nan")
         self._validation_tokens = 0
         self._validation_baseline = trainer.metrics_processor.ntokens_since_last_log
+        reset_validation_dataloader(getattr(trainer, "validator", None))
         with trainer.loss_fn.no_rescale():
             trainer.validator.validate(trainer.model_parts, trainer.step)
         return self._validation_loss, int(self._cluster_total(self._validation_tokens))
+
+
+def reset_validation_dataloader(validator: Any) -> None:
+    """Rewind TorchTitan's validation dataset to window 0 before each eval pass.
+
+    TorchTitan's HuggingFaceTextDataset retains mutable ``_sample_idx`` and
+    ``_token_buffer`` across ``validate()`` calls. Without rewinding:
+      1. Sequential evals score different slices (adding noise to val curves).
+      2. A late-joining site or a site that ran an extra DCLT endpoint_eval drifts
+         to a different slice than peers on the exact same global weights.
+      3. DCLT's Jensen gauge ``J = L(merged) - mean L(endpoint)`` compares two
+         different validation slices instead of the same held-out windows.
+    """
+    dl = getattr(validator, "validation_dataloader", None)
+    ds = getattr(dl, "dataset", None)
+    if ds is None:
+        return
+    if hasattr(ds, "_sample_idx"):
+        ds._sample_idx = 0
+    if hasattr(ds, "_token_buffer"):
+        ds._token_buffer = []
+    data = getattr(ds, "_data", None)
+    if data is not None and hasattr(data, "set_epoch"):
+        try:
+            data.set_epoch(0)
+        except Exception:                                              # noqa: BLE001
+            pass
