@@ -1,0 +1,23 @@
+{
+  "name": "pww-monitor",
+  "version": "1.0.0",
+  "description": "ProjectWorldWide training monitor (static site)",
+  "main": "index.js",
+  "scripts": {
+    "build": "node build.mjs",
+    "serve": "python3 serve.py --port 8080",
+    "preview": "python3 serve.py --port 4400 --bind 127.0.0.1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "gsap": "^3.15.1"
+  },
+  "devDependencies": {
+    "axe-core": "^4.14.1",
+    "playwright": "^1.66.0"
+  },
+  "type": "module",
+  "private": true
+}

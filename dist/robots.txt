@@ -1,0 +1,4 @@
+User-agent: *
+Disallow: /
+
+Sitemap: http://pwwgui.advisorssrcdemo.src.surf-hosted.nl:8080/sitemap.xml

@@ -1,0 +1,92 @@
+# ProjectWorldWide monitor: design
+
+## Brief
+
+- Subject: ProjectWorldWide. One language model pre-trained across three supercomputers (LUMI, Snellius, Frontier) with DiLoCo between sites and a central aggregator.
+- Audience: the people running the campaign. They open this to answer four questions fast: is it training, who is in, is it learning, how much is left.
+- Job: a clear overview first; the detail for one site one click away. Everything that cannot be answered from the sources is removed, not shown as a blank.
+- Assets: W&B export of `central-aggregator` (199 rounds), scanner and DARL fixtures, planner output, the throughput registry. No imagery.
+- Constraints: real fields only, every number carries a unit, hue means site and nothing else, state never by colour alone, each source shows its age.
+- Assumption: "now" is the last W&B round (22 Aug 2026, 06:18 CEST), because the page reads recorded data and has no live clock.
+
+## Concepts considered
+
+| | A. The river (material) | B. Three clocks (place) | C. The ledger (formal) |
+|---|---|---|---|
+| Idea | Three machines are tributaries of one river. The page is the river; you read the run by moving a gauge along it | Kajaani, Amsterdam and Oak Ridge keep different hours; the page is a 24 h dial per site and the queue is "time until this machine wakes" | The corpus is 2,692 blocks; the page is that ledger, one mark per block |
+| Anchor | Elastic membership: sites join and leave, and the tokens of a round are literally the sum of what each site sent | The three sites sit in three time zones on two continents | DARL counts exactly 2,692 blocks in four states |
+| Signature | Drag the gauge: the headline, the numbers and the site list all re-read the run at that moment | Dials sweep; night shades the queue | Blocks fill as sites commit |
+| Screenshot | Three coloured streams, a dry gap, and a sentence above it | Three dials | A field of marks |
+| O / fit / feasibility / portability | 4 / 5 / 4 / 2 | 3 / 3 / 3 / 3 | 3 / 4 / 3 / 3 |
+
+Picked A. It answers "who is in and how fast" in the figure itself, it uses the one fact that is special about this run (membership changes while training continues), and it gives a single driver, time. C lends its plain counting to the corpus section.
+
+## Concept card
+
+```
+Idea:        Three machines are tributaries of one river; you read the run by moving a gauge along it.
+Metaphor:    A river gauge station. Streams join and leave; width is tokens per round; a gap is a dry bed.
+Signature:   The gauge. Move along the river and the headline, the readings and the site list re-read the run there
+             (driver module, pointer and keyboard scrub; it falls back to the latest round when released).
+Emotion:     Calm certainty: it is flowing, and these are the machines carrying it.
+Motion verb: Flow downstream. Things arrive from the left along a line and ease out long. Nothing bounces.
+Screenshot:  The river with its dry gap under the sentence "Snellius and Frontier are training together."
+```
+
+## System
+
+- Palette (gauge-station chart paper): paper `#f3f4f0` ground, ink `#0f1113`, muted `#555b61` (AA on paper), line ink at 14%, curtain ink. No accent colour: the only colour is the three streams. LUMI `#007aff`, Snellius `#b97a00`, Frontier `#c2187a`, checked for contrast on paper and for separation under simulated deuteranopia, protanopia and tritanopia.
+- Type: Instrument Sans, one variable family. Display voice is the condensed cut (width 75 to 82, weight 600, tracking -0.035em, leading 0.95) for the headline, the readings and the site names. Text voice is the normal width at 17 px / 1.5. Small labels 13 px. Tabular figures everywhere a number can change.
+- Grid: 12 columns, margins `clamp(1rem, 3.2vw, 3rem)`. Everything hangs from the left margin; readings sit on four equal columns; the figure is full width because time runs the whole way across.
+- Rhythm: statement, figure, readings ledger, index list, split numeral and bar, colophon. No two neighbours share a layout family.
+- Shape: square corners everywhere. Only site dots are round.
+- Motion: one ease (expo out), 0.5 s small, 0.9 s large, 60 ms stagger. Reveals are left-to-right wipes and rules that draw from the left. Primary links answer by letting an ink line flow in from the left while the arrow travels; rows shift downstream. Page changes: the gauge line sweeps the content away left to right in paper colour, carrying the name of the page it is heading to; the header stays put.
+- Idle: a current runs through every stream that is live at the latest round, at a speed proportional to that site's tokens per round. Paused off screen and under reduced motion. The 404 page stays still on purpose: its stream is dry.
+- Smooth scrolling (Lenis) is left out on purpose: this is an instrument people scan, and native scroll is the fastest.
+- Clock: GSAP ticker only.
+
+## Composition
+
+```
+Overview                                        Site
+[brand ............ Overview LUMI ...]          [brand ............ nav]
+Latest round, 199 of 199 · recorded export      Latest round ...
+SNELLIUS AND FRONTIER      | loss  | eval  |    (dot) SNELLIUS
+ARE TRAINING TOGETHER.     | tok/s | B tok |    Training with Frontier.
+~~~~~~~~~~ river, full width ~~~~~~~~~~~~~|     ~~~~ its stream, the rest ghosted ~~~|
+---- train loss, same time axis ----------|     tokens this round | drift | rounds
+LUMI      Absent since round 104       >        Queue   probed shapes, median wait (stale)
+Snellius  Training with Frontier  6.55 >        Speed   registry, seq/s by GPU count
+Frontier  Training with Snellius 13.11 >        Next site >
+Corpus  1,870 of 2,692 blocks  [bar] (stale)
+colophon: run, queue and corpus, left out
+```
+
+The first screen at 1440 by 900 holds the whole overview: sentence, four readings, river and loss.
+
+## Genericness test
+
+A generic model would land on a dark dashboard of equal cards with a tab bar. Changed: no cards and no tabs; a sentence is the headline; one figure carries membership and throughput together; sites are an index list, not three equal cards; fields with no source are removed.
+
+## What was removed, and why
+
+- Hardware screen (MFU, TFLOP/s, peak memory, per-site tok/s): no source holds a single value for them.
+- Components sheet, run table, lease strip, plan timeline, exclusions list, partition tables: detail that did not help answer the four questions. The planner's horizon ended before the run, and the partition figures were quoted from a README.
+- Learning-rate, drift and perplexity charts, sparkline tiles, range and axis switches, the fixture/export toggle: one river and one loss line replace them. The gauge reaches every round.
+- Dark theme: one committed theme, chart paper.
+
+## Decisions
+
+- Data rules kept from the original brief: real fields only, a unit on every number, hue means site only, state is a glyph plus words, a missing value shows a dash with its reason, stale sources are marked and their marks dimmed, gaps are never bridged. The dash is the one deliberate exception to the "no em dash" copy rule, and `audit.mjs` warns about it.
+- `robots.txt` disallows crawling: this is an internal instrument.
+- Stack: static HTML built by `build.mjs` (the previous page was one vanilla file; no framework was added). GSAP is the only library. `serve.py` serves `dist/` with clean URLs and a real 404.
+
+## QA record
+
+- Pass 1 (outside critic, evidence only): 7.5 overall. Its reading of the idea matched the concept card.
+- Changes after pass 1: site pages got display-size values and tall bars; site readings moved beside the name; step buttons and a touch caption; a real "no round" state inside the gap; scrolling under a resting pointer no longer scrubs; the black curtain became the gauge sweep with a persistent header; hatched "no data" slots for Frontier; the dash for a missing value is drawn, with hidden text, so it is no longer a character in the copy; glossary lines for nat, drift ratio and planner pick.
+- Not done, on purpose: tapering a stream over several rounds where a site joins or leaves. Each round is a measured width; a taper would draw tokens that were not sent.
+- Pass 2 (fresh critic): 7.7 overall. Pass 3 (fresh critic): 7.8 overall: Design 7.5, Usability 8, Creativity 8, Content 8.
+- Changes after pass 2: speed shown as two large figures; Frontier's missing data keeps the row grid; label plates above the gauge; white dashes keyed in the caption; one page now wipes into the next behind the gauge line (cross-document view transition, with the earlier sweep as fallback).
+- Changes after pass 3, not re-scored: a click holds a round so the rows below can be read for it; drift ratio to four decimals so sites differ; one compact "Queue and speed" block for a site with no source; the river is whole behind the page wipe.
+- Left open from pass 3: the loss curve sits low on its log scale (a cut axis would hide the first rounds); the footer is plain; the wipe always runs left to right.
