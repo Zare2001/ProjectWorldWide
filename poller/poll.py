@@ -19,6 +19,7 @@ import wb  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, 'data')
 RUNS = os.path.join(DATA, 'runs')
+CORPUS = os.path.join(DATA, 'corpus')
 SCHEMA = 4   # raise to refetch every run
 
 LIST = '''query($e:String!,$p:String!,$c:String){ project(name:$p, entityName:$e){ runCount
@@ -40,6 +41,15 @@ AGG_CONF = ['server_learning_rate', 'server_momentum', 'protocol', 'transport', 
 WORKER_CONF = ['model.name', 'model.flavor', 'model.hf_assets_path', 'training.seq_len', 'training.dataset_path', 'training.dtype',
                'training.steps', 'training.max_norm', 'optimizer.name', 'optimizer.beta1', 'optimizer.beta2', 'optimizer.weight_decay',
                'lr_scheduler.decay_type', 'flower.wire_dtype']
+
+
+# The corpus server (DARL) logs its own run, one row a minute: where every block of the corpus is, and what each site holds.
+CORPUS_FIELDS = {'ts': '_timestamp', 'com': 'darl/committed', 'leased': 'darl/leased', 'pend': 'darl/pending', 'unas': 'darl/unassigned',
+                 'quar': 'darl/quarantined', 'pass': 'darl/pass', 'pp': 'darl/pass_percent', 'done': 'darl/passes_done', 'rp': 'darl/run_percent',
+                 'tokc': 'darl/tokens_committed', 'bps': 'darl/blocks_per_s', 'leases': 'darl/active_leases'}
+CORPUS_SITE = {'granted': 'granted', 'com': 'committed', 'hand': 'in_hand', 'lost': 'lost', 'unmerged': 'unmerged', 'exp': 'expiries',
+               'by': 'stolen_by', 'from': 'stolen_from', 'seen': 'seconds_since_seen'}
+CORPUS_CONF = ['num_blocks', 'block_size', 'max_epochs', 'seq_len']   # never the address of the corpus server
 
 
 def write(path, obj):
@@ -76,12 +86,17 @@ def conf(text, keys):
     return {k: (os.path.basename(c[k].rstrip('/')) if isinstance(c[k], str) and '/' in c[k] else c[k]) for k in keys if c.get(k) is not None}
 
 
-def list_runs(cfg):
+def projects(cfg):
+    """WANDB_PROJECT may name several projects, separated by commas. The first is the one in use now."""
+    return [p.strip() for p in cfg['WANDB_PROJECT'].split(',') if p.strip()]
+
+
+def list_runs(cfg, project):
     out, cursor, count = [], None, 0
     while True:
-        p = wb.gql(LIST, {'e': cfg['WANDB_ENTITY'], 'p': cfg['WANDB_PROJECT'], 'c': cursor})['project']
+        p = wb.gql(LIST, {'e': cfg['WANDB_ENTITY'], 'p': project, 'c': cursor})['project']
         if p is None:
-            raise RuntimeError('W&B: project not found or not readable with this key')
+            raise RuntimeError(f'W&B: project {project} not found or not readable with this key')
         count = p['runCount']
         out += [e['node'] for e in p['runs']['edges']]
         if not p['runs']['pageInfo']['hasNextPage']:
@@ -91,12 +106,27 @@ def list_runs(cfg):
 
 def fetch(cfg, node):
     """Full history of one run, or the reason it is not an aggregator run with rounds."""
-    v = {'e': cfg['WANDB_ENTITY'], 'p': cfg['WANDB_PROJECT'], 'n': node['name']}
+    v = {'e': cfg['WANDB_ENTITY'], 'p': node['project'], 'n': node['name']}
     got = wb.gql(KEYS, v)['project']['run']
     hk = got['historyKeys'] or {}
     keys = hk.get('keys') or {}
     sites = sorted(k.split('/')[1] for k in keys if k.startswith('cluster/') and k.endswith('/tokens_this_round'))
+    if any(k.startswith('darl/') for k in keys):
+        last, rows, a = int(hk.get('lastStep') or 0), [], 0
+        while a <= last:
+            h = wb.gql(HIST, dict(v, a=a, b=a + 2000, s=2000), timeout=90)['project']['run']['history']
+            rows += [json.loads(x) for x in h]
+            a += 2000
+        rows = sorted((r for r in rows if r.get('_timestamp') is not None and r.get('darl/committed') is not None), key=lambda r: r['_timestamp'])
+        col = lambda k: [r.get(k) for r in rows]
+        c = {name: col(key) for name, key in CORPUS_FIELDS.items()}
+        c['conf'] = conf(got['config'], CORPUS_CONF)
+        ids = sorted(k.split('/')[1] for k in keys if k.startswith('darl/') and k.endswith('/granted') and k.count('/') == 2)
+        c['sites'] = {s: {name: col(f'darl/{s}/{key}') for name, key in CORPUS_SITE.items()} for s in ids}
+        return {'corpus': c}, 'corpus'
     if 'round' not in keys or not sites:
+        if (node.get('displayName') or '').startswith('central'):
+            return None, 'no rounds'   # an aggregator that has logged something, but no round yet
         return {'worker': conf(got['config'], WORKER_CONF)}, 'worker'
     last, rows, a = int(hk.get('lastStep') or 0), [], 0
     while a <= last:
@@ -120,13 +150,17 @@ def one_pass(cfg):
     index = read(os.path.join(DATA, 'index.json'), {}) or {}
     known = {r['id']: r for r in index.get('runs', [])} if index.get('schema') == SCHEMA else {}
     workers = (read(os.path.join(DATA, 'workers.json'), {}) or {}) if known else {}
-    nodes, count = list_runs(cfg)
+    nodes, count = [], 0
+    for p in projects(cfg):
+        ns, c = list_runs(cfg, p)
+        nodes += [dict(n, project=p) for n in ns]
+        count += c
     runs, changed = [], False
     for node in nodes:
         rid, old = node['name'], known.get(node['name'])
-        meta = {'id': rid, 'name': node['displayName'], 'state': node['state'], 'created': node['createdAt'],
+        meta = {'id': rid, 'project': node['project'], 'name': node['displayName'], 'state': node['state'], 'created': node['createdAt'],
                 'heartbeat': node['heartbeatAt'], 'rows': node['historyLineCount']}
-        same = old and old['rows'] == meta['rows'] and old['state'] == meta['state']
+        same = old and old['rows'] == meta['rows'] and old['state'] == meta['state'] and old.get('project', meta['project']) == meta['project']
         if same and (old.get('skip') or os.path.exists(os.path.join(RUNS, rid + '.json'))):
             meta['skip'] = old.get('skip')
         elif not node['historyLineCount']:
@@ -137,8 +171,13 @@ def one_pass(cfg):
             meta['skip'] = why
             if run and why == 'worker':
                 workers[rid] = run['worker']
-            elif run:
-                write(os.path.join(RUNS, rid + '.json'), dict(run, **{k: meta[k] for k in ('id', 'name', 'state', 'created', 'heartbeat')}))
+            elif run and why == 'corpus':
+                workers.pop(rid, None)
+                write(os.path.join(CORPUS, rid + '.json'), dict(run['corpus'], **{k: meta[k] for k in ('id', 'project', 'name', 'state', 'created', 'heartbeat')}))
+            else:
+                workers.pop(rid, None)   # an aggregator that was read before it had rounds is no worker
+                if run:
+                    write(os.path.join(RUNS, rid + '.json'), dict(run, **{k: meta[k] for k in ('id', 'name', 'state', 'created', 'heartbeat')}))
             changed = True
         if old and old.get('heartbeat') != meta['heartbeat'] and meta['state'] == 'running':
             pass   # a heartbeat alone does not change a page
@@ -146,7 +185,7 @@ def one_pass(cfg):
     if set(known) != {r['id'] for r in runs}:
         changed = True
     write(os.path.join(DATA, 'workers.json'), {k: v for k, v in workers.items() if k in {r['id'] for r in runs}})
-    write(os.path.join(DATA, 'index.json'), {'schema': SCHEMA, 'project': cfg['WANDB_PROJECT'], 'count': count, 'runs': runs})
+    write(os.path.join(DATA, 'index.json'), {'schema': SCHEMA, 'project': ', '.join(projects(cfg)), 'projects': projects(cfg), 'count': count, 'runs': runs})
     return changed, now
 
 

@@ -3,7 +3,7 @@
 
 :root{
   --paper:#f3f4f0;--ink:#0f1113;--muted:#555b61;--line:rgba(15,17,19,.14);--ghost:#cfd2cb;
-  --lumi:#007aff;--lumi2:#0a3f8f;--snellius:#b97a00;--frontier:#c2187a;--other:#5a6068;
+  --lumi:#007aff;--lumi2:#0a3f8f;--snellius:#b97a00;--frontier:#c2187a;--etp:#00a39a;--other:#5a6068;
   --m:clamp(1rem,3.2vw,3rem);--gap:clamp(1rem,2vw,2rem);--sec:clamp(3.5rem,8vw,7.5rem);--gut:6.5rem;
   --ease:cubic-bezier(.16,1,.3,1);
   --sans:'Instrument Sans','Instrument Fallback',system-ui,sans-serif;
@@ -121,7 +121,7 @@ main{display:block}
 
 .gauge{position:absolute;top:1.75rem;bottom:1.75rem;left:0;width:0;pointer-events:none;z-index:2}
 .gauge::before{content:'';position:absolute;top:0;bottom:0;left:-1px;width:2px;background:var(--ink)}
-.gauge .tag{position:absolute;top:0;right:0;translate:0 -100%;background:var(--ink);color:var(--paper);padding:.2rem .5rem;white-space:nowrap}
+.gauge .tag{position:absolute;top:0;right:0;translate:var(--tx,0px) -100%;background:var(--ink);color:var(--paper);padding:.2rem .5rem;white-space:nowrap}
 .gauge.flip .tag{right:auto;left:0}
 .cap{max-width:74ch}
 
@@ -386,7 +386,7 @@ main{flex:1 0 auto}
 .state{padding-top:.6rem}
 .display{word-spacing:.06em}
 .dh1{font-size:clamp(1.375rem,1.9vw,1.75rem);line-height:1.1;letter-spacing:-.022em;margin-top:.3rem;min-height:1.1em}
-.dgrid{display:grid;grid-template-columns:minmax(0,1fr) 25.5rem;grid-template-areas:'kpis kpis' 'main sites';gap:.9rem calc(var(--gap)*1.4);margin-top:.7rem;align-items:start}
+.dgrid{display:grid;grid-template-columns:minmax(0,1fr) 25.5rem;grid-template-areas:'kpis kpis' 'corpus corpus' 'main sites';gap:.9rem calc(var(--gap)*1.4);margin-top:.7rem;align-items:start}
 .dmain{grid-area:main;min-width:0}.kpis{grid-area:kpis}.dsites{grid-area:sites;min-width:0}
 /* figures of the run */
 .kpis{display:grid;grid-template-columns:repeat(9,minmax(0,1fr));gap:0 1rem;border-top:1px solid var(--ink);border-bottom:1px solid var(--line)}
@@ -429,12 +429,12 @@ main{flex:1 0 auto}
 .board .gauge{top:1.5rem;bottom:1.5rem}
 .board .gauge .tag,.board .axis{font-size:.75rem}
 .board .axis{height:1.5rem}
-.board .river.strip svg{height:clamp(2.25rem,5.4vh,3.5rem)}
+.board .river.strip svg{height:clamp(1.9rem,4.6vh,3.5rem)}
 .board .loss{padding-top:1.35rem}
-.board .loss svg{height:clamp(2.5rem,5.5vh,4.4rem)}
-.board .loss.main svg{height:clamp(5rem,12.5vh,9.5rem)}
-.board .few .loss svg{height:clamp(3rem,7.6vh,5.5rem)}
-.board .few .loss.main svg{height:clamp(5.5rem,16vh,11rem)}
+.board .loss svg{height:clamp(2.2rem,4.9vh,4.4rem)}
+.board .loss.main svg{height:clamp(4.4rem,11vh,9.5rem)}
+.board .few .loss svg{height:clamp(2.7rem,6.6vh,5.5rem)}
+.board .few .loss.main svg{height:clamp(5rem,13.5vh,11rem)}
 .board .loss svg.cut{overflow:hidden}
 .board .loss path.ev{stroke:#7a8189;stroke-dasharray:none;stroke-width:1.5}
 .board .ylab{line-height:1}
@@ -476,7 +476,7 @@ main{flex:1 0 auto}
 .lost .h1{font-size:clamp(2rem,4vw,3.25rem)}
 
 @media (max-width:1099px){
-  .dgrid{grid-template-columns:1fr;grid-template-areas:'kpis' 'main' 'sites'}
+  .dgrid{grid-template-columns:1fr;grid-template-areas:'kpis' 'corpus' 'main' 'sites'}
   .kpis{grid-template-columns:repeat(5,1fr);border-bottom:0}
   .kpi{border-bottom:1px solid var(--line)}
   .board .loss svg,.board .few .loss svg{height:3.4rem}.board .loss.main svg,.board .few .loss.main svg{height:6rem}.board .river.strip svg{height:2.75rem}
@@ -505,3 +505,143 @@ main{flex:1 0 auto}
 }
 @media (min-width:1680px){html{font-size:112.5%}}
 .dset .note a{display:inline-block;padding:.25rem 0}
+
+/* several projects, and a live run that has no round yet */
+.waitnote{margin-top:.7rem}
+.waitnote p{background:var(--ink);color:var(--paper);padding:.5rem .75rem}
+.waitlist{border-top:1px solid var(--ink);margin-bottom:1.25rem}
+.waitlist li{display:flex;flex-wrap:wrap;align-items:baseline;gap:.3rem 2rem;padding:.6rem 0;border-bottom:1px solid var(--line)}
+.waitlist .nm{font-size:1.25rem;line-height:1.1}
+.waitlist .st{margin-left:auto}
+.runlist+.runlist,.sec+.runlist{margin-top:var(--sec)}
+
+/* the axis switch: the charts on time, or on tokens trained. Built like the step buttons: the one in use is filled. */
+.figtop{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.2rem 1.5rem}
+.axsw{display:none;align-items:center;gap:.6rem;margin-left:auto}
+.js .has-tok .axsw{display:inline-flex}
+.seg{display:inline-flex;border:1px solid var(--ink)}
+.seg button{position:relative;min-height:1.75rem;padding:0 .7rem;overflow:hidden;isolation:isolate;transition:color .3s var(--ease)}
+.seg button+button{border-left:1px solid var(--ink)}
+.seg button::before{content:'';position:absolute;inset:0;background:var(--ink);scale:0 1;transform-origin:left;transition:scale .5s var(--ease);z-index:-1}
+.seg button[aria-pressed=true]{color:var(--paper)}
+.seg button:hover::before,.seg button[aria-pressed=true]::before{scale:1 1}
+.seg button:not([aria-pressed=true])::before{background:var(--ghost)}
+.seg button[aria-pressed=true]{cursor:default}
+.seg button[aria-pressed=true]:hover::after{content:'';position:absolute;inset:3px;border:1px solid var(--paper)}
+.seg button:not([aria-pressed=true]):active{translate:0 1px}
+.ax-tok{display:none}
+[data-axis=tok] .has-tok .ax-time{display:none}
+[data-axis=tok] .has-tok .ax-tok{display:block}
+.dry.was{stroke:var(--muted);stroke-dasharray:3 4;opacity:1}
+@media (max-width:720px){.seg button{min-height:2.75rem}}
+
+/* the corpus: one bar of all its blocks, filled from the left as blocks are merged. State is a pattern and a word, never a hue. */
+.cbar{display:flex;height:.8rem;border:1px solid var(--ink);overflow:hidden}
+.cbar.big{height:2.25rem}
+.cs{flex-basis:0;flex-shrink:0;min-width:0}
+.cs.com,.sw.com{background:var(--ink)}
+.cs.pend,.sw.pend{background:repeating-linear-gradient(90deg,var(--ink) 0 2px,transparent 2px 4px)}
+.cs.leased,.sw.leased{background:repeating-linear-gradient(135deg,var(--ink) 0 1px,transparent 1px 4px)}
+.cs.quar,.sw.quar{background:repeating-linear-gradient(45deg,var(--ink) 0 1px,transparent 1px 4px),repeating-linear-gradient(135deg,var(--ink) 0 1px,transparent 1px 4px)}
+.sw{display:inline-block;width:.7rem;height:.7rem;border:1px solid var(--ink);margin-right:.4rem;vertical-align:-.06rem}
+.ckey{display:flex;flex-wrap:wrap;gap:.15rem 1.2rem;margin-top:.35rem}
+.ckey .v{font-weight:600;color:var(--ink)}
+.ckey .v.none{font-weight:400;color:var(--muted)}
+.corpus .ckey{margin-top:.7rem}
+.corpus .readings{margin-top:clamp(1.25rem,2.5vw,2rem)}
+.ctab{width:100%;border-collapse:collapse;margin-top:clamp(1.25rem,2.5vw,2rem);border-top:1px solid var(--ink)}
+.ctab th,.ctab td{padding:.7rem 0 .7rem 1rem;text-align:right;border-bottom:1px solid var(--line);font-weight:400;vertical-align:baseline}
+.ctab th:first-child{text-align:left;padding-left:0;color:var(--muted)}
+.ctab thead th{font-weight:600;white-space:nowrap}
+.ctab thead th:first-child{font-weight:400}
+.ctab thead .dot{margin-right:.4rem}
+.ctab td .v{font-weight:600}
+.ctab td .v.none{font-weight:400;color:var(--muted)}
+.dcorpus{grid-area:corpus;display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;gap:0 1.8rem;align-items:center;margin-top:-.45rem;padding-bottom:.5rem;border-bottom:1px solid var(--line)}
+.dcorpus.off{display:flex;align-items:baseline;gap:.8rem}
+.cl-t{font-size:.75rem;line-height:1.3;font-weight:400;color:var(--muted);letter-spacing:.01em}
+.cl-h p,.cl-p{display:flex;align-items:baseline;gap:0 .35rem;white-space:nowrap}
+.dcorpus .v.display{font-size:1.625rem;line-height:1.05}
+.dcorpus .v.none{color:var(--muted)}
+.dcorpus .cl-p .v.none~.u{display:none}
+.dcorpus .u{font-size:.75rem;line-height:1.3;color:var(--muted)}
+.dcorpus .ckey{font-size:.75rem;margin-top:.3rem}
+.dcorpus .ckey .u{font-size:inherit}
+@media (max-width:1099px){.dcorpus{grid-template-columns:auto auto auto 1fr;gap:.5rem 1.8rem}.dcorpus .cl-m{grid-column:1/-1;grid-row:2}}
+@media (max-width:720px){.dcorpus{grid-template-columns:1fr 1fr;gap:.5rem 1rem}.dcorpus .cl-h{grid-column:1/-1}.dcorpus .cl-p{white-space:normal;flex-wrap:wrap}}
+
+/* A run with stretches without rounds keeps one more row above the band. On the token axis it holds the length of every stretch,
+   under the gauge label, so the two never cover each other; on the time axis it stays empty and the charts do not move. */
+.board .has-gaps .fig{padding-top:2.6rem}
+.board .has-gaps .gauge{top:1.5rem}
+.drylab.was{z-index:3;top:0;translate:-50% -100%;padding:.15rem .3rem;background:var(--paper);color:var(--ink);font-size:.75rem;line-height:1.2}
+.drylab.was.l{translate:.3rem -100%}
+.drylab.was.r{translate:calc(-100% - .3rem) -100%}
+.drylab.was.hid{visibility:hidden}
+.drylab.was.on{font-weight:600}
+/* the sentence about stretches: one per axis, both in the same place, so the page keeps its height when the axis changes */
+.capx{display:grid}
+.capx>span{grid-area:1/1}
+.only-tok{visibility:hidden}
+[data-axis=tok] .has-tok .only-tok{visibility:visible}
+[data-axis=tok] .has-tok .only-time{visibility:hidden}
+/* corpus bar: a state that holds blocks is never thinner than a few pixels, and a hairline parts it from the one before */
+.cs.has{min-width:5px}
+.cs.has+.cs.has{box-shadow:-1px 0 0 var(--paper)}
+.cbar.none{border-style:dashed}
+.ckey .cat:has(.v.none){visibility:hidden}
+.cago.overdue{color:var(--ink);font-weight:600}
+.dcorpus{grid-template-columns:13.5rem minmax(0,1fr) auto auto}
+@media (min-width:1100px){.dcorpus .cl-p{min-width:8.8rem}}
+@media (max-width:1099px){.dcorpus{grid-template-columns:auto auto auto 1fr}}
+@media (max-width:720px){.dcorpus{grid-template-columns:1fr 1fr}}
+/* the board is one screen: the row of stretch lengths comes out of the loss chart, and the caption keeps its two lines */
+@media (min-width:1100px){
+  .board .has-gaps .loss.main svg{height:calc(clamp(4.4rem,11vh,9.5rem) - 1.1rem)}
+  .board .has-gaps .few .loss.main svg,.board .few .has-gaps .loss.main svg{height:calc(clamp(5rem,13.5vh,11rem) - 1.1rem)}
+  .board .capx{display:inline}
+  .board .only-tok{display:none;visibility:visible}
+  [data-axis=tok] .board .has-tok .only-tok{display:inline}
+  [data-axis=tok] .board .has-tok .only-time{display:none}
+}
+
+/* token ticks: the time a count was reached, beside the count where there is room and under it on a phone */
+.axis .nolong .long{display:none}
+.axis .at2{display:none}
+@media (max-width:720px){
+  .has-tok .axis,.board .has-tok .axis{height:3.7rem}
+  .has-tok .gauge,.board .has-tok .gauge{bottom:3.7rem}
+  .ax-tok .axis .at2{display:block;line-height:1.2}
+}
+
+/* on a phone the gauge label may need a second line for the stretch it stands at: one more line is kept above the band */
+@media (max-width:720px){
+  .gauge .tag{white-space:normal;width:max-content;max-width:var(--figw,92vw)}
+  .board .has-gaps .gauge{top:2.60rem}
+  .board .has-gaps .fig{padding-top:3.70rem}
+}
+.board .capact{align-items:start}
+
+/* etp: the fourth site colour, tested against the other three for colour-blind readers */
+.dot.etp{background:var(--etp)}
+.band.etp{fill:var(--etp)}
+.loss path.ln.etp{stroke:var(--etp)}
+.wbar.etp{background:var(--etp)}
+/* a live run that is waiting for a round: hollow dot, and the status line in full weight */
+.stalled .runstate circle{fill:none;stroke:currentColor;stroke-width:1.2}
+.stalled [data-ago]{font-weight:600;color:var(--ink)}
+/* the dashes say a site is training now; a page that waits for a round does not know that */
+.stalled .cur{visibility:hidden}
+/* settings of the run under the charts, in two columns on a wide screen */
+.dgrid{grid-template-areas:'kpis kpis' 'corpus corpus' 'main sites' 'set set'}
+@media (max-width:1099px){.dgrid{grid-template-areas:'kpis' 'corpus' 'main' 'sites' 'set'}}
+.dgrid>.dset{grid-area:set;margin-top:.5rem;padding-top:.9rem;border-top:1px solid var(--line);min-width:0}
+@media (min-width:700px){.dgrid>.dset .facts{grid-template-columns:1fr 1fr;column-gap:calc(var(--gap)*1.4)}}
+@media (min-width:1100px){.dgrid>.dset .facts{grid-template-columns:1fr 1fr 1fr}}
+.st.waiting circle{fill:none;stroke:currentColor;stroke-width:1.2}
+/* the wordmark is a word joke: "ProjectWorld" at the narrowest width of the typeface, "Wide" at its widest and then
+   drawn 1.6 times as wide. The stretch thickens the stems, so the weight steps down to keep them level with the rest.
+   A stretched box keeps its old place in the line: the margin gives the next word the room (2.64em wide x 0.6). */
+.brand .n,.brand .w{color:var(--ink)}
+.brand .n{font-weight:600;font-stretch:75%;letter-spacing:-.015em}
+.brand .w{display:inline-block;font-weight:520;font-stretch:100%;letter-spacing:.02em;scale:1.6 1;transform-origin:0 50%;margin:0 1.62em 0 .08em}

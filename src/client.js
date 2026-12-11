@@ -61,22 +61,69 @@ if (STILL) { /* everything is already in place */ } else if ('IntersectionObserv
 
 /* ---------- the driver: every reading follows the gauge ---------- */
 let busy = () => false;
+/* set by the driver: tells the readings that a live run is waiting for a round, or that rounds are coming again */
+let onStall = () => {};
 const fig = $('.fig');
 if (fig && window.RUN) {
   const R = window.RUN, rd = reader(R), focus = fig.dataset.site || fig.dataset.view || null;
-  const gauge = $('.gauge', fig), river = $('.river svg', fig);
+  const gauge = $('.gauge', fig), river = $$('.river svg', fig);
+  /* the horizontal axis of the charts: time, or tokens trained. The choice is kept for the next page and the next reload. */
+  const figure = fig.closest('.figure'), axisButtons = $$('[data-set-axis]', figure);
+  const canTok = figure.classList.contains('has-tok');
+  rd.setAxis(canTok && html.dataset.axis === 'tok' ? 'tok' : 'time');
   const latest = $('[data-latest]'), earlier = $('[data-step="-1"]'), later = $('[data-step="1"]');
   const slot = {
     tag: $('[data-r=tag]'), stamp: $('[data-r=stamp]'), sentence: $('[data-r=sentence]'), lede: $('[data-r=lede]'),
     readings: Object.fromEntries($$('[data-k]').map((el) => [el.dataset.k, { v: $('.v', el), u: $('.u', el) }])),
     rows: $$('.row[data-site]').map((el) => ({ el, id: el.dataset.site, label: $('[data-r=label]', el), value: $('[data-r=value]', el), unit: $('[data-r=unit]', el) })),
   };
+  const cago = $('[data-cago]');
+  const cbar = $('[data-cbar]'), csegs = cbar ? $$('[data-cseg]', cbar) : [];
   const clamp = (i) => Math.max(0, Math.min(rd.last, Math.round(i)));
   const state = { i: rd.last, shown: rd.last, key: `r${rd.last}`, gap: null, f: rd.frac(rd.last) };
   let width = fig.clientWidth;
   gsap.set(gauge, { left: 0, x: state.f * width });
 
-  function place(f) { state.f = f; gsap.set(gauge, { x: f * width }); gauge.classList.toggle('flip', f < 0.5); }
+  /* the label stays inside the figure: near the middle of a narrow screen it slides along the gauge instead of leaving it */
+  /* lengths of the stretches on the token axis. Where two labels would touch the longer stretch keeps its label; the gauge label names the stretch it stands at. */
+  const chips = $$('.drylab.was', fig).map((el) => ({ el, a: +el.dataset.a, s: +el.dataset.s }));
+  let chipKey = '';
+  function layChips() {
+    if (!chips.length || html.dataset.axis !== 'tok') return;
+    const on = state.gap ? -2 : state.shown, key = `${on}|${width}`;
+    if (key === chipKey) return;
+    chipKey = key;
+    for (const c of chips) { c.on = c.a === on || c.a + 1 === on; c.el.classList.toggle('on', c.on); c.el.classList.remove('hid'); c.el.style.marginLeft = ''; }
+    for (const c of chips) { const r = c.el.getBoundingClientRect(); c.l = r.left; c.r = r.right; }
+    const hits = (c, list) => list.filter((k) => c.l < k.r + 6 && c.r > k.l - 6);
+    /* at rest the longer stretch keeps its label */
+    const kept = [];
+    for (const c of [...chips].sort((p, q) => q.s - p.s)) if (c.r > c.l && !hits(c, kept).length) kept.push(c);
+    for (const c of chips) c.el.classList.toggle('hid', !kept.includes(c));
+  }
+  /* token ticks: the time a count was reached stays where it has room; the words at the end give way to the last tick's time */
+  const ticks = $$('.ax-tok .axis .tk', fig), endTick = $('.ax-tok .axis .end', fig);
+  let tickKey = -1;
+  function layTicks() {
+    if (!endTick || html.dataset.axis !== 'tok' || tickKey === width) return;
+    tickKey = width;
+    for (const t of ticks) t.classList.remove('nolong');
+    endTick.classList.remove('nolong');
+    const seen = ticks.filter((t) => t.getBoundingClientRect().width > 0), last = seen[seen.length - 1];
+    if (last && last.getBoundingClientRect().right > endTick.getBoundingClientRect().left - 8) endTick.classList.add('nolong');
+    seen.forEach((t, i) => { const stop = (seen[i + 1] || endTick).getBoundingClientRect().left; t.classList.toggle('nolong', t.getBoundingClientRect().right > stop - 8); });
+    if (last && last.classList.contains('nolong') && endTick.classList.contains('nolong')) {
+      endTick.classList.remove('nolong');
+      if (last.getBoundingClientRect().right > endTick.getBoundingClientRect().left - 8) endTick.classList.add('nolong');
+    }
+  }
+  function fit() {
+    fig.style.setProperty('--figw', `${width}px`);
+    const w = slot.tag.offsetWidth, x = state.f * width;
+    slot.tag.style.setProperty('--tx', `${Math.round(state.f < 0.5 ? Math.min(0, width - x - w) : Math.max(0, w - x))}px`);
+    layChips(); layTicks();
+  }
+  function place(f) { state.f = f; gsap.set(gauge, { x: f * width }); gauge.classList.toggle('flip', f < 0.5); fit(); }
   function render(v) {
     put(slot.tag, v.tag); put(slot.stamp, v.stamp);
     put(slot.sentence, v.sentence); put(slot.lede, v.lede);
@@ -86,12 +133,16 @@ if (fig && window.RUN) {
       if (r.why) { if (!s.v.classList.contains('none')) { s.v.classList.add('none'); s.v.innerHTML = DASH; } put(s.u, r.why); }
       else { s.v.classList.remove('none'); put(s.v, r.value); put(s.u, r.unit); }
     }
+    /* the corpus bar: every block in one of five states, for the round the gauge is on */
+    if (cbar) { cbar.classList.toggle('none', !v.corpus); for (const g of csegs) { const k = v.corpus ? v.corpus[g.dataset.cseg] || 0 : 0; g.style.flexGrow = k; g.classList.toggle('has', k > 0); } }
     for (const row of slot.rows) {
       const x = v.rows[row.id];
       if (row.el.dataset.state !== x.state) row.el.dataset.state = x.state;
       put(row.label, x.label); put(row.value, x.value); put(row.unit, x.unit);
     }
+    if (cago) cago.hidden = state.key !== `r${rd.last}`;
     fig.setAttribute('aria-valuenow', state.shown + 1); fig.setAttribute('aria-valuetext', v.tag);
+    fit();
     latest.hidden = state.key === `r${rd.last}`;
     slot.stamp.classList.toggle('past', !latest.hidden);
     earlier.disabled = state.shown === 0 && !state.gap; later.disabled = state.shown === rd.last && !state.gap;
@@ -105,10 +156,26 @@ if (fig && window.RUN) {
   function showGap(g, f) {
     state.i = g.a; state.shown = g.a; state.gap = g; place(f);
     const v = rd.gapView(g, f, focus);
-    if (state.key === `g${g.a}`) { put(slot.tag, v.tag); return; }
+    if (state.key === `g${g.a}`) { put(slot.tag, v.tag); fit(); return; }
     state.key = `g${g.a}`; render(v);
   }
+  onStall = (b) => { if (rd.setStalled(b)) { state.key = ''; if (!state.gap && !gsap.isTweening(state)) showRound(state.shown); } };
   function go(i) { gsap.killTweensOf(state); state.i = clamp(i); showRound(state.i); }
+  function setAxis(a) {
+    const now = rd.setAxis(a);
+    if (now === 'tok') html.dataset.axis = 'tok'; else delete html.dataset.axis;
+    try { localStorage.setItem('pww-axis', now); } catch (e) { /* storage is off: the choice lasts for this page */ }
+    for (const b of axisButtons) b.setAttribute('aria-pressed', String(b.dataset.setAxis === now));
+    gsap.set(river, { clipPath: 'none' });
+    /* a gauge on its way back to the latest round arrives there; a round the reader stopped on stays */
+    const homing = gsap.isTweening(state);
+    gsap.killTweensOf(state); state.key = ''; chipKey = ''; tickKey = -1; go(homing ? rd.last : state.shown);
+  }
+  for (const b of axisButtons) {
+    b.setAttribute('aria-pressed', String(b.dataset.setAxis === (canTok && html.dataset.axis === 'tok' ? 'tok' : 'time')));
+    b.addEventListener('click', () => setAxis(b.dataset.setAxis));
+  }
+  if (canTok && html.dataset.axis === 'tok') { state.key = ''; showRound(state.shown); }
   function home() {
     gsap.killTweensOf(state);
     if (RM || state.key === `r${rd.last}`) { go(rd.last); return; }
@@ -166,19 +233,39 @@ if (fig && window.RUN) {
 
 /* ---------- the feed: ages keep counting, and a page moves on when its run gets a new round ---------- */
 const meta = document.body.dataset, feedEls = $$('[data-feed]'), agoEl = $('[data-ago]');
-let feed = null, due = false;
+let feed = null, due = false, blind = false;   /* blind: the feed is too old to say anything about rounds */
 function ages() {
   const t = Date.now() / 1000;
   if (feed) {
     const age = t - (feed.read_at || 0), bad = !feed.read_at || age > 240;
+    blind = bad;
     for (const el of feedEls) el.classList.toggle('late', bad);
     for (const el of feedEls) put(el, !feed.read_at ? 'W&B not read yet.' : bad ? `W&B not read for ${dur(age)}.` : `W&B read ${dur(age)} ago.`);
     /* a live page that can no longer be refreshed dims what it shows */
     html.classList.toggle('feed-stale', bad && meta.live === '1');
   }
+  /* the newest corpus row says how old it is, and says so louder when the corpus server has gone quiet */
+  for (const el of $$('[data-cago]')) {
+    const a = t - +el.dataset.cago, step = +el.dataset.step || 60, late = a > Math.max(300, 5 * step);
+    el.classList.toggle('overdue', late);
+    put(el, late ? `· ${dur(a)} ago, late: it logs about every ${dur(step)}` : `· ${dur(a)} ago`);
+  }
+  /* the list of runs: a live run that has sent no round for long says so there too */
+  for (const el of $$('[data-stallrow]')) {
+    const late = t - +el.dataset.last > 2.5 * +el.dataset.med && !blind;
+    if (el.classList.contains('waiting') !== late) { el.classList.toggle('waiting', late); put(el.lastElementChild, late ? 'Live, waiting' : 'Live'); }
+  }
   if (agoEl && meta.live === '1') {
     const a = t - +meta.last, late = a > 2.5 * +meta.med;
-    const lost = html.classList.contains('feed-stale');
+    /* a run that has gone quiet: the badge, the status line and the headline say that it is waiting */
+    /* without a feed the page cannot tell a waiting run from its own blindness, so it only says that the feed stopped */
+    const lost = html.classList.contains('feed-stale'), wait = late && !blind;
+    if (html.classList.contains('stalled') !== wait) {
+      html.classList.toggle('stalled', wait);
+      for (const el of $$('[data-stall]')) put(el, wait ? el.dataset.stall : el.dataset.going);
+      for (const el of $$('[data-stall-badge]')) el.classList.toggle('open', wait);
+    }
+    onStall(wait);
     put(agoEl, lost ? `Feed stopped: W&B not read for ${dur(t - (feed.read_at || 0))}, so this page may be behind.`
       : late ? `No round for ${dur(a)}. Rounds came about every ${dur(+meta.med)}.` : `Last round ${dur(a)} ago.`);
   }
@@ -186,7 +273,7 @@ function ages() {
 function check() {
   Promise.all(['/feed.json', '/build.json'].map((u) => fetch(u, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)))).then(([f, b]) => {
     if (f) feed = f;
-    if (b) due = meta.kind === 'run' ? b.runs[meta.run] !== meta.build || (meta.home === '1' && b.current !== meta.current) : meta.kind === 'runs' ? b.list !== meta.build : false;
+    if (b) due = meta.kind === 'run' ? b.runs[meta.run] !== meta.build || (meta.home === '1' && (b.current !== meta.current || (b.wait || '') !== (meta.wait || ''))) : meta.kind === 'runs' ? b.list !== meta.build : false;
   }).catch(() => { /* offline: the ages keep counting, so the page still says how old it is */ }).then(() => {
     ages();
     if (!due || document.hidden || busy()) return;   /* never under a reader who is holding an older round */

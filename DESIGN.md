@@ -144,3 +144,63 @@ Brief from the owner: the text of the river pages is too big for the people runn
 - Train loss carries the lowest loss up to that round. The learning rate is written the way the configs write it (3.00e-4) and is named "Site learning rate", because the aggregator has its own.
 - Two critics on this branch (fresh, evidence only): 7.7 and 7.7. Both answer the owner's question the same way: every current figure is above the fold at 1366x768, 1440x900 and 1920x1080, and no text is too big. Cards in `.jury/` (not in git). The fixes after the second card are not re-scored.
 - Not followed, on purpose: dropping batch size, compute per rank or the power chart (the owner asked for every statistic); swapping the learning rate for a derived loss trend (the owner asked for the learning rate; a trend over noisy rounds would mislead); a time estimate for runs that are not live; splitting the charts around the site table on a phone (they share one gauge); hiding table rows on a one-site run (the table keeps one shape).
+
+## Several W&B projects
+
+- `WANDB_PROJECT` in the settings file may name several projects, separated by commas; the first is the one in use now. Since 2026-12-11: `pww-diloco-20k-v2,pww-diloco-20k-elastic`.
+- Every run and worker run belongs to one project (`project` in `data/index.json`). The Runs page has one group per project, each with its own model section, because "all worker runs agree" only holds inside a project. The planned rounds of a run come from the worker runs of its own project.
+- A run that W&B reports as running but that has not logged two rounds has no page. It is named in a bar on the Overview and as a row in its project on the Runs page, with its start time. Open pages reload when such a run appears or gets its first rounds (`wait` in `build.json`).
+- A project with no run that has rounds no longer stops the build.
+- The poller tells an aggregator from a worker by its logged keys; a run named `central...` that has no `round` key yet counts as an aggregator without rounds, not as a worker.
+
+## Horizontal axis: time or tokens trained
+
+- One control above the charts, "Horizontal axis" with two buttons: Time, Tokens trained. The choice is kept in the
+  browser (`localStorage['pww-axis']`) and applies to every page with charts.
+- Every figure is drawn twice at build time (`.ax-time`, `.ax-tok`); the switch only shows one layer, so it needs no
+  reload and the charts keep their height.
+- On the token axis a stretch without rounds has no width. A dashed line crosses every chart where one was, and its
+  length stands in a row of its own between the gauge label and the band. Where two labels would touch, the longer
+  stretch keeps its label; the other shows while the gauge stands at its line.
+- Token ticks give the count and, where it fits, the time that count was reached. The gauge label gives round, tokens
+  trained and time.
+
+## Corpus progress
+
+- Source: the corpus server's own W&B run in the same project (`darl-corpus-progress-<name>` belongs to
+  `central-aggregator-<name>`). The poller stores it in `data/corpus/<id>.json`; only block counts and four settings
+  (`num_blocks`, `block_size`, `max_epochs`, `seq_len`) are kept.
+- Shown for the round the gauge is on: the last corpus row logged up to that round (at most 150 s older). The latest
+  round of a live run shows the latest row. The time of the row is printed ("logged 11 Dec, 20:23").
+- One bar of all blocks in five states (committed, pending, leased, unassigned, quarantined), told apart by pattern,
+  not colour, each with its count. Pass, percent of this pass, percent of all passes. Per site: committed of granted,
+  in hand, lost · unmerged · expired, taken over by · from.
+- No value: a round before the corpus log began shows a dash and "Not logged before <time>"; a run without a corpus
+  run says so in one line. Nothing is filled in.
+
+## A site nobody named yet, one site alone, and a run that waits
+
+Added on 11 December 2026, after run v2-28b trained on one site with the W&B id `etp`.
+
+- **etp has its own hue.** `--etp: #00a39a`, a teal. It was tested with the palette validator against the other three
+  site hues (LUMI blue, Snellius ochre, Frontier magenta) on the page ground: worst pair for colour-blind readers is
+  ΔE 9.1, for full colour vision 16 or more. Against the ground it has 2.8:1, below 3:1, so it never stands alone:
+  the site name is printed next to every dot and band. The display name stays `etp`, the id W&B holds, until someone
+  gives the machine's name. A site with an id not in the list still falls back to grey.
+- **One site alone (tabs version).** The band of a run with one site is taller (`.river.strip.solo`, 4 to 6 rem), so
+  the first chart on the overview is not a hairline. The dashboard keeps its height: it has to fit one screen.
+- **A live run that waits.** W&B marks a run `running` until it ends, so "Live" alone can be untrue for a reader.
+  When the newest round is older than 2.5 times the usual interval (the same rule the status line already used),
+  the page says so in three places: the headline reads "Waiting for the next round from etp.", the status reads
+  "Live run v2-28b, waiting for a round." (dashboard: the badge turns hollow and reads "Live, waiting"), and the list
+  of runs reads "Live, waiting". The dot goes hollow, so the state is never colour alone. The readings of the latest
+  round switch to the past tense. Nothing is invented: the rule only compares the page's clock with the time of the
+  newest round, in `ages()` (client) and at build time (`R.stalled`). The reader gets it through `rd.setStalled()`.
+- **Dashboard: settings as a band.** "Settings of this run" left the right column and became a full-width band of
+  three columns under the charts and the site table (`.dgrid` area `set`). The two columns above now end at about the
+  same height, and the chart column no longer has an empty area under it.
+- **The wordmark is a word joke.** In "ProjectWorldWide", "Wide" is wider than the rest: "ProjectWorld" is set at the
+  narrowest width of Instrument Sans (75%), "Wide" at its widest (100%) and then drawn 1.6 times as wide
+  (`scale: 1.6 1` on `.brand .w`, weight 520 so the stems stay level). The typeface has no width above 100%, so the
+  stretch is deliberate and limited to these four letters. The link text is still "ProjectWorldWide monitor" for
+  screen readers and search. Asked for by the owner on 11 December 2026.
