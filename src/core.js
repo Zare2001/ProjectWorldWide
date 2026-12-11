@@ -1,12 +1,18 @@
 /* Shared by the build (Node) and the page (browser). Every sentence and reading on a page is
    produced here, so the HTML the server sends and what the gauge writes later always agree. */
 
-export const SITES = [
-  { id: 'lumi', name: 'LUMI' },
-  { id: 'snellius', name: 'Snellius' },
-  { id: 'frontier', name: 'Frontier' },
-];
-export const siteName = (id) => SITES.find((s) => s.id === id).name;
+/* Hue belongs to the machine. Two allocations on LUMI share its blue at two depths. */
+const KNOWN = {
+  lumi: ['LUMI', 'lumi'], 'lumi-a': ['LUMI A', 'lumi'], 'lumi-b': ['LUMI B', 'lumi2'],
+  snellius: ['Snellius', 'snellius'], frontier: ['Frontier', 'frontier'],
+};
+const ORDER = Object.keys(KNOWN);
+/** Sites of a run, in a fixed order, from the cluster ids W&B holds. An id nobody named yet keeps its id. */
+export function siteList(ids) {
+  const rank = (id) => (ORDER.includes(id) ? ORDER.indexOf(id) : ORDER.length);
+  return [...ids].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1))
+    .map((id) => ({ id, name: KNOWN[id] ? KNOWN[id][0] : id, hue: KNOWN[id] ? KNOWN[id][1] : 'other' }));
+}
 
 /** The mark for a value the source does not hold. The reason always follows it as text. */
 export const DASH = '<span class="dash" aria-hidden="true"></span><span class="vh">No value.</span>';
@@ -22,51 +28,62 @@ export function dur(s) {
   return `${s} s`;
 }
 
-const fmtDay = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Amsterdam', day: 'numeric', month: 'short' });
-const fmtTime = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Amsterdam', hour: '2-digit', minute: '2-digit', hour12: false });
+const TZ = 'Europe/Amsterdam';
+const fmtDay = new Intl.DateTimeFormat('en-GB', { timeZone: TZ, day: 'numeric', month: 'short' });
+const fmtTime = new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hour: '2-digit', minute: '2-digit', hour12: false });
+const fmtHour = new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hour: '2-digit', hour12: false });
 export const day = (ts) => fmtDay.format(ts * 1000);
 export const time = (ts) => fmtTime.format(ts * 1000);
 export const when = (ts) => `${day(ts)}, ${time(ts)}`;
-const year = (ts) => new Date(ts * 1000).getUTCFullYear();
+export const hourOf = (ts) => +fmtHour.format(ts * 1000) % 24;
+export const year = (ts) => new Date(ts * 1000).getUTCFullYear();
+/** CET or CEST at that moment, from the clock offset itself. */
+export const zone = (ts) => (((hourOf(ts) - new Date(ts * 1000).getUTCHours() + 24) % 24) === 2 ? 'CEST' : 'CET');
+export const date = (ts) => `${day(ts)} ${year(ts)}`;
 
 const list = (names) => (names.length < 2 ? names[0] : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
 
+/** How W&B's run state reads on a page. */
+export const STATE = { running: 'Live', finished: 'Finished', crashed: 'Crashed', failed: 'Failed', killed: 'Stopped' };
+
 /** Everything the pages say about round i of run R. */
 export function reader(R) {
-  const last = R.n - 1;
+  const SITES = R.sites, last = R.n - 1;
+  const name = (id) => SITES.find((s) => s.id === id).name;
   const present = (id, i) => R.tok[id][i] != null;
   const members = (i) => SITES.filter((s) => present(s.id, i)).map((s) => s.id);
   const lastSeen = (id, i) => { for (let k = i; k >= 0; k--) if (present(id, k)) return k; return -1; };
   const rounds = (id, i) => { let c = 0; for (let k = 0; k <= i; k++) if (present(id, k)) c++; return c; };
   const mtok = (v) => `${(v / 1e6).toFixed(2)}`;
+  /* present tense only for the newest round of a run that is still going */
+  const isNow = (i) => i === last && R.live;
 
   /** Headline of the overview. */
   function sentence(i) {
-    const m = members(i).map(siteName), now = i === last;
+    const m = members(i).map(name), now = isNow(i);
+    if (!m.length) return 'No site reported this round.';
     if (m.length === 1) return `${m[0]} ${now ? 'is' : 'was'} training alone.`;
     return `${list(m)} ${now ? 'are' : 'were'} training together.`;
   }
 
   /** Line under the status: which round the page is reading. */
   function stamp(i) {
-    return i === last
-      ? `Latest round, ${i + 1} of ${R.n}. ${day(R.ts[i])} ${year(R.ts[i])}, ${time(R.ts[i])} CEST.`
-      : `Round ${i + 1} of ${R.n}. ${day(R.ts[i])} ${year(R.ts[i])}, ${time(R.ts[i])} CEST.`;
+    const lead = i === last ? `${R.live ? 'Latest' : 'Last'} round, ${i + 1} of ${R.n}.` : `Round ${i + 1} of ${R.n}.`;
+    return `${lead} ${date(R.ts[i])}, ${time(R.ts[i])} ${zone(R.ts[i])}.`;
   }
   const tag = (i) => `Round ${i + 1} · ${when(R.ts[i])}`;
 
   /** One site at round i: state is federated, solo or absent. */
   function site(id, i) {
-    const now = i === last;
+    const now = isNow(i);
     if (present(id, i)) {
-      const others = members(i).filter((x) => x !== id).map(siteName);
+      const others = members(i).filter((x) => x !== id).map(name);
+      const verb = now ? 'Training' : 'Trained', was = now ? 'Training' : 'Was training';
       return {
         state: others.length ? 'federated' : 'solo',
-        label: others.length ? `Training with ${list(others)}` : 'Training alone',
+        label: others.length ? `${verb} with ${list(others)}` : `${verb} alone`,
         value: mtok(R.tok[id][i]), unit: 'M tok this round',
-        line: others.length
-          ? `${now ? 'Training' : 'Was training'} with ${list(others)}.`
-          : `${now ? 'Training' : 'Was training'} alone.`,
+        line: others.length ? `${was} with ${list(others)}.` : `${was} alone.`,
       };
     }
     const k = lastSeen(id, i);
@@ -78,28 +95,30 @@ export function reader(R) {
     };
   }
 
+  const val = (key, label, v, fmt, unit, why = 'Not logged') => (v == null ? { key, label, value: '', why } : { key, label, value: fmt(v), unit });
+
   /** The four readings of the overview. `why` replaces a value the source does not hold. */
   function readings(i) {
     return [
-      { key: 'loss', label: 'Train loss', value: R.loss[i].toFixed(3), unit: 'nat' },
-      R.evl[i] == null
-        ? { key: 'eval', label: 'Eval loss', value: '', why: 'Not evaluated' }
-        : { key: 'eval', label: 'Eval loss', value: R.evl[i].toFixed(3), unit: 'nat' },
-      { key: 'tput', label: 'Combined throughput', value: grp(R.tput[i]), unit: 'tok/s' },
-      { key: 'cum', label: 'Tokens trained', value: (R.cum[i] / 1e9).toFixed(2), unit: 'B tok' },
+      val('loss', 'Train loss', R.loss[i], (v) => v.toFixed(3), 'nat'),
+      val('eval', 'Eval loss', R.evl[i], (v) => v.toFixed(3), 'nat', 'Not evaluated'),
+      val('tput', 'Combined throughput', R.tput[i], grp, 'tok/s'),
+      val('cum', 'Tokens trained', R.cum[i], (v) => (v / 1e9).toFixed(2), 'B tok'),
     ];
   }
 
-  /** The three readings of a site page. */
+  /** The readings of a site page: three beside its name, then what its hardware reported. */
   function siteReadings(id, i) {
-    const p = present(id, i);
+    const p = present(id, i), why = p ? 'Not logged' : 'Absent', h = R.hw[id];
+    const at = (a) => (p && a ? a[i] : null);
     return [
-      p ? { key: 'tok', label: 'Tokens this round', value: mtok(R.tok[id][i]), unit: 'M tok' }
-        : { key: 'tok', label: 'Tokens this round', value: '', why: 'Absent' },
-      p && R.drift[id][i] != null
-        ? { key: 'drift', label: 'Drift ratio', value: (R.drift[id][i] * 100).toFixed(4), unit: '%' }
-        : { key: 'drift', label: 'Drift ratio', value: '', why: 'Absent' },
+      val('tok', 'Tokens this round', at(R.tok[id]), mtok, 'M tok', why),
+      val('drift', 'Drift ratio', at(R.drift[id]), (v) => (v * 100).toFixed(4), '%', why),
       { key: 'rounds', label: 'Rounds taken part in', value: String(rounds(id, i)), unit: `of ${i + 1}` },
+      val('tps', 'Throughput', at(h.tps), grp, 'tok/s', why),
+      val('mfu', 'Model FLOPs utilisation', at(h.mfu), (v) => v.toFixed(1), '%', why),
+      val('mem', 'Peak GPU memory', at(h.mem), (v) => v.toFixed(1), 'GiB', why),
+      val('watts', 'Power of one GPU', at(h.watts), grp, 'W', why),
     ];
   }
 
@@ -124,7 +143,7 @@ export function reader(R) {
   }
   /** The same for a moment inside a stretch without rounds: nothing is carried over from its neighbours. */
   function gapView(g, f, focus) {
-    const keys = focus ? ['tok', 'drift', 'rounds'] : ['loss', 'eval', 'tput', 'cum'];
+    const keys = focus ? ['tok', 'drift', 'rounds', 'tps', 'mfu', 'mem', 'watts'] : ['loss', 'eval', 'tput', 'cum'];
     const row = { state: 'absent', label: 'No round logged', value: '', unit: '' };
     return {
       tag: `No round · ${when(R.t0 + f * (R.t1 - R.t0))}`,
@@ -134,5 +153,5 @@ export function reader(R) {
     };
   }
 
-  return { last, present, members, rounds, sentence, stamp, tag, site, readings, siteReadings, nearest, frac, gapAt, view, gapView };
+  return { last, name, present, members, rounds, sentence, stamp, tag, site, readings, siteReadings, nearest, frac, gapAt, view, gapView };
 }

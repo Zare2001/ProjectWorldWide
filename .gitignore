@@ -1,3 +1,11 @@
 node_modules/
 .shots*/
 .look/
+# written by the poller and the build; the service serves dist/ directly
+data/
+data-sim/
+dist/
+dist.next/
+dist.prev/
+stage*/
+__pycache__/

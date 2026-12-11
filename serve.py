@@ -48,10 +48,10 @@ class Handler(BaseHTTPRequestHandler):
             data = f.read()
         headers = {'Content-Type': ctype + ('; charset=utf-8' if ctype.startswith(TEXT) else '')}
         if ctype.startswith(TEXT) and 'gzip' in self.headers.get('Accept-Encoding', ''):
-            key = (full, os.path.getmtime(full))
-            if key not in _gz:
-                _gz[key] = gzip.compress(data, 6)
-            data = _gz[key]
+            mtime = os.path.getmtime(full)   # one entry per file: a rebuild replaces it, so the cache cannot grow
+            if _gz.get(full, (None,))[0] != mtime:
+                _gz[full] = (mtime, gzip.compress(data, 6))
+            data = _gz[full][1]
             headers['Content-Encoding'] = 'gzip'
             headers['Vary'] = 'Accept-Encoding'
         versioned = 'v=' in parts.query or full.endswith('.woff2')
@@ -73,5 +73,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('--port', type=int, default=8080)
     ap.add_argument('--bind', default='0.0.0.0')
+    ap.add_argument('--dir', default='dist', help='folder to serve, relative to this file')
     a = ap.parse_args()
+    ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), a.dir)
     ThreadingHTTPServer((a.bind, a.port), Handler).serve_forever()

@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Reads the aggregator runs of the W&B project and writes one compact file per run into data/.
+Then rebuilds the site when something changed.
+
+    python3 poller/poll.py            one pass
+    python3 poller/poll.py --loop 60  keep going, one pass a minute
+
+Only fields that W&B holds are written. A value W&B does not hold stays null."""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import wb  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA = os.path.join(ROOT, 'data')
+RUNS = os.path.join(DATA, 'runs')
+SCHEMA = 2   # raise to refetch every run
+
+LIST = '''query($e:String!,$p:String!,$c:String){ project(name:$p, entityName:$e){ runCount
+  runs(first:100, after:$c, order:"-created_at"){ pageInfo{ hasNextPage endCursor }
+    edges{ node{ name displayName state createdAt heartbeatAt historyLineCount } } } } }'''
+KEYS = '''query($e:String!,$p:String!,$n:String!){ project(name:$p, entityName:$e){ run(name:$n){ historyKeys } } }'''
+HIST = '''query($e:String!,$p:String!,$n:String!,$a:Int64!,$b:Int64!,$s:Int!){ project(name:$p, entityName:$e){
+  run(name:$n){ history(minStep:$a, maxStep:$b, samples:$s) } } }'''
+
+RUN_FIELDS = {'round': 'round', 'ts': '_timestamp', 'loss': 'train/loss', 'evl': 'eval/loss',
+              'tput': 'throughput/tokens_per_s_combined', 'cum': 'train/cum_tokens', 'step': 'train/step',
+              'secs': 'train/round_seconds', 'total': 'train/tokens_this_round'}
+SITE_FIELDS = {'tok': 'tokens_this_round', 'drift': 'drift_ratio', 'tps': 'tokens_per_s', 'mfu': 'mfu_pct',
+               'mem': 'peak_memory_gib', 'watts': 'power_watts'}
+
+
+def write(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(obj, f, separators=(',', ':'))
+    os.replace(tmp, path)
+
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def list_runs(cfg):
+    out, cursor, count = [], None, 0
+    while True:
+        p = wb.gql(LIST, {'e': cfg['WANDB_ENTITY'], 'p': cfg['WANDB_PROJECT'], 'c': cursor})['project']
+        if p is None:
+            raise RuntimeError('W&B: project not found or not readable with this key')
+        count = p['runCount']
+        out += [e['node'] for e in p['runs']['edges']]
+        if not p['runs']['pageInfo']['hasNextPage']:
+            return out, count
+        cursor = p['runs']['pageInfo']['endCursor']
+
+
+def fetch(cfg, node):
+    """Full history of one run, or the reason it is not an aggregator run with rounds."""
+    v = {'e': cfg['WANDB_ENTITY'], 'p': cfg['WANDB_PROJECT'], 'n': node['name']}
+    hk = wb.gql(KEYS, v)['project']['run']['historyKeys'] or {}
+    keys = hk.get('keys') or {}
+    sites = sorted(k.split('/')[1] for k in keys if k.startswith('cluster/') and k.endswith('/tokens_this_round'))
+    if 'round' not in keys or not sites:
+        return None, 'worker'
+    last, rows, a = int(hk.get('lastStep') or 0), [], 0
+    while a <= last:
+        h = wb.gql(HIST, dict(v, a=a, b=a + 2000, s=2000), timeout=90)['project']['run']['history']
+        rows += [json.loads(x) for x in h]
+        a += 2000
+    rows = sorted((r for r in rows if r.get('round') is not None and r.get('_timestamp') is not None), key=lambda r: r['_step'])
+    if len(rows) < 2:
+        return None, 'no rounds'
+    if rows[-1]['_timestamp'] - rows[0]['_timestamp'] < len(rows):
+        return None, 'backfilled'   # every round stamped in the same second: no timing to draw
+    col = lambda k: [r.get(k) for r in rows]
+    run = {name: col(key) for name, key in RUN_FIELDS.items()}
+    run['sites'] = {s: {name: col(f'cluster/{s}/{key}') for name, key in SITE_FIELDS.items()} for s in sites}
+    return run, None
+
+
+def one_pass(cfg):
+    now = int(time.time())
+    index = read(os.path.join(DATA, 'index.json'), {}) or {}
+    known = {r['id']: r for r in index.get('runs', [])} if index.get('schema') == SCHEMA else {}
+    nodes, count = list_runs(cfg)
+    runs, changed = [], False
+    for node in nodes:
+        rid, old = node['name'], known.get(node['name'])
+        meta = {'id': rid, 'name': node['displayName'], 'state': node['state'], 'created': node['createdAt'],
+                'heartbeat': node['heartbeatAt'], 'rows': node['historyLineCount']}
+        same = old and old['rows'] == meta['rows'] and old['state'] == meta['state']
+        if same and (old.get('skip') or os.path.exists(os.path.join(RUNS, rid + '.json'))):
+            meta['skip'] = old.get('skip')
+        elif not node['historyLineCount']:
+            meta['skip'] = 'no rounds'
+            changed = changed or not same
+        else:
+            run, why = fetch(cfg, node)
+            meta['skip'] = why
+            if run:
+                write(os.path.join(RUNS, rid + '.json'), dict(run, **{k: meta[k] for k in ('id', 'name', 'state', 'created', 'heartbeat')}))
+            changed = True
+        if old and old.get('heartbeat') != meta['heartbeat'] and meta['state'] == 'running':
+            pass   # a heartbeat alone does not change a page
+        runs.append(meta)
+    if set(known) != {r['id'] for r in runs}:
+        changed = True
+    write(os.path.join(DATA, 'index.json'), {'schema': SCHEMA, 'project': cfg['WANDB_PROJECT'], 'count': count, 'runs': runs})
+    return changed, now
+
+
+def feed(ok, at, error=None):
+    """What the open pages poll: when W&B was last read, and whether that read worked."""
+    prev = read(os.path.join(DATA, 'feed.json'), {}) or {}
+    f = {'read_at': at if ok else prev.get('read_at'), 'tried_at': at, 'ok': ok, 'error': error, 'build': prev.get('build')}
+    write(os.path.join(DATA, 'feed.json'), f)
+    return f
+
+
+def build():
+    r = subprocess.run(['node', os.path.join(ROOT, 'build.mjs')], cwd=ROOT, capture_output=True, text=True, timeout=300)
+    print((r.stdout or r.stderr).strip()[-400:], flush=True)
+    return r.returncode == 0
+
+
+def publish_feed():
+    """Copy the feed beside the pages without a rebuild."""
+    src, dst = os.path.join(DATA, 'feed.json'), os.path.join(ROOT, 'dist', 'feed.json')
+    if os.path.isdir(os.path.dirname(dst)):
+        write(dst, read(src, {}))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--loop', type=int, default=0, help='seconds between passes; 0 runs once')
+    ap.add_argument('--no-build', action='store_true')
+    a = ap.parse_args()
+    first = True
+    while True:
+        at = int(time.time())
+        try:
+            changed, at = one_pass(wb.settings())
+            feed(True, at)
+            if (changed or first) and not a.no_build:
+                build()
+            publish_feed()
+            print(time.strftime('%H:%M:%S'), 'read W&B,', 'changed' if changed else 'no change', flush=True)
+        except Exception as e:  # network, W&B or a malformed row: say so on the page, try again next pass
+            feed(False, at, str(e)[:200])
+            publish_feed()
+            print(time.strftime('%H:%M:%S'), 'failed:', str(e)[:200], flush=True)
+        first = False
+        if not a.loop:
+            return
+        time.sleep(a.loop)
+
+
+if __name__ == '__main__':
+    main()

@@ -2,6 +2,9 @@
 window.__pww = true;
 const RM = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const html = document.documentElement;
+/* a page that reloaded itself for a new round arrives in place, without the entrance */
+const STILL = RM || html.classList.contains('quiet');
+const put = (el, text) => { if (el && el.textContent !== text) el.textContent = text; };
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 gsap.defaults({ ease: 'expo.out', duration: 0.5, overwrite: 'auto' });
@@ -27,8 +30,8 @@ document.addEventListener('click', (e) => {
   try { sessionStorage.setItem('pww-arrive', '1'); } catch (err) { /* private mode: arrive without the sweep */ }
   if (VT) return;   /* the browser wipes the next document in; see @view-transition in the stylesheet */
   e.preventDefault();
-  const to = SITES.find((s) => u.pathname === `/${s.id}/`);
-  curtainTag.textContent = to ? to.name : 'Overview';
+  const to = $$('.nav a').find((l) => new URL(l.href).pathname === u.pathname);
+  curtainTag.textContent = to ? to.textContent : '';
   under();
   for (const l of $$('.nav a')) { if (new URL(l.href).pathname === u.pathname) l.setAttribute('aria-current', 'page'); else l.removeAttribute('aria-current'); }
   gsap.fromTo(curtain, { xPercent: -100.5, visibility: 'visible' }, { xPercent: 0, duration: 0.5, onComplete() { location.href = a.href; } });
@@ -40,18 +43,22 @@ addEventListener('pageshow', (e) => {
 });
 
 /* ---------- rules and bars draw downstream as they come into view ---------- */
-const draws = $$('.rule, .bar span, .wbar, .bed');
-if (RM) { /* everything is already in place */ } else if ('IntersectionObserver' in window) {
+const draws = $$('.rule, .wbar, .bed'), strips = $$('.strip svg');
+if (STILL) { /* everything is already in place */ } else if ('IntersectionObserver' in window) {
   const seen = new IntersectionObserver((entries) => {
     const now = entries.filter((x) => x.isIntersecting).map((x) => x.target);
     if (!now.length) return;
     now.forEach((el) => seen.unobserve(el));
-    gsap.to(now, { scaleX: 1, duration: 0.8, stagger: 0.05, delay: arriving ? 0.3 : 0.05, transformOrigin: 'left center' });
+    const d = arriving ? 0.3 : 0.05, lines = now.filter((el) => !strips.includes(el)), rivers = now.filter((el) => strips.includes(el));
+    if (lines.length) gsap.to(lines, { scaleX: 1, duration: 0.8, stagger: 0.05, delay: d, transformOrigin: 'left center' });
+    /* each run's small river flows in from its source, like the large one */
+    if (rivers.length) gsap.fromTo(rivers, { clipPath: 'inset(0% 100% 0% 0%)' }, { clipPath: 'inset(0% 0% 0% 0%)', duration: 0.9, stagger: 0.06, delay: d, onComplete() { rivers.forEach((el) => { el.style.clipPath = 'none'; }); } });
   }, { rootMargin: '0px 0px -6% 0px' });
-  draws.forEach((el) => seen.observe(el));
-} else gsap.set(draws, { scaleX: 1 });
+  [...draws, ...strips].forEach((el) => seen.observe(el));
+} else { gsap.set(draws, { scaleX: 1 }); gsap.set(strips, { clipPath: 'none' }); }
 
 /* ---------- the driver: every reading follows the gauge ---------- */
+let busy = () => false;
 const fig = $('.fig');
 if (fig && window.RUN) {
   const R = window.RUN, rd = reader(R), focus = fig.dataset.site || null;
@@ -62,7 +69,6 @@ if (fig && window.RUN) {
     readings: Object.fromEntries($$('.reading').map((el) => [el.dataset.k, { v: $('.v', el), u: $('.u', el) }])),
     rows: $$('.row[data-site]').map((el) => ({ el, id: el.dataset.site, label: $('[data-r=label]', el), value: $('[data-r=value]', el), unit: $('[data-r=unit]', el) })),
   };
-  const put = (el, text) => { if (el && el.textContent !== text) el.textContent = text; };
   const clamp = (i) => Math.max(0, Math.min(rd.last, Math.round(i)));
   const state = { i: rd.last, shown: rd.last, key: `r${rd.last}`, gap: null, f: rd.frac(rd.last) };
   let width = fig.clientWidth;
@@ -112,7 +118,8 @@ if (fig && window.RUN) {
 
   /* Only a pointer that really moved scrubs. Scrolling the page under a resting pointer does not. */
   /* A click holds the round, so the rows further down can be read for it. */
-  let held = false, scrubbing = false, pinned = false, ready = RM, lx = -1, ly = -1;
+  let held = false, scrubbing = false, pinned = false, ready = STILL, lx = -1, ly = -1;
+  busy = () => held || scrubbing || pinned || state.key !== `r${rd.last}`;
   addEventListener('pointermove', (e) => {
     const moved = e.movementX !== 0 || e.movementY !== 0 || (lx !== -1 && (e.clientX !== lx || e.clientY !== ly));
     lx = e.clientX; ly = e.clientY;
@@ -136,7 +143,7 @@ if (fig && window.RUN) {
   new ResizeObserver(() => { width = fig.clientWidth; place(state.f); }).observe(fig);
 
   /* intro: the river flows in from its source and the gauge rides the front */
-  if (RM) place(state.f); else if (html.classList.contains('swept')) {
+  if (STILL) place(state.f); else if (html.classList.contains('swept')) {
     /* arriving behind the gauge sweep: the river is already whole, so the wipe uncovers the finished figure */
     gsap.set(river, { clipPath: 'none' }); gsap.set(gauge, { visibility: 'visible' }); place(state.f); ready = true;
   } else {
@@ -151,4 +158,37 @@ if (fig && window.RUN) {
     const flows = $$('.cur', fig).map((p) => gsap.to(p, { strokeDashoffset: -16, duration: 1.15 / (+p.dataset.speed || 1), ease: 'none', repeat: -1, paused: true }));
     new IntersectionObserver(([x]) => flows.forEach((t) => (x.isIntersecting ? t.play() : t.pause()))).observe(fig);
   }
+}
+
+/* ---------- the feed: ages keep counting, and a page moves on when its run gets a new round ---------- */
+const meta = document.body.dataset, feedEls = $$('[data-feed]'), agoEl = $('[data-ago]');
+let feed = null, due = false;
+function ages() {
+  const t = Date.now() / 1000;
+  if (feed) {
+    const age = t - (feed.read_at || 0), bad = !feed.read_at || age > 240;
+    for (const el of feedEls) put(el, !feed.read_at ? 'W&B not read yet.' : bad ? `W&B not read for ${dur(age)}.` : `W&B read ${dur(age)} ago.`);
+    /* a live page that can no longer be refreshed dims what it shows */
+    html.classList.toggle('feed-stale', bad && meta.live === '1');
+  }
+  if (agoEl && meta.live === '1') {
+    const a = t - +meta.last, late = a > 2.5 * +meta.med;
+    put(agoEl, late ? `No round for ${dur(a)}. Rounds came about every ${dur(+meta.med)}.` : `Last round ${dur(a)} ago.`);
+  }
+}
+function check() {
+  Promise.all(['/feed.json', '/build.json'].map((u) => fetch(u, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)))).then(([f, b]) => {
+    if (f) feed = f;
+    if (b) due = meta.kind === 'run' ? b.runs[meta.run] !== meta.build || (meta.home === '1' && b.current !== meta.current) : meta.kind === 'runs' ? b.list !== meta.build : false;
+  }).catch(() => { /* offline: the ages keep counting, so the page still says how old it is */ }).then(() => {
+    ages();
+    if (!due || document.hidden || busy()) return;   /* never under a reader who is holding an older round */
+    try { sessionStorage.setItem('pww-quiet', '1'); } catch (err) { /* reloads with the entrance instead */ }
+    location.reload();
+  });
+}
+if (feedEls.length) {
+  const loop = () => { check(); gsap.delayedCall(20, loop); };
+  loop();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
 }
