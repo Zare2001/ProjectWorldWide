@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { launch } from '/home/zpalanciya/.claude/skills/awwwards/scripts/browser.mjs';
 
 const ROOT = path.dirname(new URL(import.meta.url).pathname);
-const SRC = path.join(ROOT, 'data'), SIM = path.join(ROOT, 'data-sim');
+const SRC = process.env.PWW_SRC || path.join(ROOT, 'data'), SIM = path.join(ROOT, 'data-sim');
 const now = () => Math.floor(Date.now() / 1000);
 
 /** Copy the real data, then present the three-site run as running, cut at round `upto`, ending `ago` seconds ago. */
@@ -70,12 +70,10 @@ await pg.goto('http://127.0.0.1:4401/runs/', { waitUntil: 'load' }); await pg.wa
 console.log('6 runs list      ', await pg.evaluate(() => document.querySelector('h1').textContent + ' | ' + document.querySelector('.row.run .st').textContent.trim()));
 await pg.screenshot({ path: '.look/live-runs.png' });
 
-// the tabs of the live run speak in the present tense too
-for (const tab of ['training', 'hardware']) {
-  await pg.goto(`http://127.0.0.1:4401/runs/3c2nq5i4/${tab}/`, { waitUntil: 'load' }); await pg.waitForTimeout(2600);
-  console.log(`7 live ${tab}   `, JSON.stringify(await read()));
-}
-await pg.screenshot({ path: '.look/live-hardware.png' });
+// the figures of the live run: the plan and the estimate of what is left
+await pg.goto('http://127.0.0.1:4401/runs/3c2nq5i4/', { waitUntil: 'load' }); await pg.waitForTimeout(2600);
+console.log('7 live figures   ', JSON.stringify(await pg.evaluate(() => Object.fromEntries([...document.querySelectorAll('.kpi[data-k]')].map((e) => [e.dataset.k, e.querySelector('dd').textContent.trim().replace(/\s+/g, ' ')])))));
+await pg.screenshot({ path: '.look/live-board.png' });
 console.log(errs.length ? errs : 'no errors');
 await b.close();
 fs.rmSync(SIM, { recursive: true, force: true });

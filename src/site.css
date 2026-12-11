@@ -367,3 +367,133 @@ main{display:block}
   .curtain{display:none}
 }
 @media (forced-colors:active){.band,.bar span{forced-color-adjust:none}}
+
+/* ====================== the board: one screen for the people running the campaign ======================
+   Type is set for reading at a desk, not from across the room: the sentence is one line, a figure is 26 px,
+   a table cell 13 px. Row 1 says what the run is doing, row 2 its eight figures, row 3 the run over time
+   beside every site for the round the gauge is on. */
+:root{--sec:clamp(1.75rem,3vw,2.75rem);--gut:3.9rem}
+body{min-height:100dvh;display:flex;flex-direction:column}
+main{flex:1 0 auto}
+.board,.runlist,.dset,.foot{word-spacing:.05em}
+.stamp .past{color:var(--ink);font-weight:600}
+.top{padding-top:.7rem}
+.state{padding-top:.6rem}
+.display{word-spacing:.06em}
+.dh1{font-size:clamp(1.375rem,1.9vw,1.75rem);line-height:1.1;letter-spacing:-.022em;margin-top:.3rem;min-height:1.1em}
+.dgrid{display:grid;grid-template-columns:minmax(0,1fr) 25.5rem;grid-template-areas:'kpis kpis' 'main sites';gap:.9rem calc(var(--gap)*1.4);margin-top:.7rem;align-items:start}
+.dmain{grid-area:main;min-width:0}.kpis{grid-area:kpis}.dsites{grid-area:sites;min-width:0}
+/* figures of the run */
+.kpis{display:grid;grid-template-columns:repeat(9,minmax(0,1fr));gap:0 1rem;border-top:1px solid var(--ink);border-bottom:1px solid var(--line)}
+.kpi{padding:.45rem 0 .5rem;min-width:0}
+.kpi dt{font-size:.75rem;line-height:1.3;color:var(--muted);letter-spacing:.01em}
+.kpi dd{display:flex;flex-wrap:wrap;align-items:baseline;align-content:flex-start;gap:0 .35rem;margin-top:.1rem;min-height:2.7rem}
+.kpi .v{font-size:1.625rem;line-height:1.05}
+.kpi .v.none{color:var(--muted)}
+.kpi .u{font-size:.75rem;line-height:1.3}
+/* every site, side by side */
+.sites{width:100%;border-collapse:collapse;font-size:.8125rem;line-height:1.25}
+.sites th,.sites td{padding:.27rem 0 .27rem .6rem;text-align:right;border-bottom:1px solid var(--line);vertical-align:baseline;font-weight:400}
+.sites thead th{border-bottom-color:var(--ink);padding-top:0}
+.sites th:first-child{text-align:left;padding-left:0;color:var(--muted)}
+.sites thead th{font-weight:600;white-space:nowrap}
+.sites thead th:first-child{font-weight:400;font-size:.75rem}
+.sites thead .dot{margin-right:.35rem}
+.sites td{white-space:nowrap}
+.sites td .v{font-weight:600}
+.sites td .v.none{color:var(--muted);font-weight:400}
+.sites td .u:not(.vh){margin-left:.3em}
+.sites th .u,.sites td .u{font-size:.75rem}
+.dsites .note{font-size:.75rem;line-height:1.4;margin-top:.5rem}
+/* settings: reference, under the sites */
+.dset{margin-top:1.1rem}
+.dh2{font-size:.8125rem;font-weight:600;line-height:1.25;padding-bottom:.3rem;border-bottom:1px solid var(--ink)}
+.dh2 .muted{font-weight:400;font-size:.75rem;margin-left:.3rem}
+.dset .facts{grid-template-columns:1fr;border-top:0;margin-top:0}
+.dset .fact{padding:.22rem 0;gap:1rem;font-size:.8125rem;line-height:1.25;align-items:baseline}
+.dset .fact dt{font-size:.8125rem;color:var(--muted)}
+.dset .fact dd{text-align:right}
+.dset .fact dd .v,.dset .fact dd .v.display{font-size:.8125rem;font-weight:600;font-stretch:100%;letter-spacing:0;word-spacing:0;line-height:1.25}
+.dset .fact dd .u{font-size:.75rem}
+/* the charts: one time axis, one gauge */
+.board .figure{margin-top:0}
+.board .legend{min-height:1.4rem;font-size:.8125rem}
+.board .fig{padding-top:1.5rem;margin-top:.7rem}
+.board .gauge{top:1.5rem;bottom:1.5rem}
+.board .gauge .tag,.board .axis{font-size:.75rem}
+.board .axis{height:1.5rem}
+.board .river.strip svg{height:clamp(2.25rem,5.4vh,3.5rem)}
+.board .loss{padding-top:1.35rem}
+.board .loss svg{height:clamp(2.5rem,5.9vh,4.4rem)}
+.board .loss.main svg{height:clamp(5rem,13.5vh,9.5rem)}
+.board .few .loss svg{height:clamp(3rem,7.6vh,5.5rem)}
+.board .few .loss.main svg{height:clamp(5.5rem,16vh,11rem)}
+.board .loss svg.cut{overflow:hidden}
+.board .loss path.ev{stroke:#7a8189;stroke-dasharray:none;stroke-width:1.5}
+.board .ylab{line-height:1}
+.board .ytitle,.board .ylab{font-size:.75rem}
+.board .ytitle{top:.2rem}
+.board .loss path.ln{stroke-width:1.5}
+.board .capact{margin-top:.6rem;align-items:center}
+.board .cap{font-size:.75rem;line-height:1.4}
+.board .latest,.board .step{min-height:2rem;min-width:2rem;padding:0 .6rem}
+.board .drylab{font-size:.75rem;translate:-50% -50%}
+/* the model: a strip, not a page */
+.h2{font-size:clamp(1.125rem,1.5vw,1.375rem);letter-spacing:-.02em}
+.sechead{padding-bottom:.5rem}
+.facts.three{grid-template-columns:repeat(3,1fr)}
+.fact{padding:.38rem 0;gap:1rem}
+.fact dt{font-size:.8125rem}
+.fact dd .v,.fact dd .v.display{font-size:.875rem;font-weight:600;font-stretch:100%;letter-spacing:0;word-spacing:0;line-height:1.3}
+.dset .fact dd{min-width:0;overflow-wrap:anywhere}
+.note{font-size:.8125rem}
+/* runs: one line each */
+.runlist{margin-top:.9rem}
+.rhead,.row.run{grid-template-columns:minmax(0,2.3fr) minmax(0,3.5fr) minmax(0,1.9fr) minmax(0,2.6fr) minmax(0,1fr) minmax(0,1.1fr) 1.4rem;gap:0 var(--gap)}
+.rhead{font-size:.75rem;padding-bottom:.4rem;align-items:end}
+.row.run{padding:.34rem 0;align-items:center}
+.row.run .who{gap:.15rem}
+.row.run .nm{font-size:1.1875rem;line-height:1.05}
+.row.run:hover .who,.row.run:focus-visible .who{translate:.6rem 0}
+.row.run:active .who{translate:.9rem 0}
+.row.run .sitesof .dot{width:.4rem;height:.4rem}
+.row.run .meta{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row.run .sitesof{font-size:.75rem;color:var(--muted)}
+.row.run .meta,.row.run .sett{font-size:.8125rem}
+.row.run .val .v{font-size:1.25rem}
+.row.run .st{font-size:.8125rem}
+.row.run .ar{font-size:1.1rem;margin-right:.2rem}
+.thumb{height:1.75rem}
+.only-wide{display:inline}
+.foot{margin-top:var(--sec);padding-top:.9rem;padding-bottom:1.5rem;font-size:.75rem}
+.lost .h1{font-size:clamp(2rem,4vw,3.25rem)}
+
+@media (max-width:1099px){
+  .dgrid{grid-template-columns:1fr;grid-template-areas:'kpis' 'main' 'sites'}
+  .kpis{grid-template-columns:repeat(5,1fr);border-bottom:0}
+  .kpi{border-bottom:1px solid var(--line)}
+  .board .loss svg,.board .few .loss svg{height:3rem}.board .loss.main svg,.board .few .loss.main svg{height:6rem}.board .river.strip svg{height:2.75rem}
+  .facts.three{grid-template-columns:1fr 1fr}
+  .rhead{display:none}
+  .row.run{grid-template-columns:minmax(0,1fr) auto 1.4rem;gap:.3rem .9rem}
+  .row.run{padding:.6rem 0}
+  .row.run .who{grid-column:1/3}.row.run .ar{grid-column:3;grid-row:1}
+  .row.run .meta,.row.run .sett,.row.run .strip{grid-column:1/4}
+  .row.run .meta{white-space:normal}
+  .row.run .val{grid-column:1}.row.run .st{grid-column:2/4;justify-self:end}
+  .only-wide{display:none}.only-phone{display:inline}
+}
+@media (max-width:720px){
+  :root{--gut:3.6rem}
+  .kpis{grid-template-columns:repeat(3,1fr);gap:0 .75rem}
+  .kpi{padding:.4rem 0 .45rem}
+  .kpi .v{font-size:1.375rem}
+  .kpi dd{min-height:0}
+  .board .cap,.dsites .note,.foot,.note{font-size:.8125rem}
+  .facts.three{grid-template-columns:1fr}
+  .board .capact{align-items:flex-start}
+  .board .latest,.board .step{min-height:2.75rem;min-width:2.75rem}
+  .sites{font-size:.75rem}
+  .sites th,.sites td{padding-left:.4rem}
+}
+@media (min-width:1680px){html{font-size:106.25%}}

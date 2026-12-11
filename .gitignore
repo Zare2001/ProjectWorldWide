@@ -10,3 +10,4 @@ dist.prev/
 stage*/
 __pycache__/
 .jury/
+node_modules

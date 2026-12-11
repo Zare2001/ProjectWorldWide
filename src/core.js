@@ -171,6 +171,37 @@ export function reader(R) {
     });
   }
 
+  /** Dashboard: everything the run reported for round i. Nine readings for the run, then thirteen cells for every site. */
+  function dashReadings(i) {
+    const gap = i > 0 ? R.ts[i] - R.ts[i - 1] : 0;
+    const m = SITES.filter((s) => present(s.id, i) && R.bs[s.id] && R.bs[s.id][i] != null);
+    const out = [
+      ...readings(i).map((r) => (r.key === 'tput' && r.label.startsWith('Combined') ? { ...r, label: 'Total throughput' } : r)),
+      val('lr', 'Learning rate', R.lr[i], (v) => (v * 1e4).toFixed(2), '× 10⁻⁴'),
+      val('gbs', 'Global batch size', R.gbs[i], grp, m.length > 1 ? `seq, from ${m.length} sites` : 'seq'),
+      /* the logged round time is shorter than the wait between two rounds, so the figure carries both */
+      val('secs', 'Round time', R.secs ? R.secs[i] : null, (v) => (Math.round(v) / 60).toFixed(1), 'min'),
+      i > 0 ? { key: 'gap', label: 'Round interval', value: gap < 3600 ? (gap / 60).toFixed(1) : dur(gap), unit: gap < 3600 ? 'min' : '' } : { key: 'gap', label: 'Round interval', value: '', why: 'First round' },
+      /* how much is left: the plan is the sites' own schedule; the time is an estimate from the usual round time, and only while the run is live */
+      val('left', 'Rounds left', R.plan ? Math.max(0, R.plan - (i + 1)) : null, grp, isNow(i) && R.plan > i + 1 ? `of ${grp(R.plan)}, about ${dur((R.plan - (i + 1)) * R.med)}` : `of ${grp(R.plan)} planned`, 'No plan logged'),
+    ];
+    for (const s of SITES) {
+      const p = present(s.id, i), h = R.hw[s.id], at = (a) => (p && a ? a[i] : null), k = `:${s.id}`;
+      /* an absent site's column says so once, in its state cell; its other cells are a dash that screen readers hear as absent */
+      const cell = (key, v, fmt) => (v == null ? { key: key + k, value: '', why: p ? 'not logged' : 'absent', quiet: !p } : { key: key + k, value: fmt(v), unit: '' });
+      out.push(
+        { key: `st${k}`, value: p ? 'In round' : lastSeen(s.id, i) < 0 ? 'Not joined' : 'Absent', unit: '' },
+        cell('tok', at(R.tok[s.id]), mtok), cell('bs', at(R.bs[s.id]), grp), cell('drift', at(R.drift[s.id]), (v) => (v * 100).toFixed(4)),
+        cell('tps', at(h.tps), grp), cell('tfl', at(h.tfl), (v) => v.toFixed(1)), cell('mfu', at(h.mfu), (v) => v.toFixed(1)),
+        cell('watts', at(h.watts), grp), cell('mem', at(h.mem), (v) => v.toFixed(1)), cell('ranks', at(h.ranks), String),
+        { key: `rounds${k}`, value: `${rounds(s.id, i)} of ${i + 1}`, unit: '' },
+        lastSeen(s.id, i) < 0 ? { key: `last${k}`, value: '', why: 'not joined', quiet: true } : { key: `last${k}`, value: String(lastSeen(s.id, i) + 1), unit: '' },
+        { key: `given${k}`, value: (given(s.id, i) / 1e9).toFixed(2), unit: '' },
+      );
+    }
+    return out;
+  }
+
   /** Round whose time is nearest to fraction f of the axis. */
   function nearest(f) {
     const t = R.t0 + f * (R.t1 - R.t0);
@@ -186,7 +217,8 @@ export function reader(R) {
   /** Everything a page says for round i. `focus` is the site of a site page. */
   function view(i, focus) {
     const v = { tag: tag(i), stamp: stamp(i), rows: {} };
-    if (focus === '@training') { v.sentence = batchSentence(i); v.readings = trainingReadings(i); }
+    if (focus === '@dash') { v.sentence = sentence(i); v.readings = dashReadings(i); }
+    else if (focus === '@training') { v.sentence = batchSentence(i); v.readings = trainingReadings(i); }
     else if (focus === '@hardware') { v.sentence = speedSentence(i); v.readings = hardwareReadings(i); }
     else if (focus) { v.lede = site(focus, i).line; v.readings = siteReadings(focus, i); } else { v.sentence = sentence(i); v.readings = readings(i); }
     for (const s of SITES) v.rows[s.id] = site(s.id, i);
@@ -200,9 +232,9 @@ export function reader(R) {
       tag: `No round · ${when(R.t0 + f * (R.t1 - R.t0))}`,
       stamp: `Between round ${g.a + 1} and round ${g.a + 2}. No round for ${dur(g.s)}.`,
       sentence: 'No round was logged.', lede: 'No round was logged.',
-      readings: keys.map((key) => ({ key, why: 'No round' })), rows: Object.fromEntries(SITES.map((s) => [s.id, row])),
+      readings: keys.map((key) => ({ key, why: 'No round', quiet: key.includes(':') && !key.startsWith('st:') })), rows: Object.fromEntries(SITES.map((s) => [s.id, row])),
     };
   }
 
-  return { last, name, present, members, rounds, sentence, stamp, tag, site, readings, siteReadings, trainingReadings, hardwareReadings, batchSentence, speedSentence, nearest, frac, gapAt, view, gapView };
+  return { last, name, present, members, rounds, sentence, stamp, tag, site, readings, siteReadings, trainingReadings, hardwareReadings, dashReadings, batchSentence, speedSentence, nearest, frac, gapAt, view, gapView };
 }

@@ -82,6 +82,7 @@ if (fig && window.RUN) {
     put(slot.sentence, v.sentence); put(slot.lede, v.lede);
     for (const r of v.readings) {
       const s = slot.readings[r.key]; if (!s) continue;
+      s.u.classList.toggle('vh', !!r.quiet);
       if (r.why) { if (!s.v.classList.contains('none')) { s.v.classList.add('none'); s.v.innerHTML = DASH; } put(s.u, r.why); }
       else { s.v.classList.remove('none'); put(s.v, r.value); put(s.u, r.unit); }
     }
@@ -92,6 +93,7 @@ if (fig && window.RUN) {
     }
     fig.setAttribute('aria-valuenow', state.shown + 1); fig.setAttribute('aria-valuetext', v.tag);
     latest.hidden = state.key === `r${rd.last}`;
+    slot.stamp.classList.toggle('past', !latest.hidden);
     earlier.disabled = state.shown === 0 && !state.gap; later.disabled = state.shown === rd.last && !state.gap;
   }
   function showRound(i) {

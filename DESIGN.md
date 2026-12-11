@@ -119,3 +119,24 @@ A generic model would land on a dark dashboard of equal cards with a tab bar. Ch
 - Two critics (fresh, evidence only) judged "informative, too much or too little" per page: 7.65, then 7.75 after the first fixes. Cards in `.jury/` (not in git). The fixes after the second card are not re-scored.
 - Left out on purpose: time per round, which site a round waited for and why a run crashed (the last two are not in W&B); peak memory and batch per site in the Hardware table (kept to five columns).
 - Checked with `qa-tabs.mjs` (gauge on every tab, desktop and phone) and `qa-live.mjs` (simulated running run, tabs included).
+
+## Branch `dashboard`: the board
+
+Brief from the owner: the text of the river pages is too big for the people running the campaign. They want every current figure at once, in a compact dashboard, with little scrolling.
+
+- One page per run instead of four. `/` is the board of the current run, `/runs/<id>/` the board of any run, `/runs/` the list. The Training, Hardware and site pages are gone; their content is on the board.
+- Reading order of the board: the status line and one sentence (is it training, who is in), a row of eight figures (is it learning, how much is left), then the run over time on the left and every site for one round on the right. The settings of the run close the right column.
+- The nine figures: train loss, eval loss, throughput, tokens trained, learning rate, global batch size, round time, round interval, rounds left. Round interval is the time since the round before; it stands next to the logged round time because that is less than half of it. Rounds left adds a time estimate only while the run is live.
+- The site table has thirteen rows per site: state, tokens this round, batch size, drift ratio, throughput, compute per rank, model FLOPs utilisation, power of one GPU, peak GPU memory, ranks, rounds taken part in, last round taken part in, tokens contributed. An absent site says so in its state row; its other cells are a dash.
+- The charts share one time axis and one gauge: the river as a band, loss, throughput per site, power of one GPU, global batch size (left out when it never changed, and the caption says so), learning rate. The gauge still rewrites every figure on the page; in a stretch with no round every figure reads "No round".
+- Type: the sentence 22 to 28 px, a figure 26 px (22 px on a phone), table cells and chart titles 13 px, captions and axis labels 12 px, nothing below 12 px. From 1680 px wide every size grows by a sixteenth. Nothing larger than 30 px.
+- The side column has a constant width, so the charts do not move when the gauge changes what the table says.
+- Runs list: one line per run, with started, rounds, tokens, time, the settings that differ, the strip, the loss at the end and the state.
+- One-screen check, `qa-dash.mjs`: at 1280x720, 1366x768, 1440x900 and 1920x1080 all figures of the board are above the fold (48 of 48 for a three-site run). On a phone the eight figures come first, then the charts, then the sites.
+- Live check, `qa-live.mjs`, against a simulated running run: unchanged behaviour (quiet reload, held round respected, stale feed dims).
+- Kept from the river: the palette, the type family, hue = site only, the gauge as the one driver, the dash with a reason for a missing value.
+- The loss chart of the board has its own scale: it is cut at 1.4 times the lowest loss, so the part that still moves can be read. The first rounds leave the plot at the top and the title says where the cut is. Eval is a grey line, train black.
+- A chart's unit stands once, in its title; the labels at the right are numbers only. The batch chart spreads its levels over the plot instead of starting at zero, so their names do not touch.
+- A round that is not the latest sets the status stamp in bold ink. A crashed run has a filled box with a cross, a finished one an open box with a tick.
+- The runs list always shows aggregator learning rate and momentum (a momentum of 0 was dropped before), and a dash where a run logged no steps or link.
+- First critic on this branch (fresh, evidence only): 7.7. Its answer to the owner's question: all current figures are above the fold at 1366x768, 1440x900 and 1920x1080, and no text is too big. Not followed: dropping batch size or compute per rank from the site table (the owner asked for every statistic), a time estimate for runs that are not live, moving the site table between the charts on a phone (the charts share one gauge).
