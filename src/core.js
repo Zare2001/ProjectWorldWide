@@ -174,16 +174,18 @@ export function reader(R) {
   /** Dashboard: everything the run reported for round i. Nine readings for the run, then thirteen cells for every site. */
   function dashReadings(i) {
     const gap = i > 0 ? R.ts[i] - R.ts[i - 1] : 0;
+    /* is it learning: the loss of this round against the lowest one up to here */
+    const low = Math.min(...R.loss.slice(0, i + 1).filter((v) => v != null), Infinity);
     const m = SITES.filter((s) => present(s.id, i) && R.bs[s.id] && R.bs[s.id][i] != null);
     const out = [
-      ...readings(i).map((r) => (r.key === 'tput' && r.label.startsWith('Combined') ? { ...r, label: 'Total throughput' } : r)),
-      val('lr', 'Learning rate', R.lr[i], (v) => (v * 1e4).toFixed(2), '× 10⁻⁴'),
+      ...readings(i).map((r) => (r.key === 'tput' && r.label.startsWith('Combined') ? { ...r, label: 'Total throughput' } : r.key === 'loss' && !r.why ? { ...r, unit: R.loss[i] <= low ? 'nat, the lowest so far' : `nat, lowest ${low.toFixed(3)}` } : r)),
+      val('lr', 'Site learning rate', R.lr[i], (v) => v.toExponential(2), ''),
       val('gbs', 'Global batch size', R.gbs[i], grp, m.length > 1 ? `seq, from ${m.length} sites` : 'seq'),
       /* the logged round time is shorter than the wait between two rounds, so the figure carries both */
       val('secs', 'Round time', R.secs ? R.secs[i] : null, (v) => (Math.round(v) / 60).toFixed(1), 'min'),
       i > 0 ? { key: 'gap', label: 'Round interval', value: gap < 3600 ? (gap / 60).toFixed(1) : dur(gap), unit: gap < 3600 ? 'min' : '' } : { key: 'gap', label: 'Round interval', value: '', why: 'First round' },
       /* how much is left: the plan is the sites' own schedule; the time is an estimate from the usual round time, and only while the run is live */
-      val('left', 'Rounds left', R.plan ? Math.max(0, R.plan - (i + 1)) : null, grp, isNow(i) && R.plan > i + 1 ? `of ${grp(R.plan)}, about ${dur((R.plan - (i + 1)) * R.med)}` : `of ${grp(R.plan)} planned`, 'No plan logged'),
+      val('left', 'Rounds left', R.plan ? Math.max(0, R.plan - (i + 1)) : null, grp, isNow(i) && R.plan > i + 1 ? `of ${grp(R.plan)}, about ${dur((R.plan - (i + 1)) * R.med)}` : i === last && !R.live && R.plan > i + 1 ? `of ${grp(R.plan)}, the run ended` : `of ${grp(R.plan)} planned`, 'No plan logged'),
     ];
     for (const s of SITES) {
       const p = present(s.id, i), h = R.hw[s.id], at = (a) => (p && a ? a[i] : null), k = `:${s.id}`;
@@ -217,7 +219,7 @@ export function reader(R) {
   /** Everything a page says for round i. `focus` is the site of a site page. */
   function view(i, focus) {
     const v = { tag: tag(i), stamp: stamp(i), rows: {} };
-    if (focus === '@dash') { v.sentence = sentence(i); v.readings = dashReadings(i); }
+    if (focus === '@dash') { v.sentence = sentence(i); v.readings = dashReadings(i); if (R.loss[i] != null) v.tag = `${tag(i)} · loss ${R.loss[i].toFixed(3)}`; }
     else if (focus === '@training') { v.sentence = batchSentence(i); v.readings = trainingReadings(i); }
     else if (focus === '@hardware') { v.sentence = speedSentence(i); v.readings = hardwareReadings(i); }
     else if (focus) { v.lede = site(focus, i).line; v.readings = siteReadings(focus, i); } else { v.sentence = sentence(i); v.readings = readings(i); }

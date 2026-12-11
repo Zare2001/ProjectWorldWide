@@ -246,7 +246,7 @@ function makeRun(D, raw) {
     </div>
     ${tracks.join('\n    ')}
     <div class="axis small muted" aria-hidden="true">${ticks().map((k, i) => `<span${k.x > 560 || i % 2 ? ' class="late"' : ''} style="left:${f1(k.x / 10)}%">${k.label}</span>`).join('')}<span class="end" style="left:100%"><span class="short">${day(R.t1)}, </span>${time(R.t1)}<span class="long"> ${zone(R.t1)}</span></span></div>
-    <div class="gauge" aria-hidden="true" style="left:100%"><span class="tag small" data-r="tag">${esc(rd.tag(LAST))}</span></div>
+    <div class="gauge" aria-hidden="true" style="left:100%"><span class="tag small" data-r="tag">${esc(view ? rd.view(LAST, view).tag : rd.tag(LAST))}</span></div>
   </div>
   <div class="capact">
     <p class="cap small muted"><span class="by-mouse">Move the gauge along the charts to read any round, and click to hold one.</span><span class="by-touch">Drag the gauge along the charts to read any round.</span> ${cap}</p>
@@ -260,8 +260,8 @@ function makeRun(D, raw) {
   const word = (STATE[D.state] || D.state).toLowerCase();
   /** First line of a run page: is this live, and which run is it. */
   function status(home) {
-    if (live) return `<span class="runstate">${sglyph('running')}<span>Live run ${esc(short)}.</span> <span data-ago>Last round ${when(R.t1)} ${zone(R.t1)}.</span></span>`;
-    return `<span class="runstate">${sglyph(D.state)}<span>${home ? `No run is live. This is the most recent one, ${esc(short)}, which W&amp;B marks ${word}.` : `Run ${esc(short)}, ${word}. Not live.`}</span></span>`;
+    if (live) return `<span class="runstate"><span class="badge">${sglyph('running')}Live</span> <span>Run ${esc(short)}.</span> <span data-ago>Last round ${when(R.t1)} ${zone(R.t1)}.</span></span>`;
+    return `<span class="runstate"><span class="badge${D.state === 'finished' ? ' open' : ''}">${sglyph(D.state)}${STATE[D.state] || esc(D.state)}</span> <span>${home ? `No run is live. The most recent one is ${esc(short)}.` : `Run ${esc(short)}. Not live.`}</span></span>`;
   }
 
   function siteRow(s) {
@@ -297,14 +297,14 @@ function makeRun(D, raw) {
       track({ title: `Throughput${SITES.length > 1 ? ' per site' : ''}`, unit: 'tok/s', series: per('tps'), aria: `Throughput per round for ${names}, in tokens a second.` }),
       track({ title: 'Power of one GPU', unit: 'W', series: per('watts'), aria: `Power of one GPU per round for ${names}, in watts.` }),
       moves ? track({ title: 'Global batch size', unit: 'seq', series: [{ arr: R.gbs }], step: true, aria: `Global batch size per round. It took ${sizes.length} different values, from ${grp(Math.min(...sizes))} to ${grp(Math.max(...sizes))} sequences.` }) : '',
-      track({ title: 'Learning rate', unit: '× 10⁻⁴', fmt: lrx, series: [{ arr: R.lr }], aria: `Learning rate per round, with a peak of ${lrx(peak)} times ten to the minus four.` }),
+      track({ title: 'Site learning rate', unit: '× 1e-4', fmt: lrx, series: [{ arr: R.lr }], aria: `Learning rate per round, with a peak of ${lrx(peak)} times ten to the minus four.` }),
     ].filter(Boolean), cap: `The band on top is the tokens of each round${SITES.length > 1 ? ', by site' : ''}. A dotted line is a stretch with no round.${!moves && sizes.length ? ` The global batch size stayed at ${grp(sizes[0])} sequences.` : ''}` })}</div>
     <div class="dsites" data-panel><table class="sites">
       <caption class="vh">Every site for the round the gauge is on</caption>
       <thead><tr><th scope="col" class="small muted">For the round the gauge is on</th>${SITES.map((q) => `<th scope="col">${dot(q.hue)}${q.name}</th>`).join('')}</tr></thead>
       <tbody>${ROWS.map(([k, label, unit]) => `<tr><th scope="row">${label}${unit ? `<span class="u">, ${unit}</span>` : ''}</th>${SITES.map((q) => td(cells[`${k}:${q.id}`])).join('')}</tr>`).join('')}</tbody>
     </table>
-    <p class="small muted note">Round interval is the time since the round before. Drift ratio is the size of a site's weight change in a round, relative to the weights it started from. Power is one GPU's draw when the round was reported.</p>
+    <p class="small muted note">Round time is what the aggregator logged for the round; round interval is the time since the round before. Drift ratio is the size of a site's weight change in a round, relative to the weights it started from.</p>
     ${settings()}</div>
   </div>
 </section>`;
@@ -318,21 +318,20 @@ function makeRun(D, raw) {
     return `
 <section class="dset" aria-labelledby="settings">
   <h2 class="dh2" id="settings">Settings of this run <span class="muted">do not change while it runs</span></h2>
-  <dl class="facts">${fact('Steps per round', steps.length ? (steps.length === 1 ? grp(steps[0]) : `${grp(steps[0])} to ${grp(steps[steps.length - 1])}`) : null, 'steps')}${fact('Rounds planned, from the sites\' schedule', PLAN ? grp(PLAN) : null, 'rounds')}${fact('Round limit of the aggregator', LIMIT ? grp(LIMIT) : null, 'rounds')}${fact('Aggregator learning rate', c.server_learning_rate)}${fact('Aggregator momentum', c.server_momentum)}${fact('Sites needed for a round', c.min_clients)}${typeof c.round_timeout === 'number' && c.round_timeout >= 120 && c.round_timeout % 60 === 0 ? fact('Round timeout', grp(c.round_timeout / 60), 'min') : fact('Round timeout', num(c.round_timeout), 's')}${fact('Link to the sites', listed([c.protocol, c.transport && (c.transport === 'inline' ? 'weights sent inline' : `weights sent as ${c.transport}`)]))}${fact('Config file', c.config)}</dl>
+  <dl class="facts">${fact('Steps per round', steps.length ? (steps.length === 1 ? grp(steps[0]) : `${grp(steps[0])} to ${grp(steps[steps.length - 1])}`) : null, 'steps')}${fact('Rounds planned, from the sites\' schedule', PLAN ? grp(PLAN) : null, 'rounds')}${fact('Aggregator\'s upper limit', LIMIT ? grp(LIMIT) : null, 'rounds')}${fact('Aggregator learning rate', c.server_learning_rate)}${fact('Aggregator momentum', c.server_momentum)}${fact('Sites needed for a round', c.min_clients)}${typeof c.round_timeout === 'number' && c.round_timeout >= 120 && c.round_timeout % 60 === 0 ? fact('Round timeout', grp(c.round_timeout / 60), 'min') : fact('Round timeout', num(c.round_timeout), 's')}${fact('Link to the sites', listed([c.protocol, c.transport && (c.transport === 'inline' ? 'weights sent inline' : `weights sent as ${c.transport}`)]))}${fact('Config file', c.config)}</dl>
   ${name ? `<p class="small muted note">Every run trains the same model, ${esc(name)}${flavour ? ` ${esc(flavour)}` : ''}. <a href="/runs/#model">The model and its optimizer</a> are with the list of runs.</p>` : ''}
 </section>`;
   }
 
   const trained = [...R.cum].reverse().find((v) => v != null);
   const C = D.conf || {};
-  const differs = [C.server_learning_rate != null && `Rate ${C.server_learning_rate}`, C.server_momentum != null && `momentum ${C.server_momentum}`, perRound.length === 1 && `${grp(perRound[0])} steps a round`, C.protocol].filter(Boolean).join(' · ');
   function row() {
-    const or = (x) => (x == null || x === '' ? DASH : esc(String(x)));
-    const sett = `${or(C.server_learning_rate)}, ${or(C.server_momentum)} · ${perRound.length === 1 ? grp(perRound[0]) : DASH} · ${or(C.protocol)}`;
+    const or = (x) => (x == null || x === '' ? 'not logged' : esc(String(x)));
+    const sett = [`Rate ${or(C.server_learning_rate)}`, `momentum ${or(C.server_momentum)}`, perRound.length === 1 ? `${grp(perRound[0])} steps a round` : perRound.length ? `${grp(Math.min(...perRound))} to ${grp(Math.max(...perRound))} steps a round` : 'steps not logged', C.protocol ? esc(C.protocol) : 'link not logged'].join(' · ');
     return `<li><a class="row run" href="${base}">
     <span class="who"><span class="nm display">${esc(short)}</span><span class="small sitesof">${SITES.map((s) => `<span>${dot(s.hue)}${s.name}</span>`).join('')}</span></span>
     <span class="meta small muted">${date(ts[0])} · ${n} rounds${trained != null ? ` · ${(trained / 1e9).toFixed(2)} B tok` : ''} · ${dur(ts[LAST] - ts[0])}</span>
-    <span class="sett small muted"><span class="only-wide">${sett}</span><span class="only-phone">${differs}</span></span>
+    <span class="sett small muted">${sett}</span>
     <span class="strip">${thumb()}</span>
     <span class="val"><span class="v display">${lastLoss.toFixed(3)}</span> <span class="u">nat<span class="only-phone"> train loss at the end</span></span></span>
     <span class="st">${sglyph(D.state)}<span>${STATE[D.state] || esc(D.state)}</span></span>
@@ -384,9 +383,9 @@ function runsPage() {
   <h1 class="dh1 display">${count(RUNS.length, 'run')}, ${LIVE.length ? `${LIVE.length === 1 ? 'one' : LIVE.length} live` : 'none live'}.</h1>
 </section>
 <section class="wrap runlist" aria-label="Runs, newest first">
-  <p class="rhead small muted" aria-hidden="true"><span>Run and sites</span><span>Started · rounds · tokens · time</span><span>Aggregator learning rate, momentum · steps a round · link</span><span>Tokens per round, by site</span><span>Train loss at the end</span><span>State</span><span></span></p>
+  <p class="rhead small muted" aria-hidden="true"><span>Run and sites</span><span>Started · rounds · tokens · time</span><span>Aggregator learning rate and momentum · steps · link to the sites</span><span>Tokens per round, by site</span><span>Train loss at the end</span><span>State</span><span></span></p>
   <ul class="rows">${RUNS.map((r) => r.row()).join('')}</ul>
-  <p class="small muted note">Each strip has its own scales: it runs from that run's first round to its last, and its widest round sets the width.${none.length ? ` Not listed: ${none.join(', ')}.` : ''} A dash in the settings is a value the run did not log.</p>
+  <p class="small muted note">Each strip has its own scales: it runs from that run's first round to its last, and its widest round sets the width.${none.length ? ` Not listed: ${none.join(', ')}.` : ''}</p>
 </section>
 ${modelSection()}`;
 }
