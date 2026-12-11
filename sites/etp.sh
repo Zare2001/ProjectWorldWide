@@ -18,10 +18,22 @@ export PWW_PARTITION="${PWW_PARTITION:-tutti}"
 # Shared VAST storage: visible from the login node and from both compute nodes.
 # /data is node-local on ETP and $HOME is quota-limited, so neither can hold the
 # corpus, the checkpoints or the container.
-export PWW_SCRATCH="${PWW_SCRATCH:-/nfs/vast/projects/${USER}/ProjectWorldWide}"
-# The tokenised corpus, tokenizer and validation split are shared from one copy in
-# another project directory rather than duplicated per user. Read-only for everyone
-# else, which is all a training job needs; everything written stays under PWW_SCRATCH.
+# Your own /nfs/vast/projects/$USER when you have one; otherwise the shared
+# prjs0211 project directory, which is group-writable and already holds both images.
+if [[ -z "${PWW_SCRATCH:-}" ]]; then
+    if [[ -d "/nfs/vast/projects/${USER}" ]]; then
+        PWW_SCRATCH="/nfs/vast/projects/${USER}/ProjectWorldWide"
+    else
+        PWW_SCRATCH="/nfs/vast/projects/thomaso/ProjectWorldWide"
+    fi
+fi
+export PWW_SCRATCH
+# The tokenised corpus, tokenizer and validation split are the copy taken from
+# Frontier, byte-identical to the other sites' (configs/c4-oellm128k-2048.SHA256SUMS
+# lists its files). Use this copy, not the separately tokenised one in
+# ${PWW_SCRATCH}/data: its tokenizer.json differs, which changes the manifest digest
+# every site must agree on. Read-only for everyone else, which is all a training job
+# needs; everything written stays under PWW_SCRATCH.
 export PWW_DATA_DIR="${PWW_DATA_DIR:-/nfs/vast/projects/thomaso/ProjectWorldWide/frontier_data/data}"
 # "outputs", not the "runs" env.sh would derive: the layout scripts/liza/ created.
 export PWW_OUTPUT_DIR="${PWW_OUTPUT_DIR:-${PWW_SCRATCH}/outputs}"
