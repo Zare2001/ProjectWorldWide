@@ -90,3 +90,14 @@ A generic model would land on a dark dashboard of equal cards with a tab bar. Ch
 - Changes after pass 2: speed shown as two large figures; Frontier's missing data keeps the row grid; label plates above the gauge; white dashes keyed in the caption; one page now wipes into the next behind the gauge line (cross-document view transition, with the earlier sweep as fallback).
 - Changes after pass 3, not re-scored: a click holds a round so the rows below can be read for it; drift ratio to four decimals so sites differ; one compact "Queue and speed" block for a site with no source; the river is whole behind the page wipe.
 - Left open from pass 3: the loss curve sits low on its log scale (a cut axis would hide the first rounds); the footer is plain; the wipe always runs left to right.
+
+## Live and earlier runs (branch main; river-v1 is the single-export version)
+
+- Source: the W&B project, read by `poller/poll.py` once a minute. One file per aggregator run in `data/runs/`, an index in `data/index.json`, the state of the feed in `data/feed.json`. The key sits in `~/.config/pww-monitor/wandb.env`, outside the repository, and is never written into a page.
+- A run is listed when W&B holds its rounds with round times. Left out and counted on the Runs page: per-site worker runs, aggregator runs without a round, one run written afterwards without round times.
+- Pages: `/` is the live run, or the most recent run when none is live. `/runs/` lists every run as its own small river. `/runs/<id>/` and `/runs/<id>/<site>/` are a run's overview and site pages.
+- The concept is unchanged: one river per run, read with the gauge. A run's sites come from the cluster ids W&B holds, so a run has one, two or three streams. Two allocations on LUMI share its blue at two depths.
+- Live rules: present tense and white dashes only while W&B reports the run running. An ended run is written in the past tense and nothing moves at rest; that stillness is the decision, the dashes mean "training now". The status line counts "last round N min ago" and "W&B read N s ago". An open page reloads in place, without its entrance, when its run gets a round, but never under a reader who holds an older round. When the feed has not been read for four minutes a live page says so and dims its panels.
+- Removed with the fixture: the corpus bar, queue waits and measured speed. They came from a test fixture of 19 Aug and the services behind them (DARL, the scanner) cannot be reached from this machine. Site pages show what the site itself reported to W&B instead: throughput, model FLOPs utilisation, peak GPU memory, power of one GPU.
+- Loss axis: log scale from the run's own lowest to highest loss, so the curve uses the whole height.
+- Checked with `qa-live.mjs` on a simulated running run: status line, move to a new round, no reload while a round is held, dimming when the feed stops.
