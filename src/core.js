@@ -5,6 +5,8 @@
 const KNOWN = {
   lumi: ['LUMI', 'lumi'], 'lumi-a': ['LUMI A', 'lumi'], 'lumi-b': ['LUMI B', 'lumi2'],
   snellius: ['Snellius', 'snellius'], frontier: ['Frontier', 'frontier'],
+  /* named by its W&B id until someone gives the machine's name; it has its own hue like the others */
+  etp: ['etp', 'etp'],
 };
 const ORDER = Object.keys(KNOWN);
 /** Sites of a run, in a fixed order, from the cluster ids W&B holds. An id nobody named yet keeps its id. */
@@ -56,11 +58,16 @@ export function reader(R) {
   const rounds = (id, i) => { let c = 0; for (let k = 0; k <= i; k++) if (present(id, k)) c++; return c; };
   const mtok = (v) => `${(v / 1e6).toFixed(2)}`;
   /* present tense only for the newest round of a run that is still going */
-  const isNow = (i) => i === last && R.live;
+  /* A live run that has sent no round for much longer than its usual interval is waiting: the latest round is then
+     told in the past tense, and the headline says what the run is waiting for. The page sets this from its clock. */
+  let stalled = !!R.stalled;
+  const setStalled = (b) => { const was = stalled; stalled = !!b && !!R.live; return was !== stalled; };
+  const isNow = (i) => i === last && R.live && !stalled;
 
   /** Headline of the overview. */
   function sentence(i) {
     const m = members(i).map(name), now = isNow(i);
+    if (stalled && i === last) return m.length ? `Waiting for the next round from ${list(m)}.` : 'Waiting for the next round.';
     if (!m.length) return 'No site reported this round.';
     if (m.length === 1) return `${m[0]} ${now ? 'is' : 'was'} training alone.`;
     return `${list(m)} ${now ? 'are' : 'were'} training together.`;
@@ -72,7 +79,15 @@ export function reader(R) {
     const lead = i === last ? `${R.live ? 'Latest' : 'Last'} round, ${i + 1} of ${R.plan >= R.n ? `${grp(R.plan)} planned` : R.n}.` : `Round ${i + 1} of ${R.n}.`;
     return `${lead} ${date(R.ts[i])}, ${time(R.ts[i])} ${zone(R.ts[i])}.`;
   }
-  const tag = (i) => `Round ${i + 1} · ${when(R.ts[i])}`;
+  /* the gauge names its place on the axis it is on: the time of the round, or the tokens trained up to it */
+  const tokText = (v) => `${(v / 1e9).toFixed(2)} B tok`;
+  /* on the token axis a stretch without rounds is only a line: the rounds on either side of it say how long it was */
+  const stopText = (i) => {
+    if (axis !== 'tok' || !R.stops) return '';
+    const then = R.stops.find((g) => g.a === i), after = R.stops.find((g) => g.a + 1 === i);
+    return then ? ` · then no round for ${dur(then.s)}` : after ? ` · after ${dur(after.s)} with no round` : '';
+  };
+  const tag = (i) => `Round ${i + 1} · ${axis === 'tok' ? `${tokText(R.cum[i])} · ` : ''}${when(R.ts[i])}${stopText(i)}`;
 
   /** One site at round i: state is federated, solo or absent. */
   function site(id, i) {
@@ -101,6 +116,39 @@ export function reader(R) {
   function given(id, i) {
     if (!sums[id]) { let t = 0; sums[id] = R.tok[id].map((v) => (t += v || 0)); }
     return sums[id][i];
+  }
+
+  /* ---------- the corpus: where its blocks were when round i was logged ---------- */
+  const CSTATES = ['com', 'pend', 'leased', 'unas', 'quar'];
+  /** Block counts by state at round i, or null when the corpus server logged nothing near that round. */
+  function corpusShare(i) {
+    const c = R.corpus;
+    if (!c || c.com[i] == null) return null;
+    return Object.fromEntries(CSTATES.map((k) => [k, c[k][i] || 0]));
+  }
+  /** Pass, progress and the five block states for the run, then four cells for every site. */
+  function corpusReadings(i) {
+    const c = R.corpus;
+    if (!c) return [];
+    const why = R.ts[i] < c.from - 45 ? `Not logged before ${when(c.from)}` : 'Not logged at this round';
+    const full = (a) => (a.every((x) => x != null) ? a : null);
+    const out = [
+      val('c:pass', 'Pass', c.pass[i], (v) => String(v + 1), c.passes ? `of ${c.passes}` : '', why),
+      val('c:pp', 'Committed', c.pp[i], (v) => v.toFixed(1), '% of this pass', why),
+      val('c:rp', 'Overall', c.rp[i], (v) => v.toFixed(1), c.passes ? `% of all ${c.passes} passes` : '% of all passes', why),
+      ...CSTATES.map((k) => ({ ...val(`c:${k}`, k, c[k][i], grp, '', why), quiet: true })),
+      val('c:at', 'Corpus log', c.at ? c.at[i] : null, when, c.now && i === last ? '· the latest row' : '· the row of this round', why),
+    ];
+    for (const s of SITES) {
+      const x = c.sites[s.id], w = x ? why : 'Not in the corpus log', at = (a) => (x && a ? a[i] : null);
+      out.push(
+        { ...val(`cm:${s.id}`, 'Blocks committed, of granted', full([at(x && x.com), at(x && x.granted)]), ([a, b]) => `${grp(a)} of ${grp(b)}`, '', w), quiet: true },
+        { ...val(`ch:${s.id}`, 'Blocks in hand', at(x && x.hand), grp, '', w), quiet: true },
+        { ...val(`cl:${s.id}`, 'Blocks lost, blocks unmerged, leases expired', full([at(x && x.lost), at(x && x.unmerged), at(x && x.exp)]), (a) => a.map(grp).join(' · '), '', w), quiet: true },
+        { ...val(`cs:${s.id}`, 'Blocks taken over from others, by others', full([at(x && x.by), at(x && x.from)]), (a) => a.map(grp).join(' · '), '', w), quiet: true },
+      );
+    }
+    return out;
   }
 
   const val = (key, label, v, fmt, unit, why = 'Not logged') => (v == null ? { key, label, value: '', why } : { key, label, value: fmt(v), unit });
@@ -171,17 +219,25 @@ export function reader(R) {
     });
   }
 
-  /** Round whose time is nearest to fraction f of the axis. */
+  /* The horizontal axis: time, or tokens trained. The token axis needs cumulative tokens that only grow.
+     It starts where the first round started, so a stretch without rounds takes no room on it. */
+  const tokOk = !!R.cum && R.cum.length === R.n && R.cum.every((v, i) => v != null && (i === 0 || v >= R.cum[i - 1]))
+    && R.cum[last] > Math.max(0, R.cum[0] - SITES.reduce((a, s) => a + ((R.tok[s.id] && R.tok[s.id][0]) || 0), 0));
+  const k0 = tokOk ? Math.max(0, R.cum[0] - SITES.reduce((a, s) => a + ((R.tok[s.id] && R.tok[s.id][0]) || 0), 0)) : 0;
+  let axis = 'time';
+  const setAxis = (a) => { axis = a === 'tok' && tokOk ? 'tok' : 'time'; return axis; };
+
+  /** Round whose point is nearest to fraction f of the axis. */
   function nearest(f) {
-    const t = R.t0 + f * (R.t1 - R.t0);
+    const tok = axis === 'tok', at = tok ? R.cum : R.ts, t = tok ? k0 + f * (R.cum[last] - k0) : R.t0 + f * (R.t1 - R.t0);
     let best = 0, d = Infinity;
-    for (let i = 0; i < R.n; i++) { const e = Math.abs(R.ts[i] - t); if (e < d) { d = e; best = i; } }
+    for (let i = 0; i < R.n; i++) { const e = Math.abs(at[i] - t); if (e < d) { d = e; best = i; } }
     return best;
   }
-  const frac = (i) => (R.ts[i] - R.t0) / (R.t1 - R.t0);
+  const frac = (i) => (axis === 'tok' ? (R.cum[i] - k0) / (R.cum[last] - k0) : (R.ts[i] - R.t0) / (R.t1 - R.t0));
 
   /** The stretch without rounds that fraction f of the axis falls in, if any. */
-  const gapAt = (f) => { const t = R.t0 + f * (R.t1 - R.t0); return (R.gaps || []).find((g) => t > g.t0 && t < g.t1) || null; };
+  const gapAt = (f) => { if (axis === 'tok') return null; const t = R.t0 + f * (R.t1 - R.t0); return (R.gaps || []).find((g) => t > g.t0 && t < g.t1) || null; };
 
   /** Everything a page says for round i. `focus` is the site of a site page. */
   function view(i, focus) {
@@ -190,6 +246,7 @@ export function reader(R) {
     else if (focus === '@hardware') { v.sentence = speedSentence(i); v.readings = hardwareReadings(i); }
     else if (focus) { v.lede = site(focus, i).line; v.readings = siteReadings(focus, i); } else { v.sentence = sentence(i); v.readings = readings(i); }
     for (const s of SITES) v.rows[s.id] = site(s.id, i);
+    if (R.corpus) { v.readings = v.readings.concat(corpusReadings(i)); v.corpus = corpusShare(i); }
     return v;
   }
   /** The same for a moment inside a stretch without rounds: nothing is carried over from its neighbours. */
@@ -204,5 +261,5 @@ export function reader(R) {
     };
   }
 
-  return { last, name, present, members, rounds, sentence, stamp, tag, site, readings, siteReadings, trainingReadings, hardwareReadings, batchSentence, speedSentence, nearest, frac, gapAt, view, gapView };
+  return { setStalled, last, name, present, members, rounds, sentence, stamp, tag, site, readings, siteReadings, trainingReadings, hardwareReadings, batchSentence, speedSentence, corpusReadings, corpusShare, nearest, frac, setAxis, tokOk, k0, gapAt, view, gapView };
 }

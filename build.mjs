@@ -16,9 +16,13 @@ const json = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } 
 const INDEX = json(path.join(DATA, 'index.json'), null);
 if (!INDEX) { console.error('No data/index.json yet. Run: python3 poller/poll.py'); process.exit(1); }
 const FEED = json(path.join(DATA, 'feed.json'), {});
-const WORKERS = Object.values(json(path.join(DATA, 'workers.json'), {}));
-/** A setting every worker run in the project agrees on, or null. Worker runs log each site's own steps. */
-const same = (k) => (WORKERS.length && WORKERS[0][k] !== undefined && WORKERS.every((w) => JSON.stringify(w[k]) === JSON.stringify(WORKERS[0][k])) ? WORKERS[0][k] : null);
+/* the poller may follow several W&B projects; every run and every worker run belongs to one of them */
+const PROJECTS = INDEX.projects && INDEX.projects.length ? INDEX.projects : [INDEX.project];
+const projectOf = Object.fromEntries(INDEX.runs.map((r) => [r.id, r.project || PROJECTS[PROJECTS.length - 1]]));
+const WORKERS = Object.entries(json(path.join(DATA, 'workers.json'), {})).filter(([, w]) => w && Object.keys(w).length);
+const workersOf = (p) => WORKERS.filter(([id]) => projectOf[id] === p).map(([, w]) => w);
+/** For one project: a setting every worker run in it agrees on, or null. Worker runs log each site's own steps. */
+const sameIn = (p) => { const W = workersOf(p); return (k) => (W.length && W[0][k] !== undefined && W.every((w) => JSON.stringify(w[k]) === JSON.stringify(W[0][k])) ? W[0][k] : null); };
 const listed = (a) => a.filter(Boolean).join(', ');
 const num = (v) => (typeof v === 'number' ? v.toLocaleString('en-US') : v);
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -36,6 +40,7 @@ const feedLine = () => `<span class="feed" data-feed>${FEED.read_at ? `W&amp;B r
 
 /* ====================== one run ====================== */
 function makeRun(D, raw) {
+  const same = sameIn(D.project);
   const n = D.ts.length;
   const ts = D.ts.map(Math.round);
   const dts = ts.slice(1).map((t, i) => t - ts[i]).sort((a, b) => a - b);
@@ -54,13 +59,47 @@ function makeRun(D, raw) {
     tok: pick('tok'), drift: pick('drift'), bs: pick('bs'), plan: PLAN,
     hw: Object.fromEntries(SITES.map((s) => [s.id, { tps: D.sites[s.id].tps, mfu: D.sites[s.id].mfu, mem: D.sites[s.id].mem, watts: D.sites[s.id].watts, tfl: D.sites[s.id].tfl, ranks: D.sites[s.id].ranks }])),
   };
+  /* the corpus at every round: the last row the corpus server logged up to that round, if one is close enough */
+  const CP = corpusOf(D);
+  if (CP) {
+    const at = ts.map((t) => { let j = -1; for (let k = 0; k < CP.ts.length && CP.ts[k] <= t + 45; k++) j = k; return j >= 0 && t - CP.ts[j] <= 150 ? j : -1; });
+    /* the latest round of a run that is live shows the corpus as it is now, with the time of that row */
+    if (D.state === 'running') at[at.length - 1] = CP.ts.length - 1;
+    const pick = (a) => at.map((j) => (j < 0 || !a || a[j] == null ? null : a[j]));
+    const cf = CP.conf || {};
+    R.corpus = { from: Math.round(CP.ts[0]), blocks: cf.num_blocks ?? null, bsize: cf.block_size ?? null, seq: cf.seq_len ?? null, passes: cf.max_epochs ?? null, now: D.state === 'running', newest: Math.round(CP.ts[CP.ts.length - 1]), step: Math.round([...CP.ts.slice(1).map((t, k) => t - CP.ts[k])].sort((p, q) => p - q)[Math.floor((CP.ts.length - 1) / 2)] || 60), at: at.map((j) => (j < 0 ? null : Math.round(CP.ts[j]))),
+      com: pick(CP.com), pend: pick(CP.pend), leased: pick(CP.leased), unas: pick(CP.unas), quar: pick(CP.quar), pass: pick(CP.pass), pp: pick(CP.pp), rp: pick(CP.rp),
+      sites: Object.fromEntries(Object.entries(CP.sites || {}).map(([id, x]) => [id, { granted: pick(x.granted), com: pick(x.com), hand: pick(x.hand), lost: pick(x.lost), unmerged: pick(x.unmerged), exp: pick(x.exp), by: pick(x.by), from: pick(x.from) }])) };
+  }
+  const STALL = live && n > 1 && Date.now() / 1000 - ts[n - 1] > 2.5 * MED;
+  R.stalled = STALL;
   const rd = reader(R);
   const LAST = n - 1;
   const short = D.name.replace(/^central-(aggregator-)?/, '');
   const base = `/runs/${D.id}/`;
 
+  /* ---------- the corpus: one bar of all its blocks, and the counts beside it ---------- */
+  const CS = [['com', 'Committed'], ['pend', 'Pending'], ['leased', 'Leased'], ['unas', 'Unassigned'], ['quar', 'Quarantined']];
+  const CROWS = [['cm', 'Blocks committed, of granted'], ['ch', 'Blocks in hand'], ['cl', 'Blocks lost · blocks unmerged · leases expired'], ['cs', 'Blocks taken over from others · by others']];
+  const CNOTE = 'Committed blocks are merged into the model. Pending blocks are trained and wait for the merge. Leased blocks are held by a site. Unassigned blocks are free. Quarantined blocks were taken back several times without a merge and are set aside.';
+  const CSITE = 'Per site: lost is the number of blocks taken back when leases ran out, unmerged is the number of blocks trained and then returned because the update was not merged, and expired is the number of leases that ran out. Taken over is the blocks this site took over from other sites, then the blocks other sites took over from it.';
+  const cslot = (r, cls = '') => `<span class="v${cls}${r.why ? ' none' : ''}">${r.why ? DASH : r.value}</span> <span class="u${r.why && r.quiet ? ' vh' : ''}">${r.why || r.unit || ''}</span>`;
+  function corpusParts() {
+    const c = R.corpus, all = Object.fromEntries(rd.corpusReadings(LAST).map((r) => [r.key, r])), share = rd.corpusShare(LAST);
+    const bar = `<div class="cbar${share ? '' : ' none'}" data-cbar role="img" aria-label="The blocks of the corpus by state, for the round the gauge is on. The counts follow as text.">${CS.map(([k]) => `<span class="cs ${k}" data-cseg="${k}" style="flex-grow:${share ? share[k] : 0}"></span>`.replace('class="cs', share && share[k] ? 'class="has cs' : 'class="cs')).join('')}</div>`;
+    const key = `<ul class="ckey small">${CS.map(([k, name]) => `<li data-k="c:${k}"><span class="sw ${k}" aria-hidden="true"></span>${name} ${cslot(all[`c:${k}`])}</li>`).join('')}${c.blocks ? `<li class="muted">of ${grp(c.blocks)} blocks</li>` : ''}<li class="muted cat" data-k="c:at">corpus log of ${cslot(all['c:at'])}${c.now ? ` <span class="cago" data-cago="${c.newest}" data-step="${c.step}">· ${dur(Math.max(0, Date.now() / 1000 - c.newest))} ago</span>` : ''}</li></ul>`;
+    const size = c.blocks && c.bsize && c.seq ? `A block is ${grp(c.bsize)} sequences of ${grp(c.seq)} tokens. One pass is all ${grp(c.blocks)} blocks, ${((c.blocks * c.bsize * c.seq) / 1e9).toFixed(2)} B tokens.` : '';
+    return { c, all, bar, key, size };
+  }
+
   /* ---------- geometry (viewBox 1000 wide; heights 200 and 100) ---------- */
   const X = (t) => ((t - R.t0) / (R.t1 - R.t0)) * 1000;
+  /* The charts are drawn twice: on time, and on tokens trained. AX says which one the drawing code is on. */
+  let AX = 'time';
+  const K0 = rd.k0, KT = rd.tokOk ? R.cum[LAST] - K0 : 1;
+  const XK = (v) => ((v - K0) / KT) * 1000;
+  const XP = (i) => (AX === 'tok' ? XK(R.cum[i]) : X(ts[i]));
+  const SEGS = () => (AX === 'tok' ? [[0, LAST]] : segs);
   const segs = [];
   for (let i = 0, a = 0; i < n; i++) if (i === LAST || ts[i + 1] - ts[i] > BREAK) { segs.push([a, i]); a = i + 1; }
   const total = (i) => SITES.reduce((a, s) => a + (R.tok[s.id][i] || 0), 0);
@@ -70,9 +109,9 @@ function makeRun(D, raw) {
   /** A hairline at every tenth round, so a steady stream still shows its rounds. */
   function tenths() {
     let s = '';
-    for (const [a, b] of segs) for (let i = a; i < b; i++) {
+    for (const [a, b] of SEGS()) for (let i = a; i < b; i++) {
       if ((i + 1) % 10) continue;
-      const x = f1(X(ts[i])), ys = SITES.filter((q) => R.tok[q.id][i] != null).map((q) => stacks[i][q.id]);
+      const x = f1(XP(i)), ys = SITES.filter((q) => R.tok[q.id][i] != null).map((q) => stacks[i][q.id]);
       if (ys.length) s += `<path class="tenth" d="M${x} ${f1(Math.min(...ys.map((y) => y[0])))}L${x} ${f1(Math.max(...ys.map((y) => y[1])))}"/>`;
     }
     return s;
@@ -92,7 +131,7 @@ function makeRun(D, raw) {
     return out;
   }
   const stacks = Array.from({ length: n }, (_, i) => stack(i));
-  const span = (i, a) => [X(i === a ? ts[i] - MED : ts[i - 1]), X(ts[i])];
+  const span = (i, a) => (AX === 'tok' ? [XK(i === 0 ? K0 : R.cum[i - 1]), XK(R.cum[i])] : [X(i === a ? ts[i] - MED : ts[i - 1]), X(ts[i])]);
   function runs(id, a, b, which) {
     const r = [];
     for (let i = a; i <= b; i++) {
@@ -125,7 +164,7 @@ function makeRun(D, raw) {
   /** One filled shape per site and stretch. On a site page every other site is drawn as a ghost. */
   function bands(focus) {
     let s = '';
-    for (const [a, b] of segs) for (const site of SITES) {
+    for (const [a, b] of SEGS()) for (const site of SITES) {
       let any = false; for (let i = a; i <= b; i++) if (R.tok[site.id][i] != null) any = true;
       if (!any) continue;
       s += `<path class="band ${site.hue}${focus && focus !== site.id ? ' off' : ''}" d="M${fwd(runs(site.id, a, b, 0))}L${back(runs(site.id, a, b, 1))}Z"/>`;
@@ -139,7 +178,7 @@ function makeRun(D, raw) {
     for (const site of SITES) {
       if (R.tok[site.id][LAST] == null) continue;
       let from = LAST; while (from > 0 && R.tok[site.id][from - 1] != null) from--;
-      for (const [a, b] of segs) {
+      for (const [a, b] of SEGS()) {
         const lo = Math.max(a, from); if (lo > b) continue;
         const p = [];
         for (let i = lo; i <= b; i++) {
@@ -153,8 +192,22 @@ function makeRun(D, raw) {
   }
   const gaps = segs.slice(1).map(([b], k) => { const a = segs[k][1]; return { a, x0: X(ts[a]), x1: X(ts[b] - MED), t0: ts[a], t1: ts[b] - MED, s: ts[b] - ts[a] }; });
   /* a stretch long enough to stop on: the gauge reads "no round" inside it */
+  /* every stretch, long or short: the gauge label names the one it stands at on the token axis */
+  R.stops = gaps.map(({ a, s }) => ({ a, s: Math.round(s) }));
   R.gaps = gaps.filter((g) => g.s >= Math.max(1200, 5 * MED)).map(({ a, t0, t1, s }) => ({ a, t0, t1, s }));
-  const dry = () => gaps.map((g) => `<path class="dry" d="M${f1(g.x0)} 100L${f1(g.x1)} 100"/>`).join('');
+  const dryTime = () => gaps.map((g) => `<path class="dry" d="M${f1(g.x0)} 100L${f1(g.x1)} 100"/>`).join('');
+  /* On the token axis a stretch without rounds has no width. A dotted line crosses every chart where one was,
+     and a long one carries its length in words, as it does on the time axis. */
+  const gapLines = (h = 100) => (AX === 'tok' ? gaps.map((g) => `<path class="dry was" d="M${f1(XK(R.cum[g.a]))} 0L${f1(XK(R.cum[g.a]))} ${h}"/>`).join('') : '');
+  const dry = () => (AX === 'tok' ? gapLines(200) : dryTime());
+  /* every stretch says how long it was, in a row of its own above the band. Where two labels would touch, the longer stretch keeps
+     its label; the page shows the other one while the gauge stands at its line. */
+  const tokLabels = () => {
+    const lab = gaps.map((g) => { const x = XK(R.cum[g.a]) / 10, text = dur(g.s), w = text.length * CHARW + 1.6, side = x < w / 2 ? 'l' : x > 100 - w / 2 ? 'r' : ''; return { g, x, text, w, side, from: side === 'l' ? x : side === 'r' ? x - w : x - w / 2 }; });
+    const kept = [];
+    for (const l of [...lab].sort((p, q) => q.g.s - p.g.s)) { l.hid = kept.some((k) => l.from < k.from + k.w + 0.6 && l.from + l.w > k.from - 0.6); if (!l.hid) kept.push(l); }
+    return lab.map((l) => `<span class="drylab was small${l.side ? ` ${l.side}` : ''}${l.hid ? ' hid' : ''}" data-a="${l.g.a}" data-s="${Math.round(l.g.s)}" style="left:${f1(l.x)}%">${l.text}</span>`).join('');
+  };
   const dryLabels = () => gaps.filter((g) => g.x1 - g.x0 >= 70 && g.s >= Math.max(1200, 5 * MED))
     .map((g) => `<span class="drylab small${g.x1 - g.x0 < 220 ? ' tight' : ''}${g.x1 - g.x0 < 240 ? ' thin' : ''}" style="left:${f1((g.x0 + g.x1) / 20)}%"><span class="long">No round logged for </span>${dur(g.s)}</span>`).join('');
 
@@ -163,11 +216,11 @@ function makeRun(D, raw) {
   const hasEval = R.evl.some((v) => v != null);
   const LMAX = Math.max(...losses), LMIN = Math.min(...losses) * 0.97;
   const LY = (v) => (Math.log(LMAX / v) / Math.log(LMAX / LMIN)) * 100;
-  const lossLine = (arr, cls) => segs.map(([a, b]) => { const q = []; for (let i = a; i <= b; i++) if (arr[i] != null) q.push([X(ts[i]), LY(arr[i])]); return q.length > 1 ? `<path${cls ? ` class="${cls}"` : ''} d="M${pts(q)}"/>` : q.length && !cls ? `<path class="pt" d="M${pts(q)}h0"/>` : ''; }).join('');
+  const lossLine = (arr, cls) => SEGS().map(([a, b]) => { const q = []; for (let i = a; i <= b; i++) if (arr[i] != null) q.push([XP(i), LY(arr[i])]); return q.length > 1 ? `<path${cls ? ` class="${cls}"` : ''} d="M${pts(q)}"/>` : q.length && !cls ? `<path class="pt" d="M${pts(q)}h0"/>` : ''; }).join('');
   const lossPaths = () => (hasEval ? lossLine(R.evl, 'ev') : '') + lossLine(R.loss, '');
   let lossGrid = [3, 4, 5, 7, 10].filter((v) => v > LMIN * 1.03 && v <= LMAX);
   if (lossGrid.length < 2) lossGrid = Array.from({ length: 30 }, (_, k) => 2 + k * 0.5).filter((v) => v > LMIN * 1.02 && v <= LMAX).slice(0, 4);
-  const pulls = () => { let s = ''; for (let i = 1; i < n; i++) if (R.step[i] != null && R.step[i - 1] != null && R.step[i] < R.step[i - 1]) s += `<span class="pull" style="left:${f1(X(ts[i]) / 10)}%"><span class="small">Step went from ${grp(R.step[i - 1])} to ${grp(R.step[i])}</span></span>`; return s; };
+  const pulls = () => { let s = ''; for (let i = 1; i < n; i++) if (R.step[i] != null && R.step[i - 1] != null && R.step[i] < R.step[i - 1]) s += `<span class="pull" style="left:${f1(XP(i) / 10)}%"><span class="small">Step went from ${grp(R.step[i - 1])} to ${grp(R.step[i])}</span></span>`; return s; };
 
   /** Up to six marks on whole hours of the local clock: midnights carry the date. */
   function ticks() {
@@ -182,6 +235,25 @@ function makeRun(D, raw) {
     return out.filter((k) => k.x > 30 && k.x < 880);
   }
 
+  /** The token axis: marks on round amounts of tokens trained, each with the time that amount was reached, and the total at its end. */
+  function tokAxis(focus) {
+    const T = R.cum[LAST];
+    const st = [5e6, 1e7, 2e7, 2.5e7, 5e7, 1e8, 2e8, 2.5e8, 5e8, 1e9, 2e9, 5e9, 1e10, 2e10, 5e10, 1e11].find((q) => KT / q <= 6) || KT;
+    const out = [], two = (t) => (day(R.t0) === day(R.t1) ? time(t) : `${day(t)}<br>${time(t)}`);
+    for (let v = Math.ceil((K0 + 1) / st) * st; v < T; v += st) {
+      const i = R.cum.findIndex((c) => c >= v);
+      out.push({ x: XK(v), label: `${+(v / 1e9).toFixed(3)} B`, at: day(R.t0) === day(R.t1) ? time(ts[i]) : when(ts[i]), at2: two(ts[i]) });
+    }
+    const endText = `${(T / 1e9).toFixed(2)} B tok trained${focus && SITES.length > 1 ? ', all sites' : ''}`, endAt = 1000 - (endText.length * CHARW + 1.5) * 10;
+    const named = (k) => k.x + (k.label.length * CHARW + 2) * 10 < endAt;
+    const marks = out.filter((k) => k.x > 30 && named(k));
+    const fits = (k, stop) => k.x + ((k.label.length + 9 + k.at.length) * CHARW + 2) * 10 < stop;
+    const lastMark = marks[marks.length - 1], endShort = 1000 - (`${(T / 1e9).toFixed(2)} B tok`.length * CHARW + 1.5) * 10;
+    const trim = !!lastMark && !fits(lastMark, endAt) && fits(lastMark, endShort);
+    const room = (k, i) => fits(k, marks[i + 1] ? marks[i + 1].x : trim ? endShort : endAt);
+    return `<div class="axis small muted" aria-hidden="true">${K0 === 0 ? '<span style="left:0%">0</span>' : ''}${marks.map((k, i) => `<span class="tk${k.x > 600 ? ' late' : ''}${room(k, i) ? '' : ' nolong'}" style="left:${f1(k.x / 10)}%">${k.label}<span class="long"> reached ${k.at}</span><span class="at2">${k.at2}</span></span>`).join('')}<span class="end${trim ? ' nolong' : ''}" style="left:100%">${(T / 1e9).toFixed(2)} B tok<span class="long"> trained${focus && SITES.length > 1 ? ', all sites' : ''}</span><span class="at2">${two(ts[LAST])}</span></span></div>`;
+  }
+
   const first = R.loss.find((v) => v != null), lastLoss = [...R.loss].reverse().find((v) => v != null);
   /** One chart under the river, on the river's time axis. `series` is one line per entry; `step` draws a level per round. */
   function track({ title, unit, series, step = false, fmt = grp, aria, size = '' }) {
@@ -193,25 +265,25 @@ function makeRun(D, raw) {
     /* a level chart names its own levels; any other chart gets round numbers */
     const grid = step && levels.length <= 4 ? levels : [1, 2, 3, 4].map((k) => +(k * unitStep).toPrecision(6)).filter((v) => v <= max * 1.001).slice(-3);
     let paths = '';
-    for (const q of series) for (const [a2, b2] of segs) {
+    for (const q of series) for (const [a2, b2] of SEGS()) {
       let run = [];
       const flush = () => { if (run.length) paths += `<path class="ln${run.length === 1 ? ' pt' : ''}${q.hue ? ` ${q.hue}` : ''}" d="M${pts(run)}${run.length === 1 ? 'h0' : ''}"/>`; run = []; };
       for (let i = a2; i <= b2; i++) {
         const v = q.arr ? q.arr[i] : null;
         if (v == null) { flush(); continue; }
-        if (step) run.push([span(i, a2)[0], Y(v)], [X(ts[i]), Y(v)]); else { if (!run.length && i === a2) run.push([span(i, a2)[0], Y(v)]); run.push([X(ts[i]), Y(v)]); }
+        if (step) run.push([span(i, a2)[0], Y(v)], [XP(i), Y(v)]); else { if (!run.length && i === a2) run.push([span(i, a2)[0], Y(v)]); run.push([XP(i), Y(v)]); }
       }
       flush();
     }
     /* two labels that would touch keep the upper one */
     const named = [...grid].reverse().filter((v, k, a) => k === 0 || a.slice(0, k).every((u) => Math.abs(Y(u) - Y(v)) >= 15));
     return `<div class="loss${size ? ` ${size}` : ''}"><span class="ytitle small muted">${title}</span><div class="plot">
-      <svg viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="${esc(aria)}">${grid.map((v) => `<line class="grid" x1="0" x2="1000" y1="${f1(Y(v))}" y2="${f1(Y(v))}" vector-effect="non-scaling-stroke"/>`).join('')}${paths}</svg>
+      <svg viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="${esc(aria)}">${grid.map((v) => `<line class="grid" x1="0" x2="1000" y1="${f1(Y(v))}" y2="${f1(Y(v))}" vector-effect="non-scaling-stroke"/>`).join('')}${paths}${gapLines()}</svg>
       ${named.map((v) => `<span class="ylab small muted" style="top:${f1(Y(v))}%"><span class="n">${fmt(v)}</span> ${unit}</span>`).join('')}
     </div></div>`;
   }
   const lossTrack = (tall = false) => `<div class="loss${tall === 'mid' ? ' mid' : tall ? ' tall' : ''}"><span class="ytitle small muted">${hasEval ? 'Loss, log scale. Train solid, eval dashed.' : 'Train loss per round, log scale'}</span><div class="plot">
-      <svg viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="${hasEval ? 'Train and eval loss' : 'Train loss'} per round. Train loss went from ${first.toFixed(2)} nat at the first round to ${lastLoss.toFixed(2)} nat at round ${n}.">${lossGrid.map((v) => `<line class="grid" x1="0" x2="1000" y1="${f1(LY(v))}" y2="${f1(LY(v))}" vector-effect="non-scaling-stroke"/>`).join('')}${lossPaths()}</svg>
+      <svg viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="${hasEval ? 'Train and eval loss' : 'Train loss'} per round. Train loss went from ${first.toFixed(2)} nat at the first round to ${lastLoss.toFixed(2)} nat at round ${n}.">${lossGrid.map((v) => `<line class="grid" x1="0" x2="1000" y1="${f1(LY(v))}" y2="${f1(LY(v))}" vector-effect="non-scaling-stroke"/>`).join('')}${lossPaths()}${gapLines()}</svg>
       ${lossGrid.map((v) => `<span class="ylab small muted" style="top:${f1(LY(v))}%"><span class="n">${v}</span> nat</span>`).join('')}
       ${pulls()}
     </div></div>`;
@@ -222,21 +294,35 @@ function makeRun(D, raw) {
     const legend = focus
       ? `<li>${dot(me.hue)}${me.name}</li>${SITES.length > 1 ? '<li><span class="dot" style="background:var(--ghost)" aria-hidden="true"></span>Other sites</li>' : ''}`
       : SITES.length > 1 ? SITES.map((s) => `<li>${dot(s.hue)}${s.name}</li>`).join('') : '';
+    /* `tracks` is a function, so the charts can be drawn once per axis */
+    const tr = typeof tracks === 'function' ? tracks : () => tracks;
+    const TOK = rd.tokOk && typeof tracks === 'function';
+    const layer = (ax) => {
+      AX = ax;
+      const h = `<div class="ax ax-${ax}">
+    <div class="river${strip ? ' strip' : ''}${strip && !view && !focus && SITES.length === 1 ? ' solo' : ''}">
+      <svg viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" aria-label="Tokens per round from each site over the run. ${SITES.map((s) => `${s.name} took part in ${rd.rounds(s.id, LAST)} of ${n} rounds`).join(', ')}.">${bands(focus)}${tenths()}${dry()}${currents()}</svg>
+      ${ax === 'tok' ? tokLabels() : labels ? dryLabels() : ''}
+    </div>
+    ${tr().join('\n    ')}
+    ${ax === 'tok' ? tokAxis(focus) : `<div class="axis small muted" aria-hidden="true">${ticks().map((k, i) => `<span${k.x > 560 || i % 2 ? ' class="late"' : ''} style="left:${f1(k.x / 10)}%">${k.label}</span>`).join('')}<span class="end" style="left:100%"><span class="short">${day(R.t1)}, </span>${time(R.t1)}<span class="long"> ${zone(R.t1)}</span></span></div>`}
+    </div>`;
+      AX = 'time';
+      return h;
+    };
     return `
-<div class="figure" data-panel>
+<div class="figure${TOK ? ' has-tok' : ''}${TOK && gaps.length ? ' has-gaps' : ''}" data-panel>
+  <div class="figtop">
   <ul class="legend small"${legend ? '' : ' aria-hidden="true"'}>${legend}
   </ul>
+  ${TOK ? '<div class="axsw small" role="group" aria-label="Horizontal axis of the charts"><span class="muted">Horizontal axis</span><span class="seg"><button type="button" data-set-axis="time" aria-pressed="true">Time</button><button type="button" data-set-axis="tok" aria-pressed="false">Tokens trained</button></span></div>' : ''}
+  </div>
   <div class="fig" tabindex="0" role="slider" aria-label="Round the page reads" aria-valuemin="1" aria-valuemax="${n}" aria-valuenow="${n}" aria-valuetext="${esc(rd.tag(LAST))}"${focus ? ` data-site="${focus}"` : ''}${view ? ` data-view="${view}"` : ''}>
-    <div class="river${strip ? ' strip' : ''}">
-      <svg viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" aria-label="Tokens per round from each site over the run. ${SITES.map((s) => `${s.name} took part in ${rd.rounds(s.id, LAST)} of ${n} rounds`).join(', ')}.">${bands(focus)}${tenths()}${dry()}${currents()}</svg>
-      ${labels ? dryLabels() : ''}
-    </div>
-    ${tracks.join('\n    ')}
-    <div class="axis small muted" aria-hidden="true">${ticks().map((k, i) => `<span${k.x > 560 || i % 2 ? ' class="late"' : ''} style="left:${f1(k.x / 10)}%">${k.label}</span>`).join('')}<span class="end" style="left:100%"><span class="short">${day(R.t1)}, </span>${time(R.t1)}<span class="long"> ${zone(R.t1)}</span></span></div>
+    ${layer('time')}${TOK ? layer('tok') : ''}
     <div class="gauge" aria-hidden="true" style="left:100%"><span class="tag small" data-r="tag">${esc(rd.tag(LAST))}</span></div>
   </div>
   <div class="capact">
-    <p class="cap small muted"><span class="by-mouse">Move along the ${strip ? 'charts' : 'river'} to read any round, and click to hold one.</span><span class="by-touch">Drag along the ${strip ? 'charts' : 'river'} to read any round.</span> ${cap}</p>
+    <p class="cap small muted"><span class="by-mouse">Move along the ${strip ? 'charts' : 'river'} to read any round, and click to hold one.</span><span class="by-touch">Drag along the ${strip ? 'charts' : 'river'} to read any round.</span> ${TOK ? cap.replace(' A dotted line is a stretch with no round.', '') : cap}${live && !/dashes/.test(cap) ? ' The dashes along a stream mark a site that is training now.' : ''}${TOK && gaps.length ? ` <span class="capx"><span class="only-time">A dotted line is a stretch with no round.</span><span class="only-tok">A dashed line is a stretch with no round. ${gaps.length > 1 ? 'Its length is above it where there is room, and in the gauge label at the rounds beside it.' : 'Its length is above it.'}</span></span>` : ''}</p>
     <div class="steps small"><button class="latest" type="button" data-latest hidden>Back to the ${live ? 'latest' : 'last'} round</button><button class="step" type="button" data-step="-1" aria-label="Earlier round"><span aria-hidden="true">←</span></button><button class="step" type="button" data-step="1" aria-label="Later round" disabled><span aria-hidden="true">→</span></button></div>
   </div>
 </div>`;
@@ -247,7 +333,7 @@ function makeRun(D, raw) {
   const word = (STATE[D.state] || D.state).toLowerCase();
   /** First line of a run page: is this live, and which run is it. */
   function status(home) {
-    if (live) return `<span class="runstate">${sglyph('running')}<span>Live run ${esc(short)}.</span> <span data-ago>Last round ${when(R.t1)} ${zone(R.t1)}.</span></span>`;
+    if (live) return `<span class="runstate">${sglyph('running')}<span data-stall="Live run ${esc(short)}, waiting for a round." data-going="Live run ${esc(short)}.">Live run ${esc(short)}${STALL ? ', waiting for a round' : ''}.</span> <span data-ago>Last round ${when(R.t1)} ${zone(R.t1)}.</span></span>`;
     return `<span class="runstate">${sglyph(D.state)}<span>${home ? `No run is live. This is the most recent one, ${esc(short)}, which W&amp;B marks ${word}.` : `Run ${esc(short)}, ${word}. Not live.`}</span></span>`;
   }
 
@@ -267,6 +353,25 @@ function makeRun(D, raw) {
   const stampLine = (home = false) => `<p class="stamp small muted">${status(home)}<span data-r="stamp">${rd.stamp(LAST)}</span>${feedLine()}</p>`;
   const BAND = 'The band on top is tokens per round, by site.';
 
+  function corpusSection() {
+    if (!R.corpus) return `<section class="sec wrap corpus-off" aria-labelledby="corpus"><h2 class="small" id="corpus">Corpus</h2><p class="small muted">${DASH} No corpus run was logged for this run.</p></section>`;
+    const { all, bar, key, size } = corpusParts();
+    const td = (r) => `<td data-k="${r.key}">${cslot(r)}</td>`;
+    return `<section class="sec wrap" aria-labelledby="corpus">
+  <div class="sechead"><h2 class="h2 display" id="corpus">Corpus</h2><p class="small muted">Where the corpus server had its blocks at the round the gauge is on. ${size}</p></div>
+  <div class="corpus" data-panel>
+    ${bar.replace('class="cbar', 'class="cbar big')}
+    ${key}
+    <dl class="readings three">${['c:pass', 'c:pp', 'c:rp'].map((k) => reading(all[k])).join('')}</dl>
+    <table class="ctab">
+      <caption class="vh">Corpus blocks of every site, for the round the gauge is on</caption>
+      <thead><tr><th scope="col" class="small muted">Blocks by site</th>${SITES.map((q) => `<th scope="col">${dot(q.hue)}${q.name}</th>`).join('')}</tr></thead>
+      <tbody>${CROWS.filter(([k]) => k !== 'cs' || SITES.length > 1).map(([k, label]) => `<tr><th scope="row">${label}</th>${SITES.map((q) => td(all[`${k}:${q.id}`])).join('')}</tr>`).join('')}</tbody>
+    </table>
+  </div>
+  <p class="small muted note">${CNOTE} ${SITES.length > 1 ? CSITE : CSITE.slice(0, CSITE.indexOf(' Taken over'))}</p>
+</section>`;
+  }
   function overview(home) {
     const one = SITES.length === 1;
     return `
@@ -277,8 +382,9 @@ function makeRun(D, raw) {
     <h1 class="h1 display" data-r="sentence">${rd.sentence(LAST)}</h1>
     <dl class="readings">${rd.readings(LAST).map(reading).join('')}</dl>
   </div>
-  ${figure({ strip: one, labels: true, tracks: [lossTrack(one || 'mid')], cap: `${one ? 'The band on top is tokens per round.' : 'Width is tokens per round.'} A fine line marks every tenth round. A dotted line is a stretch with no round.${live ? ' White dashes run through the streams that are training now.' : ''}` })}
+  ${figure({ strip: one, labels: true, tracks: () => [lossTrack(one || 'mid')], cap: `${one ? 'The band on top is tokens per round.' : 'Thickness is tokens per round.'} A fine line marks every tenth round. A dotted line is a stretch with no round.${live ? ' White dashes run through the streams that are training now.' : ''}` })}
 </section>
+${corpusSection()}
 <section class="sec wrap" aria-labelledby="sites">
   <div class="sechead"><h2 class="h2 display" id="sites">${one ? 'Site' : 'Sites'}</h2><p class="small muted">${one ? 'The row follows' : 'Each row follows'} the round the gauge is on.</p></div>
   <ul class="rows" data-panel>${SITES.map(siteRow).join('')}</ul>
@@ -301,8 +407,8 @@ ${next('training/', 'Loss, batch size and learning rate', 'Training')}`;
     <p class="lede" data-r="lede">${v.line}</p></div>
     <dl class="readings">${all.slice(0, 4).map(reading).join('')}</dl>
   </div>
-  ${figure({ focus: s.id, tracks: power ? [track({ title: `Power of one ${s.name} GPU per round`, unit: 'W', series: [{ hue: s.hue, arr: R.hw[s.id].watts }], aria: `Power of one ${s.name} GPU per round, in watts.` })] : [],
-    cap: 'Width is tokens per round. Drift ratio is the size of this site\'s weight change in a round, relative to the weights it started from.' })}
+  ${figure({ focus: s.id, tracks: () => power ? [track({ title: `Power of one ${s.name} GPU per round`, unit: 'W', series: [{ hue: s.hue, arr: R.hw[s.id].watts }], aria: `Power of one ${s.name} GPU per round, in watts.` })] : [],
+    cap: 'Thickness is tokens per round. Drift ratio is the size of this site\'s weight change in a round, relative to the weights it started from.' })}
 </section>${hw ? `
 <section class="sec wrap" aria-labelledby="hardware">
   <div class="sechead"><h2 class="h2 display" id="hardware">Hardware</h2><p class="small muted">As ${s.name} reported it with the round the gauge is on.</p></div>
@@ -325,7 +431,7 @@ ${next('training/', 'Loss, batch size and learning rate', 'Training')}`;
     <h1 class="h1 display" data-r="sentence">${rd.batchSentence(LAST)}</h1>
     <dl class="readings">${rd.trainingReadings(LAST).map(reading).join('')}</dl>
   </div>
-  ${figure({ view: '@training', strip: true, tracks: [
+  ${figure({ view: '@training', strip: true, tracks: () => [
     lossTrack('mid'),
     moves ? track({ title: 'Global batch size per round', unit: 'seq', series: [{ arr: R.gbs }], step: true, aria: `Global batch size per round. It took ${sizes.length} different values, from ${grp(Math.min(...sizes))} to ${grp(Math.max(...sizes))} sequences.` }) : '',
     track({ title: 'Learning rate per round', unit: '× 10⁻⁴', fmt: lrx, series: [{ arr: R.lr }], aria: `Learning rate per round, with a peak of ${lrx(peak)} times ten to the minus four.` }),
@@ -346,7 +452,7 @@ ${next('hardware/', 'Tokens a second and TFLOP/s, site by site', 'Hardware')}`;
   <div class="hero sub solo" data-panel>
     <h1 class="h1 display" data-r="sentence">${rd.speedSentence(LAST)}</h1>
   </div>
-  ${figure({ view: '@hardware', strip: true, tracks: [
+  ${figure({ view: '@hardware', strip: true, tracks: () => [
     track({ size: 'mid', title: `Throughput per ${SITES.length === 1 ? 'round' : 'site'}`, unit: 'tok/s', series: SITES.map((q) => ({ hue: q.hue, arr: R.hw[q.id].tps })), aria: `Throughput per round for ${SITES.map((q) => q.name).join(', ')}, in tokens a second.` }),
   ], cap: BAND })}
 </section>
@@ -370,7 +476,7 @@ ${next('/runs/', 'Every run in the project', 'Runs')}`;
 <section class="sec wrap" aria-labelledby="settings">
   <div class="sechead"><h2 class="h2 display" id="settings">Settings of this run</h2><p class="small muted">From the aggregator's own settings and what it logged. They do not change during a run.</p></div>
   <dl class="facts">${fact('Steps per round', steps.length ? (steps.length === 1 ? grp(steps[0]) : `${grp(steps[0])} to ${grp(steps[steps.length - 1])}`) : null, 'steps')}${fact('Rounds the sites\' schedule allows', PLAN ? grp(PLAN) : null, 'rounds')}${fact('Round limit of the aggregator', LIMIT ? grp(LIMIT) : null, 'rounds')}${fact('Aggregator learning rate', c.server_learning_rate)}${fact('Aggregator momentum', c.server_momentum)}${fact('Sites needed for a round', c.min_clients)}${fact('Round timeout', num(c.round_timeout), 's')}${fact('Link to the sites', listed([c.protocol, c.transport && `weights by ${c.transport}`]))}${fact('Config file', c.config)}</dl>
-  ${name ? `<p class="small muted note">Every run in this project trains the same model, ${esc(name)}${flavour ? ` in its ${esc(flavour)} flavour` : ''}. <a href="/runs/#model">The model and its optimizer are with the list of runs.</a></p>` : ''}
+  ${name ? `<p class="small muted note">Every run in this project trains the same model, ${esc(name)}${flavour ? ` in its ${esc(flavour)} flavour` : ''}. <a href="/runs/#model-${esc(D.project)}">The model and its optimizer are with the list of runs.</a></p>` : ''}
 </section>`;
   }
 
@@ -384,7 +490,7 @@ ${next('/runs/', 'Every run in the project', 'Runs')}`;
       <span class="small sitesof">${SITES.map((s) => `<span>${dot(s.hue)}${s.name}</span>`).join('')}</span></span>
     <span class="strip">${thumb()}</span>
     <span class="val"><span class="v display">${lastLoss.toFixed(3)}</span> <span class="u">nat<span class="only-phone"> train loss at the end</span></span></span>
-    <span class="st">${sglyph(D.state)}<span>${STATE[D.state] || esc(D.state)}</span></span>
+    <span class="st${STALL ? ' waiting' : ''}"${live ? ` data-stallrow data-last="${ts[LAST]}" data-med="${MED}"` : ''}>${sglyph(D.state)}<span>${STALL ? 'Live, waiting' : STATE[D.state] || esc(D.state)}</span></span>
     <span class="ar" aria-hidden="true">→</span></a></li>`;
   }
 
@@ -394,51 +500,83 @@ ${next('/runs/', 'Every run in the project', 'Runs')}`;
     hw: each(R.hw, (h) => ({ tps: round(h.tps, 0), mfu: round(h.mfu, 1), mem: round(h.mem, 1), watts: round(h.watts, 0), tfl: round(h.tfl, 1), ranks: h.ranks })),
     lr: round(R.lr, 8) })};`;
 
-  return { id: D.id, name: D.name, short, state: D.state, live, base, n, sites: SITES, t0: ts[0], t1: ts[LAST], med: MED, segs: segs.length,
+  return { id: D.id, project: D.project, name: D.name, short, state: D.state, live, stalled: STALL, base, n, sites: SITES, t0: ts[0], t1: ts[LAST], med: MED, segs: segs.length,
     hash: sha(raw + D.state), overview, sitePage, training, hardware, row, runjs };
 }
 
 /* ====================== all runs ====================== */
+/* The corpus server logs its own W&B run, one row a minute. It belongs to the training run that carries the same name after its prefix. */
+/* a rough width of one small character, in percent of a chart: enough to keep two labels off each other */
+const CHARW = 0.52;
+const CORPORA = fs.existsSync(path.join(DATA, 'corpus')) ? fs.readdirSync(path.join(DATA, 'corpus')).filter((f) => f.endsWith('.json')).map((f) => json(path.join(DATA, 'corpus', f), null)).filter((c) => c && c.ts && c.ts.length) : [];
+const corpusOf = (D) => CORPORA.find((c) => (c.project || D.project) === D.project && c.name.replace(/^darl-corpus-progress-/, '') === D.name.replace(/^central-(aggregator-)?/, '')) || null;
 const LOADED = INDEX.runs.filter((r) => !r.skip).map((r) => {
   const raw = fs.readFileSync(path.join(DATA, 'runs', `${r.id}.json`), 'utf8');
-  return { raw, D: { ...JSON.parse(raw), state: r.state } };
+  return { raw, D: { ...JSON.parse(raw), state: r.state, project: projectOf[r.id] } };
 });
 const RUNS = LOADED.map(({ D, raw }) => makeRun(D, raw)).sort((a, b) => b.t1 - a.t1);
-if (!RUNS.length) { console.error('W&B holds no aggregator run with rounds.'); process.exit(1); }
 const LIVE = RUNS.filter((r) => r.live);
-const CURRENT = LIVE[0] || RUNS[0];
-const skipped = (why) => INDEX.runs.filter((r) => r.skip === why).length;
-const LIST_HASH = sha(RUNS.map((r) => r.hash).join(''));
+const CURRENT = LIVE[0] || RUNS[0] || null;
+/* a run W&B reports as running that has not logged two rounds yet: it has no page, but the site says it is there */
+const WAITING = INDEX.runs.filter((r) => r.skip === 'no rounds' && r.state === 'running');
+const WAIT_HASH = sha(WAITING.map((r) => r.id).join(','));
+const shortOf = (name) => name.replace(/^central-(aggregator-)?/, '');
+const startOf = (r) => { const t = Date.parse(/Z|[+-]\d\d:?\d\d$/.test(r.created) ? r.created : `${r.created}Z`) / 1000; return Number.isFinite(t) ? `started ${when(t)} ${zone(t)}` : 'has no start time in W&amp;B'; };
+const sourceOf = (run) => (run ? `project ${esc(run.project)}` : PROJECTS.length > 1 ? `projects ${PROJECTS.map(esc).join(' and ')}` : `project ${esc(PROJECTS[0])}`);
+/** Shown on the overview while a live run has nothing to draw yet. */
+const waitNote = () => (WAITING.length ? `<section class="wrap waitnote" aria-label="Live runs without a round"><p class="small">${WAITING.map((r) => `Run ${esc(shortOf(r.name))} in ${esc(projectOf[r.id])} is live and has not logged a round yet. It ${startOf(r)}.`).join(' ')}${CURRENT ? ' Below is the most recent run that has rounds.' : ''}</p></section>` : '');
+const LIST_HASH = sha(RUNS.map((r) => r.hash).join('') + WAIT_HASH);
 const count = (k, one, many = `${one}s`) => `${k} ${k === 1 ? one : many}`;
 
-/** What every run in the project trains. Shown once, with the list of runs. */
-function modelSection() {
+/** What every run of one project trains. Shown once per project, with its runs. */
+function modelSection(p) {
+  const W = workersOf(p), same = sameIn(p);
   const name = same('model.name'), b1 = same('optimizer.beta1'), b2 = same('optimizer.beta2'), wd = same('optimizer.weight_decay'), clip = same('training.max_norm');
-  if (!WORKERS.length || !name) return '';
+  if (!W.length || !name) return '';
   return `
-<section class="sec wrap" aria-labelledby="model">
-  <div class="sechead"><h2 class="h2 display" id="model">The model</h2><p class="small muted">From the worker runs, which log each site's own steps. All ${WORKERS.length} in the project agree on these.</p></div>
+<section class="sec wrap" aria-labelledby="model-${esc(p)}">
+  <div class="sechead"><h2 class="h2 display" id="model-${esc(p)}">The model${PROJECTS.length > 1 ? ` of ${esc(p)}` : ''}</h2><p class="small muted">From the worker runs, which log each site's own steps. ${W.length === 1 ? 'The one worker run of the project sets these.' : `All ${W.length} in the project agree on these.`}</p></div>
   <dl class="facts">${fact('Model', listed([name, same('model.flavor') && `${same('model.flavor')} flavour`]))}${fact('Tokenizer', same('model.hf_assets_path'))}${fact('Sequence length', num(same('training.seq_len')), 'tok')}${fact('Dataset', same('training.dataset_path'))}${fact('Training precision', same('training.dtype'))}${fact('Optimizer', same('optimizer.name') ? listed([same('optimizer.name'), b1 != null && b2 != null && `betas ${b1} and ${b2}`, wd != null && `weight decay ${wd}`, clip != null && `gradient clip ${clip}`]) : null)}${fact('Learning-rate schedule', same('lr_scheduler.decay_type'))}${fact('Steps planned per site', num(same('training.steps')), 'steps')}</dl>
 </section>`;
 }
 
 function runsPage() {
-  const none = [];
-  if (skipped('worker')) none.push(`${count(skipped('worker'), 'worker run')} that hold one site's own training steps`);
-  if (skipped('no rounds')) none.push(`${count(skipped('no rounds'), 'aggregator run')} that logged no round`);
-  if (skipped('backfilled')) none.push(`${count(skipped('backfilled'), 'run')} written afterwards without round times`);
+  const skippedIn = (p, why) => INDEX.runs.filter((r) => projectOf[r.id] === p && r.skip === why && !WAITING.includes(r)).length;
+  const group = (p) => {
+    const mine = RUNS.filter((r) => r.project === p), live = mine.filter((r) => r.live), wait = WAITING.filter((r) => projectOf[r.id] === p);
+    const none = [];
+    if (skippedIn(p, 'corpus')) none.push(`${count(skippedIn(p, 'corpus'), 'corpus progress run')} shown on the page of ${skippedIn(p, 'corpus') === 1 ? 'its' : 'their'} training run`);
+    if (skippedIn(p, 'worker')) none.push(`${count(skippedIn(p, 'worker'), 'worker run')} that ${skippedIn(p, 'worker') === 1 ? 'holds' : 'hold'} one site's own training steps`);
+    if (skippedIn(p, 'no rounds')) none.push(`${count(skippedIn(p, 'no rounds'), 'aggregator run')} that logged no round`);
+    if (skippedIn(p, 'backfilled')) none.push(`${count(skippedIn(p, 'backfilled'), 'run')} written afterwards without round times`);
+    const say = [mine.length ? `${count(mine.length, 'run')} with rounds` : 'No run with rounds yet', live.length ? `${live.length === 1 ? 'one' : live.length} live` : '',
+      wait.length ? `${wait.length === 1 ? 'one live run' : `${wait.length} live runs`} without a round yet` : ''].filter(Boolean).join(', ');
+    return `
+<section class="wrap runlist" aria-labelledby="p-${esc(p)}">
+  <div class="sechead"><h2 class="h2 display" id="p-${esc(p)}">${esc(p)}</h2><p class="small muted">${say}.</p></div>
+  ${wait.length ? `<ul class="waitlist">${wait.map((r) => `<li><span class="nm display">${esc(shortOf(r.name))}</span><span class="small muted">No round logged yet. It ${startOf(r)}.</span><span class="st">${sglyph('running')}<span>Live</span></span></li>`).join('')}</ul>` : ''}
+  ${mine.length ? `<p class="rhead small muted" aria-hidden="true"><span>Run</span><span>Tokens per round, by site. Each strip spans its own run, over time.</span><span>Train loss at the end</span><span>State</span><span></span></p>
+  <ul class="rows">${mine.map((r) => r.row()).join('')}</ul>` : ''}
+  ${none.length ? `<p class="small muted note">Not listed: ${none.join(', ')}.</p>` : ''}
+</section>
+${modelSection(p)}`;
+  };
   return `
 <section class="state wrap">
-  <p class="stamp small muted"><span>W&amp;B project ${esc(INDEX.project)}.</span>${feedLine()}</p>
-  <h1 class="h1 display runs-h">${count(RUNS.length, 'run')}, ${LIVE.length ? `${LIVE.length === 1 ? 'one' : LIVE.length} live` : 'none live'}.</h1>
+  <p class="stamp small muted"><span>W&amp;B ${sourceOf(null)}.</span>${feedLine()}</p>
+  <h1 class="h1 display runs-h">${count(RUNS.length, 'run')}${PROJECTS.length > 1 ? ` in ${PROJECTS.length} projects` : ''}, ${LIVE.length ? `${LIVE.length === 1 ? 'one' : LIVE.length} live` : 'none live'}.</h1>
+  <p class="small muted note">${WAITING.length ? `<span style="color:var(--ink)">${WAITING.length === 1 ? 'One more run is' : `${WAITING.length} more runs are`} live and ${WAITING.length === 1 ? 'has' : 'have'} not logged a round yet.</span> ` : ''}Each strip has its own scales: it runs from that run's first round to its last, and its widest round sets the width. The line under a run's name holds the settings that differ between runs.</p>
 </section>
-<section class="wrap runlist" aria-label="Runs, newest first">
-  <p class="rhead small muted" aria-hidden="true"><span>Run</span><span>Tokens per round, by site. Each strip spans its own run.</span><span>Train loss at the end</span><span>State</span><span></span></p>
-  <ul class="rows">${RUNS.map((r) => r.row()).join('')}</ul>
-  <p class="small muted note">Each strip has its own scales: it runs from that run's first round to its last, and its widest round sets the width.${none.length ? ` Not listed: ${none.join(', ')}.` : ''} The line under a run's name holds the settings that differ between runs.</p>
-</section>
-${modelSection()}`;
+${PROJECTS.map(group).join('')}`;
 }
+
+/** The overview when no run of any project has rounds to draw. */
+const emptyHome = () => `
+<section class="state wrap">
+  <p class="stamp small muted"><span>W&amp;B ${sourceOf(null)}.</span>${feedLine()}</p>
+  <h1 class="h1 display runs-h">No run has logged a round yet.</h1>
+</section>
+${waitNote()}`;
 
 const lost = () => `
 <section class="wrap lost">
@@ -451,16 +589,16 @@ const lost = () => `
 
 function footer(run, home) {
   const which = run ? ` This run is ${esc(run.name)}, id ${esc(run.id)}.` : '';
-  const left = '<div><h2>Left out</h2><p class="muted">Corpus progress and queue waits: the services that hold them cannot be reached from this machine. A value W&amp;B does not hold is shown as a dash with the reason.</p></div>';
+  const left = '<div><h2>Left out</h2><p class="muted">Queue waits: the service that holds them cannot be reached from this machine. A value W&amp;B does not hold is shown as a dash with the reason.</p></div>';
   if (!home) return `
 <footer class="foot small">
-  <div><h2>Source</h2><p class="muted">Weights &amp; Biases project ${esc(INDEX.project)}.${which}</p></div>
+  <div><h2>Source</h2><p class="muted">Weights &amp; Biases ${sourceOf(run)}.${which}</p></div>
   <div><h2>Feed</h2><p class="muted">Read from W&amp;B once a minute. Loss is in nats, the natural-log unit of cross-entropy.</p></div>
   ${left}
 </footer>`;
   return `
 <footer class="foot small">
-  <div><h2>Source</h2><p class="muted">ProjectWorldWide trains one language model across several supercomputers. Data: Weights &amp; Biases project ${esc(INDEX.project)}. A run here is one central aggregator, the job that merges the sites' weights after every round.${which}</p></div>
+  <div><h2>Source</h2><p class="muted">ProjectWorldWide trains one language model across several supercomputers. Data: Weights &amp; Biases ${sourceOf(run)}. A run here is one central aggregator, the job that merges the sites' weights after every round.${which}</p></div>
   <div><h2>Feed</h2><p class="muted">A poller on this machine reads W&amp;B once a minute and rebuilds a page when a round arrives. A run is live while W&amp;B reports it running. W&amp;B marks a run crashed when it stopped reporting without being closed. Loss is in nats, the natural-log unit of cross-entropy.</p></div>
   ${left}
 </footer>`;
@@ -478,7 +616,7 @@ const urls = [];
 
 function shell({ url, title, desc, body, nav, current, name, run = null, kind = 'other', home = false, index = true }) {
   if (index) urls.push(url);
-  const data = `data-kind="${kind}" data-build="${kind === 'runs' ? LIST_HASH : run ? run.hash : ''}" data-current="${CURRENT.id}"${run ? ` data-run="${run.id}"` : ''}${home ? ' data-home="1"' : ''}${run && run.live ? ` data-live="1" data-last="${run.t1}" data-med="${run.med}"` : ''}`;
+  const data = `data-kind="${kind}" data-build="${kind === 'runs' ? LIST_HASH : run ? run.hash : ''}" data-current="${CURRENT ? CURRENT.id : ''}"${home ? ` data-wait="${WAIT_HASH}"` : ''}${run ? ` data-run="${run.id}"` : ''}${home ? ' data-home="1"' : ''}${run && run.live ? ` data-live="1" data-last="${run.t1}" data-med="${run.med}"${run.stalled ? ' data-stalled="1"' : ''}` : ''}`;
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -499,14 +637,14 @@ ${index ? `<link rel="canonical" href="${BASE}${url}">` : '<meta name="robots" c
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" href="/fonts/instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="${v('assets/site.css')}">
-<script>(function(d){d.classList.add('js');setTimeout(function(){if(!window.__pww)d.classList.remove('js','anim','arriving','swept')},3500);try{if(sessionStorage.getItem('pww-quiet')){sessionStorage.removeItem('pww-quiet');d.classList.add('quiet');return}}catch(e){}if(matchMedia('(prefers-reduced-motion: reduce)').matches)return;d.classList.add('anim');var vt='onpagereveal' in window;try{if(sessionStorage.getItem('pww-arrive')){sessionStorage.removeItem('pww-arrive');d.classList.add(vt?'swept':'arriving')}}catch(e){}if(vt)addEventListener('pagereveal',function(e){var done=function(){d.classList.remove('swept')};if(e.viewTransition)e.viewTransition.finished.then(done,done);else done()})})(document.documentElement)</script>
+<script>(function(d){d.classList.add('js');try{if(localStorage.getItem('pww-axis')==='tok')d.dataset.axis='tok'}catch(e){}setTimeout(function(){if(!window.__pww)d.classList.remove('js','anim','arriving','swept')},3500);try{if(sessionStorage.getItem('pww-quiet')){sessionStorage.removeItem('pww-quiet');d.classList.add('quiet');return}}catch(e){}if(matchMedia('(prefers-reduced-motion: reduce)').matches)return;d.classList.add('anim');var vt='onpagereveal' in window;try{if(sessionStorage.getItem('pww-arrive')){sessionStorage.removeItem('pww-arrive');d.classList.add(vt?'swept':'arriving')}}catch(e){}if(vt)addEventListener('pagereveal',function(e){var done=function(){d.classList.remove('swept')};if(e.viewTransition)e.viewTransition.finished.then(done,done);else done()})})(document.documentElement)</script>
 <style>.anim:not(.swept) .river svg{clip-path:inset(0 100% 0 0)}.swept .gauge{visibility:visible!important}.anim .rule,.anim .wbar,.anim .bed{transform:scaleX(0)}.anim .strip svg{clip-path:inset(0 100% 0 0)}.anim .gauge{visibility:hidden}</style>
 <script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', '@type': 'WebSite', name: 'ProjectWorldWide monitor', url: `${BASE}/`, description: 'Training monitor for one language model pre-trained across several supercomputers.' })}</script>
 </head>
 <body ${data}>
 <a class="skip" href="#main">Skip to content</a>
 <header class="top">
-  <a class="brand" href="/">ProjectWorldWide <span>monitor</span></a>
+  <a class="brand" href="/"><span class="n">ProjectWorld</span><span class="w">Wide</span> <span>monitor</span></a>
   <nav class="nav" aria-label="Pages"><ul>${nav.map((l) => `<li><a href="${l.href}"${l.id === current ? ' aria-current="page"' : ''}>${l.hue ? dot(l.hue) : ''}<span class="in">${l.label}</span></a></li>`).join('')}</ul></nav>
 </header>
 <main id="main" tabindex="-1">${body}
@@ -548,15 +686,16 @@ for (const r of RUNS) {
   }
   if (r === CURRENT) {
     page('', shell({ url: '/', current: 'overview', name: 'Overview', nav: plain, run: r, kind: 'run', home: true, title: 'ProjectWorldWide monitor: one model, several supercomputers',
-      desc: `One language model, pre-trained across supercomputers. ${r.live ? 'A run is live' : 'No run is live'}: see which sites trained, the loss, the throughput and every earlier run.`, body: r.overview(true) }));
+      desc: `One language model, pre-trained across supercomputers. ${r.live ? 'A run is live' : 'No run is live'}: see which sites trained, the loss, the throughput and every earlier run.`, body: waitNote() + r.overview(true) }));
   }
 }
+if (!CURRENT) page('', shell({ url: '/', current: 'overview', name: 'Overview', nav: plain, kind: 'runs', home: true, title: 'ProjectWorldWide monitor: one model, several supercomputers', desc: 'One language model, pre-trained across supercomputers. No run has logged a round yet.', body: emptyHome() }));
 page('runs', shell({ url: '/runs/', current: 'runs', name: 'Runs', nav: plain, kind: 'runs', title: 'Runs · ProjectWorldWide monitor',
   desc: `Every aggregator run of ProjectWorldWide that logged a round: ${RUNS.length} runs with their sites, rounds, final loss and state. ${LIVE.length ? 'One is live.' : 'None is live.'}`, body: runsPage() }));
 fs.writeFileSync(path.join(OUT, '404.html'), shell({ url: '/404', current: '', name: 'Not found', nav: plain, title: 'Page not found · ProjectWorldWide monitor', desc: 'No page lives at this address of the ProjectWorldWide monitor. The overview is one step back.', body: lost(), index: false }));
 
 /* what open pages poll: which build each run page is on, and when W&B was last read */
-fs.writeFileSync(path.join(OUT, 'build.json'), JSON.stringify({ current: CURRENT.id, list: LIST_HASH, runs: Object.fromEntries(RUNS.map((r) => [r.id, r.hash])) }));
+fs.writeFileSync(path.join(OUT, 'build.json'), JSON.stringify({ current: CURRENT ? CURRENT.id : null, wait: WAIT_HASH, list: LIST_HASH, runs: Object.fromEntries(RUNS.map((r) => [r.id, r.hash])) }));
 fs.writeFileSync(path.join(OUT, 'feed.json'), JSON.stringify(FEED));
 fs.writeFileSync(path.join(OUT, 'favicon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#f3f4f0"/><rect x="4" y="6" width="17" height="6" fill="#007aff"/><rect x="11" y="13" width="17" height="6" fill="#b97a00"/><rect x="4" y="20" width="24" height="6" fill="#c2187a"/></svg>\n');
 // An internal instrument: keep crawlers out, but still describe the site properly.
@@ -572,4 +711,4 @@ fs.renameSync(OUT, DIST);
 fs.rmSync(PREV, { recursive: true, force: true });
 
 const size = (f) => fs.statSync(path.join(DIST, f)).size;
-console.log(`built dist/: ${RUNS.length} runs, ${urls.length} pages; current ${CURRENT.short} (${CURRENT.live ? 'live' : CURRENT.state}); index ${size('index.html')} B, runs ${size('runs/index.html')} B, site.js ${size('assets/site.js')} B`);
+console.log(`built dist/: ${RUNS.length} runs, ${urls.length} pages; current ${CURRENT ? `${CURRENT.short} (${CURRENT.live ? 'live' : CURRENT.state})` : 'none'}; waiting ${WAITING.length}; index ${size('index.html')} B, runs ${size('runs/index.html')} B, site.js ${size('assets/site.js')} B`);
