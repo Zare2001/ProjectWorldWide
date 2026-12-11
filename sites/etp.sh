@@ -19,6 +19,10 @@ export PWW_PARTITION="${PWW_PARTITION:-tutti}"
 # /data is node-local on ETP and $HOME is quota-limited, so neither can hold the
 # corpus, the checkpoints or the container.
 export PWW_SCRATCH="${PWW_SCRATCH:-/nfs/vast/projects/${USER}/ProjectWorldWide}"
+# The tokenised corpus, tokenizer and validation split are shared from one copy in
+# another project directory rather than duplicated per user. Read-only for everyone
+# else, which is all a training job needs; everything written stays under PWW_SCRATCH.
+export PWW_DATA_DIR="${PWW_DATA_DIR:-/nfs/vast/projects/thomaso/ProjectWorldWide/frontier_data/data}"
 # "outputs", not the "runs" env.sh would derive: the layout scripts/liza/ created.
 export PWW_OUTPUT_DIR="${PWW_OUTPUT_DIR:-${PWW_SCRATCH}/outputs}"
 
@@ -51,11 +55,12 @@ export PWW_ACCELERATOR=cuda
 export PWW_GPU_VISIBLE_VAR=CUDA_VISIBLE_DEVICES
 
 # --- Network ------------------------------------------------------------------
-# Compute nodes reach the central node through an HTTP forward proxy, so ETP uses
-# the blob transport and the HTTP round protocol, as Frontier does. The proxy URL
-# is not known to this repository: set PWW_HTTP_PROXY, or leave it empty to reuse
-# whatever http_proxy the node already has. The job script probes the coordinator
-# before the ranks start and refuses to continue if it cannot be reached.
+# Login and compute nodes reach the central node directly: all three ports answered
+# from the login node and two compute nodes with no proxy set. ETP still uses the
+# blob transport and the HTTP round protocol, because a federation shares one
+# transport and Frontier needs that one. PWW_HTTP_PROXY stays empty unless a node
+# turns out to need a proxy; the job script probes the coordinator before the ranks
+# start and refuses to continue if it cannot be reached.
 export PWW_HTTP_PROXY="${PWW_HTTP_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}"
 export PWW_NO_PROXY="${PWW_NO_PROXY:-localhost,127.0.0.1,::1}"
 

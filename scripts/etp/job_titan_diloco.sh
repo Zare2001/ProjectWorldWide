@@ -15,11 +15,11 @@
 # The header asks for the L40S node (j20n3, 4 x L40S):
 #
 #   mkdir -p logs
-#   DARL_TOKEN=... PWW_HTTP_PROXY=http://<proxy>:<port> sbatch scripts/etp/job_titan_diloco.sh
+#   DARL_TOKEN=... sbatch scripts/etp/job_titan_diloco.sh
 #
 # The GH200 node (j21n14, 1 x GH200) takes the same script with another header:
 #
-#   DARL_TOKEN=... PWW_HTTP_PROXY=... sbatch --constraint=nvidia_grace --gres=none \
+#   DARL_TOKEN=... sbatch --constraint=nvidia_grace --gres=none \
 #       --gpus-per-node=1 --cpus-per-task=16 --mem=128G scripts/etp/job_titan_diloco.sh
 #
 # Both nodes in the same run: give each job a REPLICA (l40s, gh200), or they register
@@ -30,7 +30,7 @@
 #
 # This script itself has NOT run on the machine. Its header, image path and flags are
 # those of scripts/liza/job_titan_diloco_l40s.sh and job_titan_diloco_gh200.sh, which
-# did; what it adds is the etp site file and the proxy, and the proxy is untested.
+# did; what it adds is the etp site file and the shared data directory.
 # Submit a short job first and read its first lines.
 #
 # One task owns the allocation and torchrun forks the ranks inside the container.
@@ -51,7 +51,7 @@ source "${PWW_ROOT}/env.sh"
 NPROC="${NPROC:-${SLURM_GPUS_ON_NODE:-${PWW_GPUS_PER_NODE}}}"
 CENTRAL_IP="${CENTRAL_IP:-145.38.206.143}"
 PWW_DARL_PORT="${PWW_DARL_PORT:-29510}"
-CONFIG="${CONFIG:-${PWW_ROOT}/configs/titan/qwen3_0.6b_c4_diloco_v2.toml}"
+CONFIG="${CONFIG:-${PWW_ROOT}/configs/titan/qwen3_0.6b_c4_diloco_v2_28b.toml}"
 TOKENIZER="${TOKENIZER:-${PWW_DATA_DIR}/tokenizers/tokenizer-128k}"
 SITE_NAME="${SITE_NAME:-etp}"
 REPLICA="${REPLICA:-}"
@@ -69,7 +69,7 @@ if [[ -z "${SHARDS:-}" ]]; then
 fi
 
 # Checkpoints and caches go to shared storage, not into the repository or $HOME.
-export PWW_DUMP="${PWW_DUMP:-${PWW_OUTPUT_DIR}/qwen3-0.6b-c4-diloco-v2${REPLICA:+-${REPLICA}}}"
+export PWW_DUMP="${PWW_DUMP:-${PWW_OUTPUT_DIR}/qwen3-0.6b-c4-diloco-v2-28b-etp${REPLICA:+-${REPLICA}}}"
 export PWW_TRACKER="${PWW_TRACKER:-trackio}"
 export TRACKIO_DIR="${TRACKIO_DIR:-${PWW_SCRATCH}/trackio}"
 export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-${PWW_CACHE_DIR}/torchinductor}"
@@ -96,7 +96,7 @@ if [[ -z "${DARL_TOKEN:-}" ]]; then
     exit 1
 fi
 
-# Outgoing HTTP from a compute node goes through the facility proxy.
+# ETP nodes reach the central node directly; a proxy is used only if one is named.
 PROXY_ARGS=()
 if [[ -n "${PWW_HTTP_PROXY}" ]]; then
     export http_proxy="${PWW_HTTP_PROXY}" https_proxy="${PWW_HTTP_PROXY}"
@@ -105,8 +105,7 @@ if [[ -n "${PWW_HTTP_PROXY}" ]]; then
     PROXY_ARGS=(--darl.use_proxy)
     echo "proxy: http_proxy=${http_proxy} no_proxy=${no_proxy}"
 else
-    echo "WARNING: no PWW_HTTP_PROXY and no http_proxy on $(hostname); trying the" \
-         "central node directly." >&2
+    echo "proxy: none, connecting to the central node directly"
 fi
 
 # Reachability and auth, before the ranks claim the GPUs.
