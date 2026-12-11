@@ -41,7 +41,7 @@ export HTTP_PROXY="${PWW_HTTP_PROXY}" HTTPS_PROXY="${PWW_HTTP_PROXY}"
 export no_proxy="${PWW_NO_PROXY}" NO_PROXY="${PWW_NO_PROXY}"
 
 CENTRAL_IP="${CENTRAL_IP:-145.38.206.143}"
-CONFIG="${CONFIG:-${PWW_ROOT}/configs/titan/qwen3_0.6b_c4_diloco.toml}"
+CONFIG="${CONFIG:-${PWW_ROOT}/configs/titan/qwen3_0.6b_c4_diloco_v2_28b.toml}"
 TOKENIZER="${TOKENIZER:-${PWW_DATA_DIR}/tokenizers/tokenizer-128k}"
 SHARDS="${SHARDS:-${PWW_DATA_DIR}/c4-tokenizer-128k-2048}"
 # Checkpoints go to scratch, not into the repository.
@@ -70,6 +70,13 @@ case "${darl_probe}" in
          exit 1 ;;
 esac
 echo "proxy: http_proxy=${http_proxy} no_proxy=${no_proxy}"
+
+# A chained successor re-registers under the same cluster id; wait (on the host, before
+# any GPU process) until the coordinator no longer sees the predecessor as live.
+CLUSTER_ID="frontier${REPLICA:+-${REPLICA}}"
+python3 "${PWW_ROOT}/scripts/titan/wait_darl_free.py" \
+    --url "http://${CENTRAL_IP}:${PWW_DARL_PORT:-29510}" --cluster "${CLUSTER_ID}" \
+    || { echo "ERROR: cluster id ${CLUSTER_ID} is held by another live job" >&2; exit 1; }
 
 # Forward SIGTERM so the leader rank can release its DARL leases before the kill.
 trap 'echo "SIGTERM -- forwarding to the training step"; kill -TERM ${TRAIN_PID:-0} 2>/dev/null' TERM

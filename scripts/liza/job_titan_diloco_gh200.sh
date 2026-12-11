@@ -7,7 +7,7 @@
 #SBATCH --gpus-per-node=1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=128G
-#SBATCH --time=06:00:00
+#SBATCH --time=04:00:00   # tutti partition limit; longer jobs never start
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.out
 
@@ -26,11 +26,18 @@ export USER="${USER:-$(id -un)}"
 export HOME="${HOME:-$(getent passwd "${USER}" | cut -d: -f6)}"
 PWW_ROOT="${PWW_ROOT:-${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}}"
 SHARED_ROOT="${PWW_SHARED_ROOT:-/nfs/vast/projects/${USER}/ProjectWorldWide}"
+# Liza has no sites/<site>.sh, so env.sh (sourced again inside the container by
+# run_train.sh) falls back to sites/central.sh and its VM scratch path, which is
+# read-only here. Point every derived dir (HF/torch/triton caches, tmp) at VAST.
+export PWW_SCRATCH="${PWW_SCRATCH:-${SHARED_ROOT}}"
+# Group-writable outputs, so either collaborator's link can resume the other's files
+# when SHARED_ROOT is shared through a common group (setgid dirs carry the group).
+umask 002
 PWW_SIF="${PWW_SIF:-${SHARED_ROOT}/containers/pww-titan-gh200-aarch64.sif}"
 
 CENTRAL_IP="${CENTRAL_IP:-145.38.206.143}"
 PWW_DARL_PORT="${PWW_DARL_PORT:-29510}"
-CONFIG="${CONFIG:-${PWW_ROOT}/configs/titan/qwen3_0.6b_c4_diloco_v2.toml}"
+CONFIG="${CONFIG:-${PWW_ROOT}/configs/titan/qwen3_0.6b_c4_diloco_v2_28b.toml}"
 TOKENIZER="${TOKENIZER:-${SHARED_ROOT}/data/tokenizers/tokenizer-128k}"
 SHARDS="${SHARDS:-${SHARED_ROOT}/data/c4-oellm128k-2048}"
 VAL_DIR="${VAL_DIR:-${SHARED_ROOT}/data/c4-validation}"
@@ -68,6 +75,13 @@ case "${darl_probe}" in
     *)   echo "ERROR: http://${CENTRAL_IP}:${PWW_DARL_PORT}/health answered ${darl_probe}." >&2
          exit 1 ;;
 esac
+
+# A chained successor re-registers under the same cluster id; wait (on the host, before
+# any GPU process) until the coordinator no longer sees the predecessor as live.
+CLUSTER_ID="${SITE_NAME}${REPLICA:+-${REPLICA}}"
+python3 "${PWW_ROOT}/scripts/titan/wait_darl_free.py" \
+    --url "http://${CENTRAL_IP}:${PWW_DARL_PORT}" --cluster "${CLUSTER_ID}" \
+    || { echo "ERROR: cluster id ${CLUSTER_ID} is held by another live job" >&2; exit 1; }
 
 export APPTAINERENV_DARL_TOKEN="${DARL_TOKEN}"
 export APPTAINERENV_PWW_DUMP="${PWW_DUMP}"

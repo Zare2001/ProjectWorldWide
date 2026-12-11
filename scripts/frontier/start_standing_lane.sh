@@ -41,6 +41,9 @@ LEAD_S="${PWW_CHAIN_LEAD_S:-900}"           # successor begins 15 min before the
 CENTRAL_IP="${CENTRAL_IP:-${PWW_CENTRAL_IP:-145.38.206.143}}"
 FLOWER_PORT="${PWW_FLOWER_PORT:-29511}"
 PROXY="${PWW_HTTP_PROXY:-http://proxy.ccs.ornl.gov:3128}"
+# Which training config every link runs; must match the central aggregator's pairing.
+CONFIG="${CONFIG:-${PWW_ROOT}/configs/titan/qwen3_0.6b_c4_diloco_v2_28b.toml}"
+[[ -r "${CONFIG}" ]] || { echo "no such config: ${CONFIG}" >&2; exit 1; }
 NAME="pww-${LANE}"
 
 if [[ -e "logs/chain-${LANE}.stop" ]]; then
@@ -54,6 +57,7 @@ CHAIN_ARGS="-A|${ACCOUNT}|-p|batch|-N|${NODES}|-t|${WALLTIME}|-J|${NAME}"
 CHAIN_ARGS="${CHAIN_ARGS}|--output=logs/%x-%j.out|--error=logs/%x-%j.out"
 
 echo "lane      : ${LANE} (${NODES} node(s) x ${WALLTIME}, account ${ACCOUNT}, <= ${LINKS} links)"
+echo "config    : ${CONFIG}"
 echo "central   : http://${CENTRAL_IP}:${FLOWER_PORT} via ${PROXY}"
 echo "idle      : retry every ${BACKOFF_MIN} min, give up after ${MAX_IDLE} idle links in a row"
 echo "stop with : touch ${PWW_ROOT}/logs/chain-${LANE}.stop"
@@ -65,5 +69,5 @@ PWW_CHAIN_SCRIPT=scripts/frontier/job_titan_diloco.sh,PWW_CHAIN_ARGS=${CHAIN_ARG
 PWW_CHAIN_LEAD_S=${LEAD_S},PWW_CHAIN_MAX_IDLE=${MAX_IDLE},PWW_CHAIN_BACKOFF_MIN=${BACKOFF_MIN},\
 PWW_CHAIN_USE_PROXY=1,PWW_HTTP_PROXY=${PROXY},CENTRAL_IP=${CENTRAL_IP},\
 PWW_CENTRAL_IP=${CENTRAL_IP},PWW_FLOWER_PORT=${FLOWER_PORT},PWW_CHAIN_IDLE=0,\
-REPLICA=${LANE#frontier-}" \
+CONFIG=${CONFIG},REPLICA=${LANE#frontier-}" \
     scripts/titan/job_chain_link.sh
