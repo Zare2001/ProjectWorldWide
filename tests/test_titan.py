@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
@@ -390,6 +391,78 @@ def _():
             again = list(dataset)
             assert again == [], f"restarted after exhaustion: {len(again)} items"
             session.close(release=False)
+
+
+@check("end of pass mid-round ends the round, not the run, and does not deadlock")
+def _():
+    """REGRESSION: passes 1 and 2 of the v2-28b run each lost a job here.
+
+    Under the 'checkpoint' commit policy a phase's blocks stay uncommitted until the
+    round ends. When the pass runs out mid-round, the only outstanding blocks are this
+    cluster's own, so the coordinator says 'drained' -- and the job used to wait on
+    itself until the NCCL watchdog killed it. Now the round ends (round_break, not
+    exhausted), the trainer commits, and the next round finds the pass complete.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        make_corpus(directory, seq_len=3, windows_per_shard=[16])
+        space = BlockSpace(num_samples=16, block_size=4, seed=1)    # 4 blocks
+
+        with _Server(space.num_blocks, digest=space.digest(), min_ttl=600.0) as server:
+            corpus = ShardedTokenCorpus(directory)
+            client = LeaseClient(server.url, "solo", retries=2, timeout=5.0)
+            session = LeaseSession(client, space, blocks_per_phase=1, ranks=1,
+                                   heartbeat=False)
+            source = DARLDataSource(space, session, rank=0, world_size=1,
+                                    broadcast=lambda payload, leader: payload,
+                                    blocks_per_phase=1, end_round_when_self_held=True)
+            dataset = DARLWindowDataset(corpus, source, max_epochs=1,
+                                        commit_policy="checkpoint")
+
+            started = time.monotonic()
+            windows = [int(t["input"][0]) for t, _ in dataset]
+            assert time.monotonic() - started < 30.0, "waited on its own blocks"
+            assert sorted(windows) == list(range(16)), windows
+            assert dataset.round_break, "the round must end on a self-held drain"
+            assert not dataset.exhausted, "a round break is not the end of the data"
+            assert session.uncommitted_blocks() == 4
+
+            # What the trainer does at the end of a short round.
+            dataset.round_break = False
+            assert source.commit() == 4
+
+            again = list(dataset)
+            assert again == [], f"trained {len(again)} windows twice"
+            assert dataset.exhausted and not dataset.round_break
+            assert server.coordinator.table.committed == 4
+            session.close(release=False)
+
+
+@check("without the opt-in, a self-held drain is still waited on (old callers)")
+def _():
+    """train_flower.py and train_llm_flower.py read a None phase as end of pass, so
+    they must never be handed a round break."""
+    space = BlockSpace(num_samples=8, block_size=4, seed=1)
+    with _Server(space.num_blocks, digest=space.digest(), min_ttl=600.0) as server:
+        client = LeaseClient(server.url, "old", retries=2, timeout=5.0)
+        session = LeaseSession(client, space, blocks_per_phase=2, ranks=1,
+                               heartbeat=False)
+        source = DARLDataSource(space, session, rank=0, world_size=1,
+                                broadcast=lambda payload, leader: payload,
+                                blocks_per_phase=2)
+        assert not source.end_round_when_self_held
+        calls = []
+        real = session.acquire
+
+        def spy(*args, **kwargs):
+            calls.append(kwargs.get("yield_when_self_held", False))
+            return real(*args, **kwargs)
+
+        session.acquire = spy
+        phase = source.next_phase()
+        assert phase is not None
+        assert calls and not any(calls), calls
+        session.close(release=True)
 
 
 @check("dataloader state survives a save/load round trip")

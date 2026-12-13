@@ -153,6 +153,9 @@ class Acquisition:
     spans: list[Span] = field(default_factory=list)
     retry_after: float = 0.0
     reason: str = ""
+    # Client-side only: a drain returned without waiting because this session holds
+    # blocks it has trained but not yet committed. See `LeaseSession.acquire`.
+    self_held: bool = False
 
     @property
     def granted(self) -> bool:
@@ -533,8 +536,15 @@ class LeaseSession:
 
     # --- acquiring ---------------------------------------------------------
 
+    def uncommitted_blocks(self) -> int:
+        """Blocks this session has handed to a phase but not yet committed."""
+        with self._lock:
+            return sum(span.consumed - span.committed for span in self.spans.values()
+                       if span.valid and span.consumed > span.committed)
+
     def acquire(self, blocks: int | None = None, *, wait: bool = True,
-                timeout: float | None = None) -> Acquisition:
+                timeout: float | None = None,
+                yield_when_self_held: bool = False) -> Acquisition:
         """Get the next work vector, optionally waiting out a drained pool.
 
         `wait=True` is what a training loop wants: a `drain` reply means every
@@ -552,6 +562,19 @@ class LeaseSession:
         of slept on. Observed in practice: the tail of an epoch, where the last
         acquire and the prefetch of the phase before it are in flight together and
         only one of them can win the remaining blocks.
+
+        The same deadlock has a second form, which `yield_when_self_held` breaks: a
+        drain while this session still holds blocks it has already trained but not
+        committed. Under the checkpoint/pending commit policy those blocks are only
+        committed when the round ends and the central node merges it -- and the round
+        cannot end while this loop waits for more data. At the end of a pass, with
+        fewer blocks left than one round needs, that wait never ends: the job dies
+        (NCCL watchdog or walltime), its blocks go back with a failed attempt, the
+        next job repeats it, and after three attempts good data is quarantined.
+        Observed at the end of passes 1 and 2 of the v2-28b run. With the flag set,
+        such a drain is returned at once with `self_held=True`, so the caller can end
+        the round short and get those blocks merged. Off by default: a caller that
+        does not end its round on it would only spin.
         """
         blocks = self.blocks_per_phase if blocks is None else blocks
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -589,6 +612,18 @@ class LeaseSession:
                     pending.blocks,
                 )
                 return pending
+
+            if yield_when_self_held:
+                held = self.uncommitted_blocks()
+                if held:
+                    get_logger().info(
+                        "darl: pool drained (%s), and %d of those block(s) are this "
+                        "cluster's own, trained but not committed until this round is "
+                        "merged -- ending the round early instead of waiting on itself",
+                        result.reason, held,
+                    )
+                    result.self_held = True
+                    return result
 
             if deadline is not None and time.monotonic() > deadline:
                 return result

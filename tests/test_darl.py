@@ -728,6 +728,45 @@ def _():
         session.close(release=True)
 
 
+@check("HTTP: a drain on this session's own uncommitted blocks is returned, not waited on")
+def _():
+    """REGRESSION: the end of passes 1 and 2 of the v2-28b run.
+
+    The last job of a pass held the final 7 blocks -- trained, but under the
+    checkpoint/pending policy committed only when the round is merged -- and asked for
+    more. The coordinator said 'drained', because the only outstanding blocks were its
+    own, and the session slept on it until the NCCL watchdog killed the job. With
+    `yield_when_self_held` the drain comes back at once, flagged, so the round can end.
+    Without it the old behaviour (wait) is kept for callers that do not end rounds.
+    """
+    space = BlockSpace(num_samples=8, block_size=4)            # 2 blocks
+    with _Server(space.num_blocks, digest=space.digest(), min_ttl=600.0,
+                 first_grant_fraction=1.0) as server:
+        client = LeaseClient(server.url, "tail", retries=1, timeout=5.0)
+        session = LeaseSession(client, space, blocks_per_phase=2, heartbeat=False)
+        grant = session.acquire()
+        assert grant.granted and grant.blocks == 2, grant
+        for span in grant.spans:                                 # handed to a phase
+            session.note_consumed(span.lease_id, span.end)
+        assert session.uncommitted_blocks() == 2
+
+        started = time.monotonic()
+        drained = session.acquire(yield_when_self_held=True)
+        assert time.monotonic() - started < 5.0, "it waited on its own blocks"
+        assert drained.status == "drain" and drained.self_held, drained
+
+        # The default still waits: bounded here by `timeout`, and not flagged.
+        waited = session.acquire(timeout=1.5)
+        assert waited.status == "drain" and not waited.self_held, waited
+
+        # Once committed, nothing is held: the next ask sees the pass complete.
+        assert session.commit_all() == 2
+        assert session.uncommitted_blocks() == 0
+        done = session.acquire(yield_when_self_held=True)
+        assert done.epoch_complete and not done.self_held, done
+        session.close(release=False)
+
+
 @check("HTTP: releasing drops an uncollected prefetch as well as the held spans")
 def _():
     """Otherwise a released span can still be handed to a phase.

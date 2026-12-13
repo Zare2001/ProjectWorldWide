@@ -246,6 +246,7 @@ class FederatedTrainer:
         tokens_before = trainer.ntokens_seen
         steps_done = 0
         exhausted = False
+        short_round = False
         started = time.monotonic()
 
         rejoin_steps = int(
@@ -286,12 +287,28 @@ class FederatedTrainer:
             try:
                 trainer.train_step(self._data_iterator)
             except DataloaderExhaustedError:
-                # DARL has no more blocks for this cluster and no further epoch is
-                # configured. The step was not executed, so undo its number.
+                # The step was not executed, so undo its number.
                 if saved_lrs is not None:
                     for group, orig_lr in saved_lrs:
                         group["lr"] = orig_lr
                 trainer.step -= 1
+                loader = trainer.dataloader
+                if getattr(loader, "round_break", False):
+                    # Not the end of the data: the pass has fewer blocks left than
+                    # this round needs and the rest are this cluster's own. Close the
+                    # round with what it trained so the central node merges it and
+                    # those blocks are committed; the next round gets a fresh
+                    # iterator, which asks the coordinator again.
+                    loader.clear_round_break()
+                    self._data_iterator = trainer.batch_generator(trainer.dataloader)
+                    short_round = True
+                    logger.info(
+                        "round ended early after %d of %d inner steps: the pass ran "
+                        "out of free blocks mid-round", steps_done, self.inner_steps,
+                    )
+                    break
+                # DARL has no more blocks for this cluster and no further epoch is
+                # configured.
                 exhausted = True
                 logger.info("dataloader exhausted at step %d", trainer.step)
                 break
@@ -314,8 +331,16 @@ class FederatedTrainer:
             # interval has not been reached -- committing regardless would mark
             # blocks durable that no checkpoint covers, which is the 'consumption'
             # policy wearing the 'checkpoint' policy's name.
-            wrote = self._will_checkpoint(trainer.step, last_step)
-            trainer.checkpointer.save(trainer.step, last_step=last_step)
+            # A short round must commit its blocks: they are what the pass is waiting
+            # on, and left uncommitted the next round would break short again with
+            # nothing to train. Under the 'checkpoint' policy that needs a checkpoint at
+            # this off-interval step, so force one -- via last_step, which is the only
+            # forcing path upstream has, and only when it writes a full (resumable)
+            # checkpoint rather than a model-only export.
+            force = short_round and not getattr(
+                trainer.checkpointer, "last_save_model_only", False)
+            wrote = self._will_checkpoint(trainer.step, last_step or force)
+            trainer.checkpointer.save(trainer.step, last_step=last_step or force)
             # A phase whose loss went non-finite trained nothing usable, so its blocks
             # must go back to the pool rather than be marked durable.
             #
@@ -339,7 +364,7 @@ class FederatedTrainer:
                     "committing would retire tokens no model learned from",
                     released,
                 )
-            elif wrote or self._commit_every_phase:
+            elif wrote or self._commit_every_phase or short_round:
                 committed = self._commit_leases()
 
         elapsed = max(1e-6, time.monotonic() - started)
@@ -360,6 +385,7 @@ class FederatedTrainer:
             "tokens": tokens,
             "loss": avg_loss,
             "exhausted": exhausted,
+            "short_round": short_round,
             "blocks_committed": committed,
             "seconds": elapsed,
             "tokens_per_s": tokens / elapsed,

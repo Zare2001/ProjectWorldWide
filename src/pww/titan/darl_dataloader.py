@@ -170,10 +170,26 @@ class DARLWindowDataset(IterableDataset, Stateful):
         self.windows_yielded = 0
         self.phases_started = 0
         self.exhausted = False
+        # The leader ended this round early (see DARLDataSource.round_break). Not
+        # exhaustion: the trainer closes the round, clears this, and iterates again.
+        self.round_break = False
 
     def __iter__(self) -> Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]]:
         while True:
             phase = self.source.next_phase()
+
+            if phase is None and self.source.round_break:
+                # Fewer blocks left in the pass than this round needs, and the rest
+                # are this cluster's own, uncommitted until the round is merged. End
+                # the round here so they can be; the next round asks again and finds
+                # either more data or the pass complete.
+                self.round_break = True
+                logger.info(
+                    "darl: ending this round early after %d phase(s); the blocks it "
+                    "trained are committed when the round is merged",
+                    self.phases_started,
+                )
+                return
 
             if phase is None:
                 if not self._advance_epoch():
@@ -333,6 +349,13 @@ class DARLDataLoader(torch.utils.data.DataLoader, BaseDataLoader):
     def exhausted(self) -> bool:
         return self.darl_dataset.exhausted
 
+    @property
+    def round_break(self) -> bool:
+        return self.darl_dataset.round_break
+
+    def clear_round_break(self) -> None:
+        self.darl_dataset.round_break = False
+
 
 def build_darl_dataloader(
     dp_world_size: int,
@@ -426,6 +449,7 @@ def build_darl_dataloader(
         seed=darl_cfg.space_seed,
         blocks_per_phase=blocks,
         shuffle=darl_cfg.shuffle,
+        end_round_when_self_held=True,
     )
 
     dataset = DARLWindowDataset(

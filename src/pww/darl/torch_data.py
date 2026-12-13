@@ -120,6 +120,7 @@ class DARLDataSource:
         blocks_per_phase: int | None = None,
         shuffle: bool = True,
         broadcast: Any = None,
+        end_round_when_self_held: bool = False,
     ):
         if (session is None) == (rank == 0 and _global_rank() == leader_global_rank):
             # A leader without a session cannot acquire; a follower with one would
@@ -138,6 +139,10 @@ class DARLDataSource:
         self.seed = int(seed)
         self.shuffle = shuffle
         self.blocks_per_phase = blocks_per_phase
+        # Opt-in, for a caller that ends its round when `next_phase` returns None
+        # with `round_break` set (titan's DARLWindowDataset). A caller that does not
+        # would read that None as the end of the pass.
+        self.end_round_when_self_held = bool(end_round_when_self_held)
         # A seam, not an abstraction for its own sake: it lets the sharding maths be
         # tested in one process, and it is where a different transport would go if
         # the stream's ranks ever stop sharing a process group.
@@ -148,6 +153,10 @@ class DARLDataSource:
         self.samples_seen = 0
         self.blocks_seen = 0
         self.epoch_complete = False
+        # Set by `next_phase` when the leader ended the round early instead of
+        # waiting on blocks only this cluster holds; read by the dataset, which ends
+        # the round's iteration without treating it as the end of the pass.
+        self.round_break = False
         self._carry: list[int] = []
         self._phase_t0 = 0.0
 
@@ -164,10 +173,16 @@ class DARLDataSource:
         rank has been told the same thing and the loop can exit without a barrier.
         """
         payload: dict[str, Any] | None = None
+        self.round_break = False
         if self.is_leader:
             payload = self._acquire_payload()
         payload = self._broadcast(payload)
 
+        if payload is not None and payload.get("round_break"):
+            # Broadcast, not decided locally, so every rank stops at the same phase
+            # boundary and the round's collectives stay matched.
+            self.round_break = True
+            return None
         if payload is None:
             self.epoch_complete = True
             return None
@@ -250,8 +265,13 @@ class DARLDataSource:
         if result is not None and not result.granted:
             result = None                          # prefetch came back empty; ask properly
         if result is None:
-            result = session.acquire(blocks)
+            # The keyword only when opted in, so a caller that never uses round breaks
+            # calls `acquire` exactly as before.
+            result = (session.acquire(blocks, yield_when_self_held=True)
+                      if self.end_round_when_self_held else session.acquire(blocks))
         if not result.granted:
+            if result.self_held:
+                return {"round_break": True}
             return None
         return {
             "epoch": result.epoch,

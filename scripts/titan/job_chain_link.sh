@@ -100,6 +100,11 @@ RUN_FILE="${PWW_ROOT}/logs/chain-${LANE}.run_id"
 # split back here. IFS is scoped to the read.
 IFS='|' read -r -a CHAIN_ARGS <<< "${PWW_CHAIN_ARGS:-}"
 
+# Filled in by resubmit(): the successor's job id and this link's walltime, so that a
+# link which ends early can pull its successor forward (see the end of this file).
+SUCCESSOR=""
+WALL_S=0
+
 # resubmit [BEGIN_MINUTES] [NEXT_IDLE]: queue the successor. Without BEGIN_MINUTES
 # it begins one walltime (minus the lead) from now; NEXT_IDLE is the successor's
 # count of consecutive idle links (standing lanes only).
@@ -129,6 +134,7 @@ resubmit() {
         else             s = (days ? p[1]*3600 : p[1]*60)
         print s + days*86400 }')"
     [[ "${secs}" -gt 0 ]] 2>/dev/null || { echo "chain ${LANE}: cannot read -t from PWW_CHAIN_ARGS" >&2; return 0; }
+    WALL_S="${secs}"
     local begin_min=$(( (secs - LEAD_S + 59) / 60 ))
     [[ -n "${begin_override}" ]] && begin_min="${begin_override}"
     [[ "${begin_min}" -ge 1 ]] || begin_min=1
@@ -163,15 +169,30 @@ resubmit() {
     # the node that runs the successor.
     local self="${PWW_ROOT}/scripts/titan/job_chain_link.sh"
     [[ -r "${self}" ]] || self="$0"
-    env -u SLURM_JOB_ID -u SLURM_JOBID -u SLURM_NNODES -u SLURM_NTASKS \
+    local out
+    if out="$(env -u SLURM_JOB_ID -u SLURM_JOBID -u SLURM_NNODES -u SLURM_NTASKS \
         -u SLURM_NTASKS_PER_NODE -u SLURM_CPUS_PER_TASK -u SLURM_GPUS_PER_NODE \
         -u SLURM_MEM_PER_CPU -u SLURM_MEM_PER_NODE -u SLURM_JOB_PARTITION \
         -u SLURM_TIMELIMIT -u SLURM_JOB_NAME -u SLURM_EXPORT_ENV \
         -u PWW_FRESH_RUN -u PWW_FRESH_DELETE -u WANDB_RUN_NAME \
-        sbatch "${CHAIN_ARGS[@]}" \
+        sbatch --parsable "${CHAIN_ARGS[@]}" \
                --begin="now+${begin_min}minutes" \
                --export="${exports}" \
-               "${self}" || echo "chain ${LANE}: sbatch failed; this link still runs" >&2
+               "${self}")"; then
+        # --parsable prints "id" or "id;cluster". Take the id from that line only and
+        # pass anything else sbatch printed through, rather than mistaking it for one.
+        local line
+        while IFS= read -r line; do
+            if [[ "${line}" =~ ^[0-9]+(\;.*)?$ ]]; then
+                SUCCESSOR="${line%%;*}"
+            else
+                printf '%s\n' "${line}"
+            fi
+        done <<< "${out}"
+        echo "Submitted batch job ${SUCCESSOR:-<id not printed>}"
+    else
+        echo "chain ${LANE}: sbatch failed; this link still runs" >&2
+    fi
 }
 
 if [[ "${STANDING}" == "1" ]]; then
@@ -224,4 +245,42 @@ else
     resubmit
 fi
 echo "chain ${LANE}: link starting (${LINKS} remaining including this one) -> ${SCRIPT}"
-exec "${SCRIPT}"
+
+# Nothing queued behind this link: nothing to pull forward, so hand over the process.
+if [[ -z "${SUCCESSOR}" || "${WALL_S}" -le 0 ]]; then
+    exec "${SCRIPT}"
+fi
+
+# PULLING THE SUCCESSOR FORWARD
+# -----------------------------
+# The successor was queued above with --begin=now+(T-lead), on the assumption that this
+# link trains for its whole walltime. When it dies early instead (a crash, an NCCL
+# watchdog), the lane would sit idle until that begin time -- observed: 13:32 -> 17:07
+# on 12 Dec, 3.5 h of nothing. So the training script runs as a child, and if it exits
+# well before the walltime WITHOUT this link having been sent SIGTERM, the successor's
+# start is moved to now. A SIGTERM means walltime or a deliberate scancel: neither
+# should start the successor early. The stop file is respected as well.
+link_t0="$(date +%s)"
+termed=0
+"${SCRIPT}" &
+child=$!
+# Forwarded, not just noted: under `exec` the script received Slurm's SIGTERM itself,
+# and its own trap releases the DARL leases before the kill.
+trap 'termed=1; kill -TERM "${child}" 2>/dev/null' TERM INT
+set +e
+while :; do
+    wait "${child}"
+    rc=$?
+    # wait returns early (>128) when a trapped signal arrives; keep waiting until the
+    # child has really gone, then rc is its exit status.
+    kill -0 "${child}" 2>/dev/null || break
+done
+set -e
+elapsed=$(( $(date +%s) - link_t0 ))
+if [[ "${termed}" == "0" && ! -e "${STOP}" ]] && (( elapsed < WALL_S - LEAD_S )); then
+    echo "chain ${LANE}: link ended after ${elapsed}s (rc ${rc}), long before its" \
+         "${WALL_S}s walltime; starting successor ${SUCCESSOR} now instead of at its begin time"
+    scontrol update JobId="${SUCCESSOR}" StartTime=now \
+        || echo "chain ${LANE}: could not move ${SUCCESSOR} forward; it starts at its begin time" >&2
+fi
+exit "${rc}"
