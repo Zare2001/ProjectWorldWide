@@ -357,6 +357,49 @@ class DARLDataLoader(torch.utils.data.DataLoader, BaseDataLoader):
         self.darl_dataset.round_break = False
 
 
+def darl_broadcast_group(job_config: Any, dp_world_size: int) -> Any | None:
+    """A gloo process group for the DARL span broadcast, or None for the default.
+
+    The leader (rank 0) can legitimately sit in `LeaseSession.acquire` for minutes:
+    "pool drained" at the end of a pass while another site finishes the last blocks
+    mid-round. The followers wait for it inside the span broadcast. On the default
+    NCCL group that wait is bounded by the CUDA watchdog (comm.init_timeout_seconds,
+    300 s -- train_timeout_seconds does not extend it, see titan/train.py), so a
+    5-minute drain SIGABRTs ranks 1..N: the crash seen at the end of passes 1 and 2
+    of the v2-28b run. gloo has no watchdog and carries this small CPU-side payload
+    without touching a GPU; its own timeout still bounds a genuinely dead leader. The
+    same reasoning, and the same budget, as the command broadcast's control group in
+    titan/train.py, which could not be reused here only because the dataloader is
+    built inside Trainer(), before that group exists.
+
+    Only when the data-parallel ranks are the whole world, which is every layout this
+    codebase runs today (pure FSDP: dp == world). Otherwise the ranks of this replica's
+    DP group are not known here, and a group over the wrong ranks would hang, so it
+    falls back to the default group and says so.
+
+    Collective (`new_group`): called on every rank at the same point, as the
+    dataloader is.
+    """
+    if not dist.is_initialized() or dist.get_world_size() <= 1:
+        return None
+    if dp_world_size != dist.get_world_size():
+        logger.warning(
+            "darl: data-parallel size %d != world size %d; the span broadcast stays on "
+            "the default (NCCL) group, so a leader wait over the CUDA watchdog "
+            "(comm.init_timeout_seconds) still aborts the followers",
+            dp_world_size, dist.get_world_size(),
+        )
+        return None
+    from datetime import timedelta
+
+    wait_budget = 4 * int(getattr(getattr(job_config, "comm", None),
+                                  "train_timeout_seconds", 1800) or 1800)
+    group = dist.new_group(backend="gloo", timeout=timedelta(seconds=wait_budget))
+    logger.info("darl: span broadcasts on gloo (timeout %ds), not the NCCL watchdog",
+                wait_budget)
+    return group
+
+
 def build_darl_dataloader(
     dp_world_size: int,
     dp_rank: int,
@@ -445,6 +488,7 @@ def build_darl_dataloader(
         session,
         rank=dp_rank,
         world_size=dp_world_size,
+        group=darl_broadcast_group(job_config, dp_world_size),
         leader_global_rank=0,
         seed=darl_cfg.space_seed,
         blocks_per_phase=blocks,
