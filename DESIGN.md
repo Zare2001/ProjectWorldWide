@@ -179,3 +179,21 @@ Added on 11 December 2026, after run v2-28b trained on one site with the W&B id 
   (`scale: 1.6 1` on `.brand .w`, weight 520 so the stems stay level). The typeface has no width above 100%, so the
   stretch is deliberate and limited to these four letters. The link text is still "ProjectWorldWide monitor" for
   screen readers and search. Asked for by the owner on 11 December 2026.
+
+## Site names and finished corpus passes
+
+Added on 13 December 2026, when Frontier joined run v2-28b as `frontier-a`.
+
+- **Site names follow one rule.** W&B names an allocation of a machine `<machine>-<part>`, such as `lumi-b` or
+  `frontier-a`. It is written "<Machine> <PART>" ("Frontier A", "LUMI B") in the machine's hue. A B part takes the
+  deeper shade of that hue (`--lumi2`, `--snellius2`, `--frontier2`, `--etp2`), so two allocations of one machine in
+  the same run stay apart. The deeper shades were tested against their base hue for colour-blind readers (ΔE 14 or
+  more). Between them they are close, so a run with two machines that both have a B part relies on the site names,
+  which are printed next to every dot and band. A machine that is not in the list keeps its id, with the part in
+  capitals ("jupiter A"), in grey.
+- **Finished passes.** The corpus readings follow the round the gauge is on. A pass can end while no site is training,
+  as both passes so far did (12 Dec 13:32 and 13 Dec 13:15), and then no round ever carries the end state, such as the
+  7 quarantined blocks. So the corpus keeps one line under its key: "Finished passes: Pass 1 ended 12 Dec, 13:32:
+  2,685 committed, 7 quarantined." The time is the first corpus row in which every block was committed or
+  quarantined; the counts are the last row of that pass. The dashboard writes it shorter ("Pass 1 ended 12 Dec,
+  13:32, 7 quarantined") to keep its one screen.

@@ -3,7 +3,7 @@
 
 :root{
   --paper:#f3f4f0;--ink:#0f1113;--muted:#555b61;--line:rgba(15,17,19,.14);--ghost:#cfd2cb;
-  --lumi:#007aff;--lumi2:#0a3f8f;--snellius:#b97a00;--frontier:#c2187a;--etp:#00a39a;--other:#5a6068;
+  --lumi:#007aff;--lumi2:#0a3f8f;--snellius:#b97a00;--frontier:#c2187a;--etp:#00a39a;--snellius2:#6b4600;--frontier2:#6e0f47;--etp2:#005c56;--other:#5a6068;
   --m:clamp(1rem,3.2vw,3rem);--gap:clamp(1rem,2vw,2rem);--sec:clamp(3.5rem,8vw,7.5rem);--gut:6.5rem;
   --ease:cubic-bezier(.16,1,.3,1);
   --sans:'Instrument Sans','Instrument Fallback',system-ui,sans-serif;
@@ -483,3 +483,19 @@ main{display:block}
 .brand .n,.brand .w{color:var(--ink)}
 .brand .n{font-weight:600;font-stretch:75%;letter-spacing:-.015em}
 .brand .w{display:inline-block;font-weight:520;font-stretch:100%;letter-spacing:.02em;scale:1.6 1;transform-origin:0 50%;margin:0 1.62em 0 .08em}
+/* a second allocation of a machine (part B): the deeper shade of the machine's hue */
+.dot.snellius2{background:var(--snellius2)}
+.dot.frontier2{background:var(--frontier2)}
+.dot.etp2{background:var(--etp2)}
+.band.snellius2{fill:var(--snellius2)}
+.band.frontier2{fill:var(--frontier2)}
+.band.etp2{fill:var(--etp2)}
+.loss path.ln.snellius2{stroke:var(--snellius2)}
+.loss path.ln.frontier2{stroke:var(--frontier2)}
+.loss path.ln.etp2{stroke:var(--etp2)}
+.wbar.snellius2{background:var(--snellius2)}
+.wbar.frontier2{background:var(--frontier2)}
+.wbar.etp2{background:var(--etp2)}
+.cdone{margin-top:.5rem;color:var(--ink)}
+.cdone span+span::before{content:'· '}
+.cdone>span:nth-child(2)::before{content:''}

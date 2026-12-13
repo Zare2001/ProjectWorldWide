@@ -67,7 +67,16 @@ function makeRun(D, raw) {
     if (D.state === 'running') at[at.length - 1] = CP.ts.length - 1;
     const pick = (a) => at.map((j) => (j < 0 || !a || a[j] == null ? null : a[j]));
     const cf = CP.conf || {};
-    R.corpus = { from: Math.round(CP.ts[0]), blocks: cf.num_blocks ?? null, bsize: cf.block_size ?? null, seq: cf.seq_len ?? null, passes: cf.max_epochs ?? null, now: D.state === 'running', newest: Math.round(CP.ts[CP.ts.length - 1]), step: Math.round([...CP.ts.slice(1).map((t, k) => t - CP.ts[k])].sort((p, q) => p - q)[Math.floor((CP.ts.length - 1) / 2)] || 60), at: at.map((j) => (j < 0 ? null : Math.round(CP.ts[j]))),
+    /* every pass that ended: the first row in which all blocks were committed or quarantined, and the pass's last row */
+    const done = [];
+    for (let k = 0; k < CP.ts.length; k++) {
+      const p = CP.pass[k], nx = CP.pass[k + 1];
+      if (p == null || (nx === p)) continue;
+      if (nx == null && !(cf.num_blocks && CP.com[k] + CP.quar[k] >= cf.num_blocks)) continue;
+      let e = k; while (e > 0 && CP.pass[e - 1] === p && cf.num_blocks && CP.com[e - 1] + CP.quar[e - 1] >= cf.num_blocks) e--;
+      done.push({ pass: p + 1, at: Math.round(CP.ts[e]), com: CP.com[k], quar: CP.quar[k] });
+    }
+    R.corpus = { done, from: Math.round(CP.ts[0]), blocks: cf.num_blocks ?? null, bsize: cf.block_size ?? null, seq: cf.seq_len ?? null, passes: cf.max_epochs ?? null, now: D.state === 'running', newest: Math.round(CP.ts[CP.ts.length - 1]), step: Math.round([...CP.ts.slice(1).map((t, k) => t - CP.ts[k])].sort((p, q) => p - q)[Math.floor((CP.ts.length - 1) / 2)] || 60), at: at.map((j) => (j < 0 ? null : Math.round(CP.ts[j]))),
       com: pick(CP.com), pend: pick(CP.pend), leased: pick(CP.leased), unas: pick(CP.unas), quar: pick(CP.quar), pass: pick(CP.pass), pp: pick(CP.pp), rp: pick(CP.rp),
       sites: Object.fromEntries(Object.entries(CP.sites || {}).map(([id, x]) => [id, { granted: pick(x.granted), com: pick(x.com), hand: pick(x.hand), lost: pick(x.lost), unmerged: pick(x.unmerged), exp: pick(x.exp), by: pick(x.by), from: pick(x.from) }])) };
   }
@@ -89,7 +98,10 @@ function makeRun(D, raw) {
     const bar = `<div class="cbar${share ? '' : ' none'}" data-cbar role="img" aria-label="The blocks of the corpus by state, for the round the gauge is on. The counts follow as text.">${CS.map(([k]) => `<span class="cs ${k}" data-cseg="${k}" style="flex-grow:${share ? share[k] : 0}"></span>`.replace('class="cs', share && share[k] ? 'class="has cs' : 'class="cs')).join('')}</div>`;
     const key = `<ul class="ckey small">${CS.map(([k, name]) => `<li data-k="c:${k}"><span class="sw ${k}" aria-hidden="true"></span>${name} ${cslot(all[`c:${k}`])}</li>`).join('')}${c.blocks ? `<li class="muted">of ${grp(c.blocks)} blocks</li>` : ''}<li class="muted cat" data-k="c:at">corpus log of ${cslot(all['c:at'])}${c.now ? ` <span class="cago" data-cago="${c.newest}" data-step="${c.step}">· ${dur(Math.max(0, Date.now() / 1000 - c.newest))} ago</span>` : ''}</li></ul>`;
     const size = c.blocks && c.bsize && c.seq ? `A block is ${grp(c.bsize)} sequences of ${grp(c.seq)} tokens. One pass is all ${grp(c.blocks)} blocks, ${((c.blocks * c.bsize * c.seq) / 1e9).toFixed(2)} B tokens.` : '';
-    return { c, all, bar, key, size };
+    /* the passes that ended, as their own rows say: the gauge never sits on a round at the end of a pass when no site was training then */
+    const ended = (c.done || []).map((d) => `Pass ${d.pass} ended ${when(d.at)}, with ${grp(d.com)} committed and ${d.quar ? `${grp(d.quar)} quarantined` : 'none quarantined'}.`);
+    const done = ended.length ? `<p class="cdone small"><span class="muted">${ended.length === 1 ? 'Finished pass' : 'Finished passes'}, each counted from zero:</span> ${ended.map((t) => `<span>${t}</span>`).join(' ')}</p>` : '';
+    return { c, all, bar, key, size, done };
   }
 
   /* ---------- geometry (viewBox 1000 wide; heights 200 and 100) ---------- */
@@ -355,13 +367,14 @@ function makeRun(D, raw) {
 
   function corpusSection() {
     if (!R.corpus) return `<section class="sec wrap corpus-off" aria-labelledby="corpus"><h2 class="small" id="corpus">Corpus</h2><p class="small muted">${DASH} No corpus run was logged for this run.</p></section>`;
-    const { all, bar, key, size } = corpusParts();
+    const { all, bar, key, size, done } = corpusParts();
     const td = (r) => `<td data-k="${r.key}">${cslot(r)}</td>`;
     return `<section class="sec wrap" aria-labelledby="corpus">
   <div class="sechead"><h2 class="h2 display" id="corpus">Corpus</h2><p class="small muted">Where the corpus server had its blocks at the round the gauge is on. ${size}</p></div>
   <div class="corpus" data-panel>
     ${bar.replace('class="cbar', 'class="cbar big')}
     ${key}
+    ${done}
     <dl class="readings three">${['c:pass', 'c:pp', 'c:rp'].map((k) => reading(all[k])).join('')}</dl>
     <table class="ctab">
       <caption class="vh">Corpus blocks of every site, for the round the gauge is on</caption>

@@ -1,19 +1,27 @@
 /* Shared by the build (Node) and the page (browser). Every sentence and reading on a page is
    produced here, so the HTML the server sends and what the gauge writes later always agree. */
 
-/* Hue belongs to the machine. Two allocations on LUMI share its blue at two depths. */
-const KNOWN = {
-  lumi: ['LUMI', 'lumi'], 'lumi-a': ['LUMI A', 'lumi'], 'lumi-b': ['LUMI B', 'lumi2'],
-  snellius: ['Snellius', 'snellius'], frontier: ['Frontier', 'frontier'],
-  /* named by its W&B id until someone gives the machine's name; it has its own hue like the others */
-  etp: ['etp', 'etp'],
-};
-const ORDER = Object.keys(KNOWN);
-/** Sites of a run, in a fixed order, from the cluster ids W&B holds. An id nobody named yet keeps its id. */
+/* Hue belongs to the machine. W&B names an allocation of a machine "<machine>-<part>", such as lumi-b or frontier-a:
+   it is written "<Machine> <PART>" in the machine's hue, and a B part takes the deeper shade of that hue, so two
+   allocations of one machine in the same run stay apart. A machine nobody named yet keeps its id, in grey. */
+const MACHINES = { lumi: ['LUMI', 'lumi'], snellius: ['Snellius', 'snellius'], frontier: ['Frontier', 'frontier'], etp: ['etp', 'etp'] };
+const ORDER = Object.keys(MACHINES);
+function machineOf(id) {
+  const m = /^(.+?)[-_]([a-z0-9]{1,3})$/i.exec(id), whole = MACHINES[id.toLowerCase()] ? id.toLowerCase() : null;
+  if (whole || !m) return { base: whole, part: '', raw: id };
+  const base = MACHINES[m[1].toLowerCase()] ? m[1].toLowerCase() : null;
+  return { base, part: m[2].toUpperCase(), raw: m[1] };
+}
+/** Sites of a run, in a fixed order, from the cluster ids W&B holds. */
 export function siteList(ids) {
-  const rank = (id) => (ORDER.includes(id) ? ORDER.indexOf(id) : ORDER.length);
-  return [...ids].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1))
-    .map((id) => ({ id, name: KNOWN[id] ? KNOWN[id][0] : id, hue: KNOWN[id] ? KNOWN[id][1] : 'other' }));
+  const P = Object.fromEntries([...ids].map((id) => [id, machineOf(id)]));
+  const rank = (id) => (P[id].base ? ORDER.indexOf(P[id].base) : ORDER.length);
+  return [...ids].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1)).map((id) => {
+    const p = P[id];
+    if (!p.base) return { id, name: p.part ? `${p.raw} ${p.part}` : id, hue: 'other' };
+    const [label, hue] = MACHINES[p.base];
+    return { id, name: p.part ? `${label} ${p.part}` : label, hue: p.part === 'B' || p.part === '2' ? `${hue}2` : hue };
+  });
 }
 
 /** The mark for a value the source does not hold. The reason always follows it as text. */
