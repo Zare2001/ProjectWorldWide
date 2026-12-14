@@ -222,3 +222,25 @@ Added on 13 December 2026, when Frontier joined run v2-28b as `frontier-a`.
   2,685 committed, 7 quarantined." The time is the first corpus row in which every block was committed or
   quarantined; the counts are the last row of that pass. The dashboard writes it shorter ("Pass 1 ended 12 Dec,
   13:32, 7 quarantined") to keep its one screen.
+
+## Power: one GPU, the highest reading, and the whole site
+
+The training code used to send one reading of one GPU when the round was reported, during the WAN pause.
+Newer training code (branch `power-per-round` in ProjectWorldWide) reads every GPU every 10 steps and
+sends, per site and round: `power_watts` (mean per sensor over the round), `power_watts_max` (highest
+single reading), `power_watts_site` (the sensors' means added up) and `power_sensors` (how many).
+
+- The poller keeps all four as `watts`, `wmax`, `wsite`, `sens`.
+- "Power of one GPU" says which kind of number the round carries: "W, mean over the round" or
+  "W, one reading". Older rounds are not relabelled as means.
+- "Power of the whole site" (kW, "from N sensors") and "Highest GPU reading" appear once the run has a
+  round that carries them. Before that they would be a row of dashes on every page, so they stay out.
+  After that, a round without them shows the dash with "Not reported by this round".
+- The site page then has eight hardware readings in four columns, and a whole-site power chart above
+  the one-GPU chart. The hardware tab's column is "Power": the site in kW where the round has it,
+  else one GPU in W, each cell with its unit.
+- The dashboard table gets two rows, "Power of the whole site, kW" and "Highest GPU reading, W", on the
+  same rule.
+- On LUMI one sensor covers a card of two GPUs, so "from N sensors" is half the ranks there. The note
+  under the readings says so. If it equals the ranks, the driver reports the card on both halves and the
+  site figure is doubled: that is visible on the page, not hidden.

@@ -172,6 +172,20 @@ export function reader(R) {
   }
 
   /** The readings of a site page: three beside its name, then what its hardware reported. */
+  /* Power. Newer training code samples every GPU through the round and adds them up; older code sent one
+     reading of one GPU when the round was reported. A round says which of the two it carries. */
+  const kw = (v) => (v / 1000).toFixed(1);
+  const newPower = (h) => !!(h.wsite && h.wsite.some((x) => x != null));
+  function power(h, at, why) {
+    const site = at(h.wsite), n = at(h.sens), old = why === 'Not logged' ? 'Not reported by this round' : why;
+    const one = val('watts', 'Power of one GPU', at(h.watts), grp, site != null ? 'W, mean over the round' : 'W, one reading', why);
+    /* the two new readings appear once this run has a round that carries them */
+    return newPower(h) ? [
+      val('wsite', 'Power of the whole site', site, kw, n ? `kW from ${n} ${n === 1 ? 'sensor' : 'sensors'}` : 'kW', old),
+      one,
+      val('wmax', 'Highest GPU reading', at(h.wmax), grp, 'W', old),
+    ] : [one];
+  }
   function siteReadings(id, i) {
     const p = present(id, i), why = p ? 'Not logged' : 'Absent', h = R.hw[id];
     const at = (a) => (p && a ? a[i] : null);
@@ -186,7 +200,7 @@ export function reader(R) {
       val('tfl', 'Compute per rank', at(h.tfl), (v) => v.toFixed(1), 'TFLOP/s', why),
       val('mfu', 'Model FLOPs utilisation', at(h.mfu), (v) => v.toFixed(1), '%', why),
       val('mem', 'Peak GPU memory', at(h.mem), (v) => v.toFixed(1), 'GiB', why),
-      val('watts', 'Power of one GPU', at(h.watts), grp, 'W', why),
+      ...power(h, at, why),
       val('ranks', 'Ranks', at(h.ranks), String, 'ranks', why),
     ];
   }
@@ -221,7 +235,7 @@ export function reader(R) {
         val(`tps:${s.id}`, 'Throughput', at(h.tps), grp, 'tok/s', why),
         val(`tfl:${s.id}`, 'Compute per rank', at(h.tfl), (v) => v.toFixed(1), 'TFLOP/s', why),
         val(`mfu:${s.id}`, 'Model FLOPs utilisation', at(h.mfu), (v) => v.toFixed(1), '%', why),
-        val(`watts:${s.id}`, 'Power of one GPU', at(h.watts), grp, 'W', why),
+        at(h.wsite) != null ? val(`watts:${s.id}`, 'Power', at(h.wsite), kw, 'kW, whole site', why) : val(`watts:${s.id}`, 'Power', at(h.watts), grp, 'W, one GPU', why),
         val(`ranks:${s.id}`, 'Ranks', at(h.ranks), String, 'ranks', why),
       ];
     });
@@ -251,7 +265,7 @@ export function reader(R) {
         { key: `st${k}`, value: p ? 'In round' : lastSeen(s.id, i) < 0 ? 'Not joined' : 'Absent', unit: '' },
         cell('tok', at(R.tok[s.id]), mtok), cell('bs', at(R.bs[s.id]), grp), cell('drift', at(R.drift[s.id]), (v) => (v * 100).toFixed(4)),
         cell('tps', at(h.tps), grp), cell('tfl', at(h.tfl), (v) => v.toFixed(1)), cell('mfu', at(h.mfu), (v) => v.toFixed(1)),
-        cell('watts', at(h.watts), grp), cell('mem', at(h.mem), (v) => v.toFixed(1)), cell('ranks', at(h.ranks), String),
+        cell('wsite', at(h.wsite), kw), cell('watts', at(h.watts), grp), cell('wmax', at(h.wmax), grp), cell('mem', at(h.mem), (v) => v.toFixed(1)), cell('ranks', at(h.ranks), String),
         { key: `rounds${k}`, value: `${rounds(s.id, i)} of ${i + 1}`, unit: '' },
         lastSeen(s.id, i) < 0 ? { key: `last${k}`, value: '', why: 'not joined', quiet: true } : { key: `last${k}`, value: String(lastSeen(s.id, i) + 1), unit: '' },
         { key: `given${k}`, value: (given(s.id, i) / 1e9).toFixed(2), unit: '' },

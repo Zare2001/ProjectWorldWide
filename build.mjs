@@ -58,7 +58,7 @@ function makeRun(D, raw) {
     gbs: D.gbs, gbt: D.gbt, lr: D.lr, steps: D.steps, secs: D.secs,
     loss: D.loss, evl: D.evl, tput: D.tput.map((v) => (v == null ? null : Math.round(v))), cum: D.cum, step: D.step,
     tok: pick('tok'), drift: pick('drift'), bs: pick('bs'), plan: PLAN,
-    hw: Object.fromEntries(SITES.map((s) => [s.id, { tps: D.sites[s.id].tps, mfu: D.sites[s.id].mfu, mem: D.sites[s.id].mem, watts: D.sites[s.id].watts, tfl: D.sites[s.id].tfl, ranks: D.sites[s.id].ranks }])),
+    hw: Object.fromEntries(SITES.map((s) => [s.id, { tps: D.sites[s.id].tps, mfu: D.sites[s.id].mfu, mem: D.sites[s.id].mem, watts: D.sites[s.id].watts, wmax: D.sites[s.id].wmax, wsite: D.sites[s.id].wsite, sens: D.sites[s.id].sens, tfl: D.sites[s.id].tfl, ranks: D.sites[s.id].ranks }])),
   };
   /* the corpus at every round: the last row the corpus server logged up to that round, if one is close enough */
   const CP = corpusOf(D);
@@ -392,7 +392,8 @@ function makeRun(D, raw) {
     };
     const kpi = (r) => `<div class="kpi" data-k="${r.key}"><dt>${r.label}</dt><dd><span class="v display${r.why ? ' none' : ''}">${r.why ? DASH : r.value}</span> <span class="u">${r.why || r.unit}</span></dd></div>`;
     const ROWS = [['st', 'State', ''], ['tok', 'Tokens this round', 'M tok'], ['bs', 'Batch size', 'seq'], ['drift', 'Drift ratio', '%'], ['tps', 'Throughput', 'tok/s'], ['tfl', 'Compute per rank', 'TFLOP/s'],
-      ['mfu', 'Model FLOPs utilisation', '%'], ['watts', 'Power of one GPU', 'W'], ['mem', 'Peak GPU memory', 'GiB'], ['ranks', 'Ranks', ''], ['rounds', 'Rounds taken part in', ''], ['last', 'Last round taken part in', ''], ['given', 'Tokens contributed', 'B tok']];
+      ['mfu', 'Model FLOPs utilisation', '%'], ['wsite', 'Power of the whole site', 'kW'], ['watts', 'Power of one GPU', 'W'], ['wmax', 'Highest GPU reading', 'W'], ['mem', 'Peak GPU memory', 'GiB'], ['ranks', 'Ranks', ''], ['rounds', 'Rounds taken part in', ''], ['last', 'Last round taken part in', ''], ['given', 'Tokens contributed', 'B tok']];
+    if (!SITES.some((q) => R.hw[q.id].wsite && R.hw[q.id].wsite.some((x) => x != null))) ROWS.splice(0, ROWS.length, ...ROWS.filter(([k]) => k !== 'wsite' && k !== 'wmax'));
     if (R.corpus) { for (const r of rd.corpusReadings(LAST)) cells[r.key] = r; ROWS.push(...CROWS.map(([k, label]) => [k, label, ''])); }
     const td = (c) => `<td data-k="${c.key}"><span class="v${c.why ? ' none' : ''}">${c.why ? DASH : c.value}</span><span class="u${c.quiet ? ' vh' : ''}">${c.why || ''}</span></td>`;
     return `
@@ -451,7 +452,7 @@ function makeRun(D, raw) {
   const round = (a, d) => (a ? a.map((x) => (x == null ? null : +x.toFixed(d))) : null);
   const each = (o, f) => Object.fromEntries(Object.entries(o).map(([k, a]) => [k, f(a)]));
   const runjs = `window.RUN=${JSON.stringify({ ...R, step: undefined, loss: round(R.loss, 4), evl: round(R.evl, 4), drift: each(R.drift, (a) => round(a, 7)),
-    hw: each(R.hw, (h) => ({ tps: round(h.tps, 0), mfu: round(h.mfu, 1), mem: round(h.mem, 1), watts: round(h.watts, 0), tfl: round(h.tfl, 1), ranks: h.ranks })),
+    hw: each(R.hw, (h) => ({ tps: round(h.tps, 0), mfu: round(h.mfu, 1), mem: round(h.mem, 1), watts: round(h.watts, 0), wmax: round(h.wmax, 0), wsite: round(h.wsite, 0), sens: h.sens, tfl: round(h.tfl, 1), ranks: h.ranks })),
     lr: round(R.lr, 8), secs: round(R.secs, 0) })};`;
 
   return { id: D.id, project: D.project, name: D.name, short, state: D.state, live, stalled: STALL, base, n, sites: SITES, t0: ts[0], t1: ts[LAST], med: MED, segs: segs.length,
