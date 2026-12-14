@@ -27,31 +27,53 @@ logger = get_logger("pww.http_round")
 
 class HttpRoundClient:
     def __init__(self, url: str, cluster_id: str, *, token: str = "",
-                 use_proxy: bool = False, retries: int = 6, backoff: float = 2.0):
+                 use_proxy: bool = False, retries: int = 6, backoff: float = 2.0,
+                 budget: float = 900.0, max_backoff: float = 10.0):
         self.url = url.rstrip("/")
         self.cluster_id = cluster_id
         self.token = token
         self.retries = retries
         self.backoff = backoff
+        # How long the calls the run depends on (join, poll, report) keep retrying a
+        # network fault before giving up. A count of attempts is the wrong measure
+        # behind a proxy that resets every held /poll at ~20s: six resets is two
+        # minutes of an otherwise healthy link, and was enough to kill Frontier jobs
+        # that were simply waiting for the next round to open.
+        self.budget = budget
+        self.max_backoff = max_backoff
         # Same rule as the DARL client: bypass the proxy unless the site says it needs
         # one. A site that needs it for DARL needs it here too -- both are plain HTTP
         # to the same host.
         handlers = [] if use_proxy else [urllib.request.ProxyHandler({})]
         self._opener = urllib.request.build_opener(*handlers)
 
-    def _post(self, route: str, payload: dict, *, timeout: float = 60.0) -> dict:
+    def _post(self, route: str, payload: dict, *, timeout: float = 60.0,
+              budget: float | None = None) -> dict:
+        """POST and return the JSON reply, retrying network faults.
+
+        With `budget` (seconds) it retries until that much wall-clock time has passed,
+        however many attempts that takes; without it, `self.retries` attempts. A 401
+        is never retried: a wrong token does not become right by asking again.
+        """
         body = json.dumps(payload).encode()
         headers = {"Content-Type": "application/json"}
         if self.token:
             headers["X-DARL-Token"] = self.token
+        started = time.monotonic()
         last: Exception | None = None
-        for attempt in range(1, self.retries + 1):
+        attempt = 0
+        while True:
+            attempt += 1
             request = urllib.request.Request(
                 f"{self.url}{route}", data=body, headers=headers, method="POST"
             )
             try:
                 with self._opener.open(request, timeout=timeout) as response:
-                    return json.loads(response.read() or b"{}")
+                    reply = json.loads(response.read() or b"{}")
+                if attempt > 1:
+                    logger.info("%s recovered after %d attempt(s), %.0fs",
+                                route, attempt, time.monotonic() - started)
+                return reply
             except urllib.error.HTTPError as exc:
                 if exc.code == 401:
                     raise RuntimeError(
@@ -63,14 +85,26 @@ class HttpRoundClient:
                 # The failure this whole transport exists to survive: a dropped
                 # connection is one retried request, not the end of the run.
                 last = exc
-            wait = self.backoff * attempt
-            logger.warning("%s failed (%s), retry %d/%d in %.1fs",
-                           route, last, attempt, self.retries, wait)
+            wait = min(self.backoff * attempt, self.max_backoff)
+            elapsed = time.monotonic() - started
+            if budget is None:
+                if attempt >= self.retries:
+                    raise RuntimeError(
+                        f"{route} failed after {self.retries} attempts: {last}")
+                logger.warning("%s failed (%s), retry %d/%d in %.1fs",
+                               route, last, attempt, self.retries, wait)
+            else:
+                if elapsed + wait >= budget:
+                    raise RuntimeError(
+                        f"{route} failed for {elapsed:.0f}s ({attempt} attempts, "
+                        f"budget {budget:.0f}s): {last}")
+                logger.warning("%s failed (%s), retry %d in %.1fs (%.0fs of %.0fs budget)",
+                               route, last, attempt, wait, elapsed, budget)
             time.sleep(wait)
-        raise RuntimeError(f"{route} failed after {self.retries} attempts: {last}")
 
     def join(self, ranks: int) -> dict:
-        return self._post("/join", {"cluster": self.cluster_id, "ranks": ranks})
+        return self._post("/join", {"cluster": self.cluster_id, "ranks": ranks},
+                          budget=self.budget)
 
     def start_heartbeat(self, ranks: int, every: float = 20.0) -> None:
         """Keep saying "still here" while the inner phase runs.
@@ -94,14 +128,22 @@ class HttpRoundClient:
         threading.Thread(target=beat, daemon=True).start()
 
     def poll(self) -> dict:
-        # Longer than the server's hold, so a held poll returns normally rather than
-        # timing out on this side and looking like a network fault.
-        return self._post("/poll", {"cluster": self.cluster_id}, timeout=120.0)
+        # The timeout is longer than the server's 20s hold (POLL_HOLD_S), so a held
+        # poll returns normally rather than timing out here -- but not by much: a
+        # proxy that silently drops a held connection should cost one re-poll, not
+        # two minutes. Re-polling is always safe: until this site reports, every poll
+        # hands back the same open round, so an answer lost to a reset is just asked
+        # for again.
+        return self._post("/poll", {"cluster": self.cluster_id}, timeout=45.0,
+                          budget=self.budget)
 
     def report(self, server_round: int, kind: str, payload: dict) -> None:
         message = {"cluster": self.cluster_id, "round": server_round, "kind": kind}
         message.update(payload)
-        self._post("/result", message)
+        # A whole round of training rides on this one call, so it gets the same
+        # budget as poll. Resending is safe: the server keeps the latest result for
+        # the open round and drops one for a round that has already closed.
+        self._post("/result", message, budget=self.budget)
 
 
 def _scalars(metrics: dict) -> dict:
