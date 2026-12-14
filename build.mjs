@@ -455,7 +455,8 @@ function makeRun(D, raw) {
     hw: each(R.hw, (h) => ({ tps: round(h.tps, 0), mfu: round(h.mfu, 1), mem: round(h.mem, 1), wsrc: h.wsrc, wmax: round(h.wmax, 0), wsite: round(h.wsite, 0), sens: h.sens, tfl: round(h.tfl, 1), ranks: h.ranks })),
     lr: round(R.lr, 8), secs: round(R.secs, 0) })};`;
 
-  return { id: D.id, project: D.project, name: D.name, short, state: D.state, live, stalled: STALL, base, n, sites: SITES, t0: ts[0], t1: ts[LAST], med: MED, segs: segs.length,
+  const inLast = SITES.filter((s) => R.tok[s.id][LAST] != null);
+  return { id: D.id, project: D.project, name: D.name, short, state: D.state, live, stalled: STALL, base, n, sites: SITES, t0: ts[0], t1: ts[LAST], med: MED, segs: segs.length, lastLoss, inLast,
     hash: sha(raw + D.state), dashboard, row, runjs };
 }
 
@@ -482,7 +483,8 @@ const LOADED = INDEX.runs.filter((r) => !r.skip).map((r) => {
   return { raw, D: mergePower({ ...JSON.parse(raw), state: r.state, project: projectOf[r.id] }, json(path.join(DATA, 'power', `${r.id}.json`), {})) };
 });
 const RUNS = LOADED.map(({ D, raw }) => makeRun(D, raw)).sort((a, b) => b.t1 - a.t1);
-const LIVE = RUNS.filter((r) => r.live);
+/* newest start first: with two live runs the overview stays on the one that started last instead of the one that merged last */
+const LIVE = RUNS.filter((r) => r.live).sort((a, b) => b.t0 - a.t0);
 const CURRENT = LIVE[0] || RUNS[0] || null;
 /* a run W&B reports as running that has not logged two rounds yet: it has no page, but the site says it is there */
 const WAITING = INDEX.runs.filter((r) => r.skip === 'no rounds' && r.state === 'running');
@@ -491,7 +493,10 @@ const shortOf = (name) => name.replace(/^central-(aggregator-)?/, '');
 const startOf = (r) => { const t = Date.parse(/Z|[+-]\d\d:?\d\d$/.test(r.created) ? r.created : `${r.created}Z`) / 1000; return Number.isFinite(t) ? `started ${when(t)} ${zone(t)}` : 'has no start time in W&amp;B'; };
 const sourceOf = (run) => (run ? `project ${esc(run.project)}` : PROJECTS.length > 1 ? `projects ${PROJECTS.map(esc).join(' and ')}` : `project ${esc(PROJECTS[0])}`);
 /** Shown on the overview while a live run has nothing to draw yet. */
-const waitNote = () => (WAITING.length ? `<section class="wrap waitnote" aria-label="Live runs without a round"><p class="small">${WAITING.map((r) => `Run ${esc(shortOf(r.name))} in ${esc(projectOf[r.id])} is live and has not logged a round yet. It ${startOf(r)}.`).join(' ')}${CURRENT ? ' Below is the most recent run that has rounds.' : ''}</p></section>` : '');
+const waitNote = () => (WAITING.length ? `<section class="wrap waitnote" aria-label="Live runs without a round"><p class="small">${WAITING.map((r) => `Run ${esc(shortOf(r.name))} in ${esc(projectOf[r.id])} is live and has not logged a round yet. It ${startOf(r)}.`).join(' ')}${CURRENT && !(LIVE.length > 1) ? (CURRENT.live ? ' Below is the live run that has rounds.' : ' Below is the most recent run that has rounds.') : ''}</p></section>` : '');
+const listed2 = (a) => (a.length < 2 ? a.join('') : `${a.slice(0, -1).join(', ')} and ${a[a.length - 1]}`);
+/** With more than one live run, the overview names them all: the one below and a way to each other one. */
+const liveNote = () => (LIVE.length > 1 ? `<section class="wrap livenote" aria-labelledby="livehead"><h2 class="small livehead" id="livehead">${LIVE.length + WAITING.length} runs are live at the same time${WAITING.length ? `, ${WAITING.length === 1 ? 'one' : WAITING.length} without a round yet` : ''}</h2><ul class="livelist">${LIVE.map((r) => `<li${r === CURRENT ? ' aria-current="true"' : ''}><span class="lname display">${esc(r.short)}</span><span class="lfact">Round ${r.n}, ${when(r.t1)} ${zone(r.t1)}${r.stalled ? ', waiting for the next' : ''}</span><span class="lfact">${r.inLast.length ? `${listed2(r.inLast.map((s) => `${dot(s.hue)}${s.name}`))} took part` : 'No site took part'}</span><span class="lfact">Train loss ${r.lastLoss.toFixed(3)} nat</span>${r === CURRENT ? '<span class="lgo here">Shown below</span>' : `<a class="lgo" href="${r.base}">Open ${esc(r.short)}<span class="arr" aria-hidden="true"> →</span></a>`}</li>`).join('')}</ul><p class="small muted">The overview shows the run that started last. Each run has its own pages under Runs.</p></section>` : '');
 const LIST_HASH = sha(RUNS.map((r) => r.hash).join('') + WAIT_HASH);
 const count = (k, one, many = `${one}s`) => `${k} ${k === 1 ? one : many}`;
 
@@ -644,12 +649,12 @@ for (const r of RUNS) {
   page(`runs/${r.id}`, shell({ nav: plain, current: 'runs', run: r, kind: 'run', url: r.base, name: r.short, title: `${r.short} · ProjectWorldWide monitor`, desc, body: r.dashboard(false) }));
   if (r === CURRENT) {
     page('', shell({ url: '/', current: 'overview', name: 'Overview', nav: plain, run: r, kind: 'run', home: true, title: 'ProjectWorldWide monitor: one model, several supercomputers',
-      desc: `One language model, pre-trained across supercomputers. ${r.live ? 'A run is live' : 'No run is live'}: see which sites trained, the loss, the throughput and every earlier run.`, body: waitNote() + r.dashboard(true) }));
+      desc: `One language model, pre-trained across supercomputers. ${LIVE.length > 1 ? `${LIVE.length} runs are live` : r.live ? 'A run is live' : 'No run is live'}: see which sites trained, the loss, the throughput and every earlier run.`, body: waitNote() + liveNote() + r.dashboard(true) }));
   }
 }
 if (!CURRENT) page('', shell({ url: '/', current: 'overview', name: 'Overview', nav: plain, kind: 'runs', home: true, title: 'ProjectWorldWide monitor: one model, several supercomputers', desc: 'One language model, pre-trained across supercomputers. No run has logged a round yet.', body: emptyHome() }));
 page('runs', shell({ url: '/runs/', current: 'runs', name: 'Runs', nav: plain, kind: 'runs', title: 'Runs · ProjectWorldWide monitor',
-  desc: `Every aggregator run of ProjectWorldWide that logged a round: ${RUNS.length} runs with their sites, rounds, final loss and state. ${LIVE.length ? 'One is live.' : 'None is live.'}`, body: runsPage() }));
+  desc: `Every aggregator run of ProjectWorldWide that logged a round: ${RUNS.length} runs with their sites, rounds, final loss and state. ${LIVE.length ? (LIVE.length === 1 ? 'One is live.' : `${LIVE.length} are live.`) : 'None is live.'}`, body: runsPage() }));
 fs.writeFileSync(path.join(OUT, '404.html'), shell({ url: '/404', current: '', name: 'Not found', nav: plain, title: 'Page not found · ProjectWorldWide monitor', desc: 'No page lives at this address of the ProjectWorldWide monitor. The overview is one step back.', body: lost(), index: false }));
 
 /* what open pages poll: which build each run page is on, and when W&B was last read */

@@ -661,3 +661,23 @@ main{flex:1 0 auto}
 .dcorpus .cdone{font-size:.75rem;margin-top:.15rem;color:var(--ink)}
 .cdone span+span::before{content:'· '}
 .cdone>span:nth-child(2)::before{content:''}
+
+/* two live runs at once: one line each, the one on the overview marked */
+.livenote{margin-top:.7rem}
+.livehead{font-weight:700;margin:0 0 .35rem}
+.livelist{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
+.livelist li{display:grid;grid-template-columns:minmax(9rem,1fr) 1.5fr 1.1fr .9fr auto;gap:.4rem 1rem;align-items:baseline;padding:.5rem 0;border-bottom:1px solid var(--line);font-size:.875rem}
+.livelist li[aria-current]{box-shadow:inset 3px 0 0 var(--ink);padding-left:.6rem}
+.livelist .lname{font-size:1.05rem;overflow-wrap:anywhere}
+.livelist .dot{margin-right:.3rem}
+.livelist .dot:not(:first-child){margin-left:.15rem}
+.livelist .lgo{justify-self:end;white-space:nowrap}
+.livelist .lgo.here{color:var(--muted)}
+.livelist a.lgo{color:var(--ink);text-decoration:underline;text-underline-offset:3px;display:inline-block;padding:.2rem 0;margin:-.2rem 0}
+.livelist a.lgo:hover{text-decoration-thickness:2px}
+.livelist .arr{display:inline-block;transition:translate .2s cubic-bezier(.2,.7,.2,1)}
+.livelist a.lgo:hover .arr{translate:5px 0}
+@media (prefers-reduced-motion:reduce){.livelist .arr{transition:none}}
+.livelist + p{margin:.35rem 0 0}
+@media (max-width:720px){.livelist li{grid-template-columns:1fr;gap:.15rem}.livelist .lgo{justify-self:start;margin-top:.2rem}}
+.livenote{margin-bottom:1rem}
