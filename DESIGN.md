@@ -250,3 +250,21 @@ single reading), `power_watts_site` (the sensors' means added up) and `power_sen
 The training code's per-GPU round mean (`power_watts` from the newer code) is never shown. A run with the
 newer fields shows "Power of the whole site" and "Highest GPU reading" only; the build drops `watts` for
 every round that carries `wsite`, so the one-GPU chart keeps the old single readings only.
+
+### Change: power only while training, for every round
+
+A power reading taken when a round is reported is not shown anywhere: at that moment the site waits for
+the merge and its GPUs are idle. Power on every page is what the GPUs drew while they trained.
+
+- Where the training code sends `power_watts_site`, that is used.
+- For older rounds the poller (`poller/gpupower.py`) reads W&B's own GPU monitoring of each worker run
+  (every 15 s or faster, all GPUs of the node that logs). A GPU took part if its utilisation reaches 20%
+  at the 90th percentile of the run; a sample counts only while those GPUs average 50% or more; a sensor
+  is a GPU whose power reads above zero (an MI250X card counts once). Per round: the mean of the site's
+  summed draw over the counted samples since the round before, and the highest single GPU reading.
+  Cached per worker in `data/gpu/`, per run in `data/power/`.
+- A site with more ranks than GPUs on the watched node is left out rather than undercounted. Frontier's
+  runs carry no GPU monitoring, so its older rounds have none.
+- Values from W&B monitoring say so in their unit ("W&B monitoring"). A round without a value shows the
+  dash with "Not measured while training".
+- Power readings appear on every site page of a run once any site in it has power.

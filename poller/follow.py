@@ -30,7 +30,7 @@ def stamp(paths):
 
 
 def runs():
-    return stamp([os.path.join(DATA, 'index.json'), os.path.join(DATA, 'workers.json')] + glob.glob(os.path.join(DATA, 'runs', '*.json')))
+    return stamp([os.path.join(DATA, 'index.json'), os.path.join(DATA, 'workers.json')] + glob.glob(os.path.join(DATA, 'runs', '*.json')) + glob.glob(os.path.join(DATA, 'power', '*.json')))
 
 
 def build():

@@ -58,7 +58,7 @@ function makeRun(D, raw) {
     gbs: D.gbs, gbt: D.gbt, lr: D.lr, steps: D.steps, secs: D.secs,
     loss: D.loss, evl: D.evl, tput: D.tput.map((v) => (v == null ? null : Math.round(v))), cum: D.cum, step: D.step,
     tok: pick('tok'), drift: pick('drift'), bs: pick('bs'), plan: PLAN,
-    hw: Object.fromEntries(SITES.map((s) => [s.id, { tps: D.sites[s.id].tps, mfu: D.sites[s.id].mfu, mem: D.sites[s.id].mem, watts: (D.sites[s.id].watts || []).map((v, i) => (D.sites[s.id].wsite && D.sites[s.id].wsite[i] != null ? null : v)), wmax: D.sites[s.id].wmax, wsite: D.sites[s.id].wsite, sens: D.sites[s.id].sens, tfl: D.sites[s.id].tfl, ranks: D.sites[s.id].ranks }])),
+    hw: Object.fromEntries(SITES.map((s) => [s.id, { tps: D.sites[s.id].tps, mfu: D.sites[s.id].mfu, mem: D.sites[s.id].mem, wsrc: D.sites[s.id].wsrc, wmax: D.sites[s.id].wmax, wsite: D.sites[s.id].wsite, sens: D.sites[s.id].sens, tfl: D.sites[s.id].tfl, ranks: D.sites[s.id].ranks }])),
   };
   /* the corpus at every round: the last row the corpus server logged up to that round, if one is close enough */
   const CP = corpusOf(D);
@@ -392,9 +392,8 @@ function makeRun(D, raw) {
     };
     const kpi = (r) => `<div class="kpi" data-k="${r.key}"><dt>${r.label}</dt><dd><span class="v display${r.why ? ' none' : ''}">${r.why ? DASH : r.value}</span> <span class="u">${r.why || r.unit}</span></dd></div>`;
     const ROWS = [['st', 'State', ''], ['tok', 'Tokens this round', 'M tok'], ['bs', 'Batch size', 'seq'], ['drift', 'Drift ratio', '%'], ['tps', 'Throughput', 'tok/s'], ['tfl', 'Compute per rank', 'TFLOP/s'],
-      ['mfu', 'Model FLOPs utilisation', '%'], ['wsite', 'Power of the whole site', 'kW'], ['watts', 'Power of one GPU', 'W'], ['wmax', 'Highest GPU reading', 'W'], ['mem', 'Peak GPU memory', 'GiB'], ['ranks', 'Ranks', ''], ['rounds', 'Rounds taken part in', ''], ['last', 'Last round taken part in', ''], ['given', 'Tokens contributed', 'B tok']];
+      ['mfu', 'Model FLOPs utilisation', '%'], ['wsite', 'Power of the whole site', 'kW'], ['wmax', 'Highest GPU reading', 'W'], ['mem', 'Peak GPU memory', 'GiB'], ['ranks', 'Ranks', ''], ['rounds', 'Rounds taken part in', ''], ['last', 'Last round taken part in', ''], ['given', 'Tokens contributed', 'B tok']];
     if (!SITES.some((q) => R.hw[q.id].wsite && R.hw[q.id].wsite.some((x) => x != null))) ROWS.splice(0, ROWS.length, ...ROWS.filter(([k]) => k !== 'wsite' && k !== 'wmax'));
-    else ROWS.splice(0, ROWS.length, ...ROWS.filter(([k]) => k !== 'watts'));
     if (R.corpus) { for (const r of rd.corpusReadings(LAST)) cells[r.key] = r; ROWS.push(...CROWS.map(([k, label]) => [k, label, ''])); }
     const td = (c) => `<td data-k="${c.key}"><span class="v${c.why ? ' none' : ''}">${c.why ? DASH : c.value}</span><span class="u${c.quiet ? ' vh' : ''}">${c.why || ''}</span></td>`;
     return `
@@ -407,7 +406,7 @@ function makeRun(D, raw) {
     <div class="dmain${moves ? '' : ' few'}">${figure({ view: '@dash', strip: true, labels: true, tracks: () => [
       boardLoss(),
       track({ title: `Throughput${SITES.length > 1 ? ' per site' : ''}`, unit: 'tok/s', series: per('tps'), aria: `Throughput per round for ${names}, in tokens a second.` }),
-      track({ title: 'Power of one GPU', unit: 'W', series: per('watts'), aria: `Power of one GPU per round for ${names}, in watts.` }),
+      SITES.some((q) => R.hw[q.id].wsite && R.hw[q.id].wsite.some((x) => x != null)) ? track({ title: `Power${SITES.length > 1 ? ' per site' : ''}, while training`, unit: 'kW', fmt: (v) => (v / 1000).toFixed(1), series: per('wsite'), aria: `Power of each whole site per round while its GPUs trained, for ${names}, in kilowatts.` }) : '',
       moves ? track({ title: 'Global batch size', unit: 'seq', series: [{ arr: R.gbs }], step: true, aria: `Global batch size per round. It took ${sizes.length} different values, from ${grp(Math.min(...sizes))} to ${grp(Math.max(...sizes))} sequences.` }) : '',
       track({ title: 'Site learning rate', unit: '× 1e-4', fmt: lrx, series: [{ arr: R.lr }], aria: `Learning rate per round, with a peak of ${lrx(peak)} times ten to the minus four.` }),
     ].filter(Boolean), cap: `The band on top is the tokens of each round${SITES.length > 1 ? ', by site' : ''}. A dotted line is a stretch with no round.${!moves && sizes.length ? ` The global batch size stayed at ${grp(sizes[0])} sequences.` : ''}` })}</div>
@@ -416,7 +415,7 @@ function makeRun(D, raw) {
       <thead><tr><th scope="col" class="small muted">For the round the gauge is on</th>${SITES.map((q) => `<th scope="col">${dot(q.hue)}${q.name}</th>`).join('')}</tr></thead>
       <tbody>${ROWS.map(([k, label, unit]) => `<tr><th scope="row">${label}${unit ? `<span class="u">, ${unit}</span>` : ''}</th>${SITES.map((q) => td(cells[`${k}:${q.id}`])).join('')}</tr>`).join('')}</tbody>
     </table>
-    <p class="small muted note">Round time is what the aggregator logged for the round; round interval is the time since the round before. Drift ratio is the size of a site's weight change in a round, relative to the weights it started from.${R.corpus ? ` ${CSITE}` : ''}</p></div>
+    <p class="small muted note">Round time is what the aggregator logged for the round; round interval is the time since the round before. Drift ratio is the size of a site's weight change in a round, relative to the weights it started from.${SITES.some((q) => R.hw[q.id].wsite && R.hw[q.id].wsite.some((x) => x != null)) ? ' Power is what the GPUs drew while they trained, from the training code or, for older rounds, from W&amp;B\u2019s monitoring of the node. A reading taken at the end of a round is not shown: the GPUs wait idle then.' : ''}${R.corpus ? ` ${CSITE}` : ''}</p></div>
     ${settings()}
   </div>
 </section>`;
@@ -453,7 +452,7 @@ function makeRun(D, raw) {
   const round = (a, d) => (a ? a.map((x) => (x == null ? null : +x.toFixed(d))) : null);
   const each = (o, f) => Object.fromEntries(Object.entries(o).map(([k, a]) => [k, f(a)]));
   const runjs = `window.RUN=${JSON.stringify({ ...R, step: undefined, loss: round(R.loss, 4), evl: round(R.evl, 4), drift: each(R.drift, (a) => round(a, 7)),
-    hw: each(R.hw, (h) => ({ tps: round(h.tps, 0), mfu: round(h.mfu, 1), mem: round(h.mem, 1), watts: round(h.watts, 0), wmax: round(h.wmax, 0), wsite: round(h.wsite, 0), sens: h.sens, tfl: round(h.tfl, 1), ranks: h.ranks })),
+    hw: each(R.hw, (h) => ({ tps: round(h.tps, 0), mfu: round(h.mfu, 1), mem: round(h.mem, 1), wsrc: h.wsrc, wmax: round(h.wmax, 0), wsite: round(h.wsite, 0), sens: h.sens, tfl: round(h.tfl, 1), ranks: h.ranks })),
     lr: round(R.lr, 8), secs: round(R.secs, 0) })};`;
 
   return { id: D.id, project: D.project, name: D.name, short, state: D.state, live, stalled: STALL, base, n, sites: SITES, t0: ts[0], t1: ts[LAST], med: MED, segs: segs.length,
@@ -466,9 +465,21 @@ function makeRun(D, raw) {
 const CHARW = 0.78;
 const CORPORA = fs.existsSync(path.join(DATA, 'corpus')) ? fs.readdirSync(path.join(DATA, 'corpus')).filter((f) => f.endsWith('.json')).map((f) => json(path.join(DATA, 'corpus', f), null)).filter((c) => c && c.ts && c.ts.length) : [];
 const corpusOf = (D) => CORPORA.find((c) => (c.project || D.project) === D.project && c.name.replace(/^darl-corpus-progress-/, '') === D.name.replace(/^central-(aggregator-)?/, '')) || null;
+/* Power while training: the training code's own figures where it sent them, else the ones the poller took from
+   W&B's GPU monitoring of the site's node (data/power/<run>.json). wsrc says which, per round. */
+function mergePower(D, P) {
+  for (const [sid, s] of Object.entries(D.sites || {})) {
+    const p = (P || {})[sid] || {}, n = (s.tok || []).length, code = (i) => s.wsite && s.wsite[i] != null, sys = (i) => p.wsite && p.wsite[i] != null;
+    const take = (k, i) => (code(i) ? s[k] && s[k][i] : sys(i) ? p[k] && p[k][i] : null) ?? null;
+    s.wsrc = Array.from({ length: n }, (_, i) => (code(i) ? 'code' : sys(i) ? 'wandb' : null));
+    const w = Array.from({ length: n }, (_, i) => take('wsite', i)), m = Array.from({ length: n }, (_, i) => take('wmax', i)), c = Array.from({ length: n }, (_, i) => take('sens', i));
+    s.wsite = w; s.wmax = m; s.sens = c;
+  }
+  return D;
+}
 const LOADED = INDEX.runs.filter((r) => !r.skip).map((r) => {
   const raw = fs.readFileSync(path.join(DATA, 'runs', `${r.id}.json`), 'utf8');
-  return { raw, D: { ...JSON.parse(raw), state: r.state, project: projectOf[r.id] } };
+  return { raw, D: mergePower({ ...JSON.parse(raw), state: r.state, project: projectOf[r.id] }, json(path.join(DATA, 'power', `${r.id}.json`), {})) };
 });
 const RUNS = LOADED.map(({ D, raw }) => makeRun(D, raw)).sort((a, b) => b.t1 - a.t1);
 const LIVE = RUNS.filter((r) => r.live);

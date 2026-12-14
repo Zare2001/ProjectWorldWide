@@ -15,11 +15,13 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wb  # noqa: E402
+import gpupower  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, 'data')
 RUNS = os.path.join(DATA, 'runs')
 CORPUS = os.path.join(DATA, 'corpus')
+POWER = os.path.join(DATA, 'power')
 SCHEMA = 4   # raise to refetch every run
 
 LIST = '''query($e:String!,$p:String!,$c:String){ project(name:$p, entityName:$e){ runCount
@@ -187,6 +189,19 @@ def one_pass(cfg):
     if set(known) != {r['id'] for r in runs}:
         changed = True
     write(os.path.join(DATA, 'workers.json'), {k: v for k, v in workers.items() if k in {r['id'] for r in runs}})
+    # power while training, from W&B's GPU monitoring of the workers, for rounds whose training code did not send it
+    try:
+        fresh = gpupower.refresh(cfg, DATA, [r for r in runs if r.get('skip') == 'worker'])
+    except Exception as e:  # the monitor samples are an extra: a failed read keeps the last ones and the pages go on
+        print('GPU samples not read:', type(e).__name__, str(e)[:200], flush=True)
+        fresh = False
+    if fresh or changed or not os.path.isdir(POWER):
+        for r in runs:
+            if not r.get('skip') and os.path.exists(os.path.join(RUNS, r['id'] + '.json')):
+                p = gpupower.rounds(DATA, read(os.path.join(RUNS, r['id'] + '.json'), {}) or {})
+                if p != read(os.path.join(POWER, r['id'] + '.json')):
+                    write(os.path.join(POWER, r['id'] + '.json'), p)
+                    changed = True
     write(os.path.join(DATA, 'index.json'), {'schema': SCHEMA, 'project': ', '.join(projects(cfg)), 'projects': projects(cfg), 'count': count, 'runs': runs})
     return changed, now
 
