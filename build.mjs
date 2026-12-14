@@ -57,7 +57,7 @@ function makeRun(D, raw) {
     gbs: D.gbs, gbt: D.gbt, lr: D.lr, steps: D.steps,
     loss: D.loss, evl: D.evl, tput: D.tput.map((v) => (v == null ? null : Math.round(v))), cum: D.cum, step: D.step,
     tok: pick('tok'), drift: pick('drift'), bs: pick('bs'), plan: PLAN,
-    hw: Object.fromEntries(SITES.map((s) => [s.id, { tps: D.sites[s.id].tps, mfu: D.sites[s.id].mfu, mem: D.sites[s.id].mem, watts: (D.sites[s.id].watts || []).map((v, i) => (D.sites[s.id].wsite && D.sites[s.id].wsite[i] != null ? null : v)), wmax: D.sites[s.id].wmax, wsite: D.sites[s.id].wsite, sens: D.sites[s.id].sens, tfl: D.sites[s.id].tfl, ranks: D.sites[s.id].ranks }])),
+    hw: Object.fromEntries(SITES.map((s) => [s.id, { tps: D.sites[s.id].tps, mfu: D.sites[s.id].mfu, mem: D.sites[s.id].mem, wsrc: D.sites[s.id].wsrc, wmax: D.sites[s.id].wmax, wsite: D.sites[s.id].wsite, sens: D.sites[s.id].sens, tfl: D.sites[s.id].tfl, ranks: D.sites[s.id].ranks }])),
   };
   /* the corpus at every round: the last row the corpus server logged up to that round, if one is close enough */
   const CP = corpusOf(D);
@@ -406,12 +406,11 @@ ${corpusSection()}
 ${next('training/', 'Loss, batch size and learning rate', 'Training')}`;
   }
 
-  const POWER = 'Newer training code reads every GPU every 10 steps and reports the draw of the whole site over the round and the highest single reading. On LUMI one sensor covers a card of two GPUs. Rounds from older code carry one reading of one GPU, taken when the round was reported.';
+  const POWER = 'Power is only what the GPUs drew while they trained. Newer training code reads every GPU every 10 steps. For older rounds it comes from W&B\u2019s monitoring of the same node, every 15 seconds or faster, counting only the moments its GPUs were busy; a site spread over more nodes than W&B watched is left out. A reading taken when a round was reported is not shown: the GPUs wait idle then. A site whose W&B runs carry no GPU monitoring, such as Frontier, has no power for older rounds. On LUMI one sensor covers a card of two GPUs.';
   function sitePage(s) {
     const v = rd.site(s.id, LAST), all = rd.siteReadings(s.id, LAST);
     const k = SITES.findIndex((x) => x.id === s.id), nx = SITES[k + 1];
     const hw = Object.values(R.hw[s.id]).some((a) => a && a.some((x) => x != null));
-    const power = R.hw[s.id].watts && R.hw[s.id].watts.some((x) => x != null);
     const whole = R.hw[s.id].wsite && R.hw[s.id].wsite.some((x) => x != null);
     return `
 <section class="state wrap">
@@ -422,8 +421,7 @@ ${next('training/', 'Loss, batch size and learning rate', 'Training')}`;
     <p class="lede" data-r="lede">${v.line}</p></div>
     <dl class="readings">${all.slice(0, 4).map(reading).join('')}</dl>
   </div>
-  ${figure({ focus: s.id, tracks: () => [whole ? track({ title: `Power of the whole ${s.name} site per round`, unit: 'kW', fmt: (v) => (v / 1000).toFixed(1), series: [{ hue: s.hue, arr: R.hw[s.id].wsite }], aria: `Power of the whole ${s.name} site per round, in kilowatts.` }) : '',
-    power ? track({ title: `Power of one ${s.name} GPU per round`, unit: 'W', series: [{ hue: s.hue, arr: R.hw[s.id].watts }], aria: `Power of one ${s.name} GPU per round, in watts.` }) : ''].filter(Boolean),
+  ${figure({ focus: s.id, tracks: () => [whole ? track({ title: `Power of the whole ${s.name} site per round`, unit: 'kW', fmt: (v) => (v / 1000).toFixed(1), series: [{ hue: s.hue, arr: R.hw[s.id].wsite }], aria: `Power of the whole ${s.name} site per round, in kilowatts.` }) : ''].filter(Boolean),
     cap: 'Thickness is tokens per round. Drift ratio is the size of this site\'s weight change in a round, relative to the weights it started from.' })}
 </section>${hw ? `
 <section class="sec wrap" aria-labelledby="hardware">
@@ -478,7 +476,7 @@ ${next('hardware/', 'Tokens a second and TFLOP/s, site by site', 'Hardware')}`;
   <ul class="rows" data-panel>${SITES.map((q, k) => `<li><a class="row hw" href="${base}${q.id}/" data-site="${q.id}" data-state="${rd.site(q.id, LAST).state}">
     <span class="nm display">${dot(q.hue)}<span>${q.name}</span></span>${all.slice(k * 5, k * 5 + 5).map(cell).join('')}
     <span class="ar" aria-hidden="true">→</span></a></li>`).join('')}</ul>
-  <p class="small muted note">A rank is one training process, normally on one GPU. Compute per rank is the arithmetic one rank did, in trillions of floating-point operations a second (TFLOP/s). Model FLOPs utilisation is the share of the GPU's peak arithmetic the training used. Power is the whole site's draw where the round reports it, else one GPU's. ${POWER} Each site's page has its GPU memory and its power over the run.</p>
+  <p class="small muted note">A rank is one training process, normally on one GPU. Compute per rank is the arithmetic one rank did, in trillions of floating-point operations a second (TFLOP/s). Model FLOPs utilisation is the share of the GPU's peak arithmetic the training used. ${POWER} Each site's page has its GPU memory and its power over the run.</p>
 </section>
 ${next('/runs/', 'Every run in the project', 'Runs')}`;
   }
@@ -513,7 +511,7 @@ ${next('/runs/', 'Every run in the project', 'Runs')}`;
   const round = (a, d) => (a ? a.map((x) => (x == null ? null : +x.toFixed(d))) : null);
   const each = (o, f) => Object.fromEntries(Object.entries(o).map(([k, a]) => [k, f(a)]));
   const runjs = `window.RUN=${JSON.stringify({ ...R, step: undefined, loss: round(R.loss, 4), evl: round(R.evl, 4), drift: each(R.drift, (a) => round(a, 7)),
-    hw: each(R.hw, (h) => ({ tps: round(h.tps, 0), mfu: round(h.mfu, 1), mem: round(h.mem, 1), watts: round(h.watts, 0), wmax: round(h.wmax, 0), wsite: round(h.wsite, 0), sens: h.sens, tfl: round(h.tfl, 1), ranks: h.ranks })),
+    hw: each(R.hw, (h) => ({ tps: round(h.tps, 0), mfu: round(h.mfu, 1), mem: round(h.mem, 1), wsrc: h.wsrc, wmax: round(h.wmax, 0), wsite: round(h.wsite, 0), sens: h.sens, tfl: round(h.tfl, 1), ranks: h.ranks })),
     lr: round(R.lr, 8) })};`;
 
   return { id: D.id, project: D.project, name: D.name, short, state: D.state, live, stalled: STALL, base, n, sites: SITES, t0: ts[0], t1: ts[LAST], med: MED, segs: segs.length,
@@ -526,9 +524,21 @@ ${next('/runs/', 'Every run in the project', 'Runs')}`;
 const CHARW = 0.52;
 const CORPORA = fs.existsSync(path.join(DATA, 'corpus')) ? fs.readdirSync(path.join(DATA, 'corpus')).filter((f) => f.endsWith('.json')).map((f) => json(path.join(DATA, 'corpus', f), null)).filter((c) => c && c.ts && c.ts.length) : [];
 const corpusOf = (D) => CORPORA.find((c) => (c.project || D.project) === D.project && c.name.replace(/^darl-corpus-progress-/, '') === D.name.replace(/^central-(aggregator-)?/, '')) || null;
+/* Power while training: the training code's own figures where it sent them, else the ones the poller took from
+   W&B's GPU monitoring of the site's node (data/power/<run>.json). wsrc says which, per round. */
+function mergePower(D, P) {
+  for (const [sid, s] of Object.entries(D.sites || {})) {
+    const p = (P || {})[sid] || {}, n = (s.tok || []).length, code = (i) => s.wsite && s.wsite[i] != null, sys = (i) => p.wsite && p.wsite[i] != null;
+    const take = (k, i) => (code(i) ? s[k] && s[k][i] : sys(i) ? p[k] && p[k][i] : null) ?? null;
+    s.wsrc = Array.from({ length: n }, (_, i) => (code(i) ? 'code' : sys(i) ? 'wandb' : null));
+    const w = Array.from({ length: n }, (_, i) => take('wsite', i)), m = Array.from({ length: n }, (_, i) => take('wmax', i)), c = Array.from({ length: n }, (_, i) => take('sens', i));
+    s.wsite = w; s.wmax = m; s.sens = c;
+  }
+  return D;
+}
 const LOADED = INDEX.runs.filter((r) => !r.skip).map((r) => {
   const raw = fs.readFileSync(path.join(DATA, 'runs', `${r.id}.json`), 'utf8');
-  return { raw, D: { ...JSON.parse(raw), state: r.state, project: projectOf[r.id] } };
+  return { raw, D: mergePower({ ...JSON.parse(raw), state: r.state, project: projectOf[r.id] }, json(path.join(DATA, 'power', `${r.id}.json`), {})) };
 });
 const RUNS = LOADED.map(({ D, raw }) => makeRun(D, raw)).sort((a, b) => b.t1 - a.t1);
 const LIVE = RUNS.filter((r) => r.live);
