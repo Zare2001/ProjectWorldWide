@@ -243,3 +243,11 @@ the merge and its GPUs are idle. Power on every page is what the GPUs drew while
 - Values from W&B monitoring say so in their unit ("W&B monitoring"). A round without a value shows the
   dash with "Not measured while training".
 - Power readings appear on every site page of a run once any site in it has power.
+
+## Change: two live runs at the same time
+
+When more than one aggregator run is live, the overview no longer jumps to whichever merged last. It
+stays on the live run that started last, and a list above it names every live run: its latest round
+and time, the sites in that round, the train loss, and a link to the other run's pages. A run with
+no round yet keeps its own line ("is live and has not logged a round yet"); it gets pages from its
+second round on, because one round gives no interval, rate or river to draw.
