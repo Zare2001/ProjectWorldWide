@@ -188,8 +188,24 @@ class FederatedTrainer:
             from datetime import timedelta
             from torchtitan.distributed.utils import set_pg_timeouts
             timeout_sec = getattr(self.job_config.comm, "train_timeout_seconds", 1800)
-            if hasattr(trainer, "world_mesh") and trainer.world_mesh is not None:
-                set_pg_timeouts(timedelta(seconds=timeout_sec), trainer.world_mesh)
+            # The mesh lives on `parallel_dims`, not on the trainer: torchtitan's
+            # Trainer keeps `world_mesh` as a local in __init__. This used to test
+            # `hasattr(trainer, "world_mesh")`, which is always False there, so the
+            # call was skipped without a word and every group -- the default one
+            # included -- kept comm.init_timeout_seconds (300s). Observed killing
+            # LUMI job 23885970 at step 1800: one rank blocked 450s in a Lustre
+            # write, and the 300s watchdog SIGABRTed the other seven.
+            world_mesh = getattr(getattr(trainer, "parallel_dims", None), "world_mesh", None)
+            if world_mesh is None:
+                world_mesh = getattr(trainer, "world_mesh", None)
+            if world_mesh is not None:
+                # A collective (barrier); every rank reaches start() -- see train.py.
+                set_pg_timeouts(timedelta(seconds=timeout_sec), world_mesh)
+            else:
+                logger.warning(
+                    "no device mesh found on the trainer; process-group timeouts stay "
+                    "at comm.init_timeout_seconds instead of %ss", timeout_sec,
+                )
         except Exception as exc:
             logger.warning("Could not set process group timeouts: %s", exc)
 
