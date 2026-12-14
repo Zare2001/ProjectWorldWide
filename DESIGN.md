@@ -244,3 +244,9 @@ single reading), `power_watts_site` (the sensors' means added up) and `power_sen
 - On LUMI one sensor covers a card of two GPUs, so "from N sensors" is half the ranks there. The note
   under the readings says so. If it equals the ranks, the driver reports the card on both halves and the
   site figure is doubled: that is visible on the page, not hidden.
+
+### Change: the per-GPU mean is not shown
+
+The training code's per-GPU round mean (`power_watts` from the newer code) is never shown. A run with the
+newer fields shows "Power of the whole site" and "Highest GPU reading" only; the build drops `watts` for
+every round that carries `wsite`, so the one-GPU chart keeps the old single readings only.

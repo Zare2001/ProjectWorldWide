@@ -178,13 +178,11 @@ export function reader(R) {
   const newPower = (h) => !!(h.wsite && h.wsite.some((x) => x != null));
   function power(h, at, why) {
     const site = at(h.wsite), n = at(h.sens), old = why === 'Not logged' ? 'Not reported by this round' : why;
-    const one = val('watts', 'Power of one GPU', at(h.watts), grp, site != null ? 'W, mean over the round' : 'W, one reading', why);
-    /* the two new readings appear once this run has a round that carries them */
+    /* a run with the newer fields shows the site and the highest reading; the per-GPU mean is never shown */
     return newPower(h) ? [
       val('wsite', 'Power of the whole site', site, kw, n ? `kW from ${n} ${n === 1 ? 'sensor' : 'sensors'}` : 'kW', old),
-      one,
       val('wmax', 'Highest GPU reading', at(h.wmax), grp, 'W', old),
-    ] : [one];
+    ] : [val('watts', 'Power of one GPU', at(h.watts), grp, 'W, one reading', why)];
   }
   function siteReadings(id, i) {
     const p = present(id, i), why = p ? 'Not logged' : 'Absent', h = R.hw[id];
