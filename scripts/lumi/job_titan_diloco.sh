@@ -145,6 +145,18 @@ if command -v curl >/dev/null 2>&1; then
     esac
 fi
 
+# A chained successor re-registers under the same cluster id; wait (on the host, before
+# any GPU process) until the coordinator no longer sees the predecessor as live. Without
+# this, a link that starts while its predecessor's leases are still running out their
+# TTL is refused (ClusterBusy, HTTP 503), the client gives up after ~30 s and the whole
+# link is lost -- LUMI job 24484479 on 14 Dec, after a scancel whose SIGTERM release did
+# not complete. Same as scripts/etp/job_titan_diloco.sh; the cluster id matches
+# run_train.sh (--site lumi, plus -REPLICA when set).
+CLUSTER_ID="lumi${REPLICA:+-${REPLICA}}"
+python3 "${PWW_ROOT}/scripts/titan/wait_darl_free.py" \
+    --url "http://${CENTRAL_IP}:${PWW_DARL_PORT:-29510}" --cluster "${CLUSTER_ID}" \
+    || { echo "ERROR: cluster id ${CLUSTER_ID} is held by another live job" >&2; exit 1; }
+
 # LUMI kills jobs at walltime, which for a long DiLoCo run is the normal way a job
 # ends rather than an exception. Forwarding SIGTERM lets the DARL session release
 # its uncommitted spans immediately instead of the other site waiting out a full
