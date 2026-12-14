@@ -260,6 +260,7 @@ class FederatedTrainer:
         self._reported_nonfinite = False
 
         tokens_before = trainer.ntokens_seen
+        step_before = trainer.step
         steps_done = 0
         exhausted = False
         short_round = False
@@ -353,10 +354,28 @@ class FederatedTrainer:
             # this off-interval step, so force one -- via last_step, which is the only
             # forcing path upstream has, and only when it writes a full (resumable)
             # checkpoint rather than a model-only export.
-            force = short_round and not getattr(
+            #
+            # The same applies to a round that crosses a multiple of the checkpoint
+            # interval without landing on one. Upstream only saves when
+            # `step % interval == 0`, so once a short round knocks the step off the
+            # interval grid (H=200, interval=100: a 167-step epoch-tail round leaves
+            # every later round ending on ...67) no round ever checkpoints again, and
+            # under the 'checkpoint' policy no round ever commits its DARL blocks.
+            # Observed in the v2-28b run: zero commits for all of epoch 3 while
+            # every round merged normally.
+            crossed = self._crossed_checkpoint_interval(step_before, trainer.step)
+            force = (short_round or crossed) and not getattr(
                 trainer.checkpointer, "last_save_model_only", False)
             wrote = self._will_checkpoint(trainer.step, last_step or force)
             trainer.checkpointer.save(trainer.step, last_step=last_step or force)
+            if force and wrote and not last_step:
+                # Upstream's last-step save returns before `_purge_stale_checkpoints`
+                # -- harmless once at the end of training, but a forced save can now
+                # happen every round, and without the purge keep_latest_k stops
+                # applying and full checkpoints pile up until the disk is full.
+                purge = getattr(trainer.checkpointer, "_purge_stale_checkpoints", None)
+                if purge is not None:
+                    purge()
             # A phase whose loss went non-finite trained nothing usable, so its blocks
             # must go back to the pool rather than be marked durable.
             #
@@ -815,6 +834,17 @@ class FederatedTrainer:
         """
         policy = getattr(getattr(self.job_config, "darl", None), "commit_policy", "")
         return policy == "consumption"
+
+    def _crossed_checkpoint_interval(self, step_before: int, step_after: int) -> bool:
+        """Whether (step_before, step_after] contains a multiple of the checkpoint interval.
+
+        Stepping over an interval boundary is as much "time to checkpoint" as landing
+        on one; upstream's `curr_step % interval == 0` only sees the latter.
+        """
+        interval = int(getattr(self.trainer.checkpointer, "interval", 0) or 0)
+        if interval <= 0 or step_after <= step_before:
+            return False
+        return step_after // interval > step_before // interval
 
     def _will_checkpoint(self, step: int, last_step: bool) -> bool:
         """Whether `checkpointer.save(step, last_step)` is about to write.
