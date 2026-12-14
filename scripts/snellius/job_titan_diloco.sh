@@ -117,6 +117,18 @@ if command -v curl >/dev/null 2>&1; then
     esac
 fi
 
+# A chained successor re-registers under the same cluster id; wait (on the host, before
+# any GPU process) until the coordinator no longer sees the predecessor as live. Without
+# this, a link that starts while its predecessor's leases are still running out their
+# TTL is refused (ClusterBusy, HTTP 503), the client gives up after ~30 s and the whole
+# link is lost -- and its early exit pulls the next link forward into the same refusal.
+# Same as the ETP, Frontier and LUMI scripts; the cluster id matches run_train.sh
+# (--site snellius, plus -REPLICA when set).
+CLUSTER_ID="snellius${REPLICA:+-${REPLICA}}"
+python3 "${PWW_ROOT}/scripts/titan/wait_darl_free.py" \
+    --url "http://${CENTRAL_IP}:${PWW_DARL_PORT:-29510}" --cluster "${CLUSTER_ID}" \
+    || { echo "ERROR: cluster id ${CLUSTER_ID} is held by another live job" >&2; exit 1; }
+
 # Releasing the DARL leases on SIGTERM returns the tail to the pool in
 # milliseconds instead of after a full TTL, which is the difference between the
 # other site idling for a quarter of an hour at every walltime kill and not idling
