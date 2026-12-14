@@ -57,7 +57,7 @@ function makeRun(D, raw) {
     gbs: D.gbs, gbt: D.gbt, lr: D.lr, steps: D.steps,
     loss: D.loss, evl: D.evl, tput: D.tput.map((v) => (v == null ? null : Math.round(v))), cum: D.cum, step: D.step,
     tok: pick('tok'), drift: pick('drift'), bs: pick('bs'), plan: PLAN,
-    hw: Object.fromEntries(SITES.map((s) => [s.id, { tps: D.sites[s.id].tps, mfu: D.sites[s.id].mfu, mem: D.sites[s.id].mem, watts: D.sites[s.id].watts, wmax: D.sites[s.id].wmax, wsite: D.sites[s.id].wsite, sens: D.sites[s.id].sens, tfl: D.sites[s.id].tfl, ranks: D.sites[s.id].ranks }])),
+    hw: Object.fromEntries(SITES.map((s) => [s.id, { tps: D.sites[s.id].tps, mfu: D.sites[s.id].mfu, mem: D.sites[s.id].mem, watts: (D.sites[s.id].watts || []).map((v, i) => (D.sites[s.id].wsite && D.sites[s.id].wsite[i] != null ? null : v)), wmax: D.sites[s.id].wmax, wsite: D.sites[s.id].wsite, sens: D.sites[s.id].sens, tfl: D.sites[s.id].tfl, ranks: D.sites[s.id].ranks }])),
   };
   /* the corpus at every round: the last row the corpus server logged up to that round, if one is close enough */
   const CP = corpusOf(D);
@@ -406,7 +406,7 @@ ${corpusSection()}
 ${next('training/', 'Loss, batch size and learning rate', 'Training')}`;
   }
 
-  const POWER = 'Newer training code reads every GPU every 10 steps and reports the mean over the round, the highest reading and the sum for the site. On LUMI one sensor covers a card of two GPUs. Rounds from older code carry one reading of one GPU, taken when the round was reported.';
+  const POWER = 'Newer training code reads every GPU every 10 steps and reports the draw of the whole site over the round and the highest single reading. On LUMI one sensor covers a card of two GPUs. Rounds from older code carry one reading of one GPU, taken when the round was reported.';
   function sitePage(s) {
     const v = rd.site(s.id, LAST), all = rd.siteReadings(s.id, LAST);
     const k = SITES.findIndex((x) => x.id === s.id), nx = SITES[k + 1];
