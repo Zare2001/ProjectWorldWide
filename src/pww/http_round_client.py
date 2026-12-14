@@ -106,24 +106,74 @@ class HttpRoundClient:
         return self._post("/join", {"cluster": self.cluster_id, "ranks": ranks},
                           budget=self.budget)
 
-    def start_heartbeat(self, ranks: int, every: float = 20.0) -> None:
+    def _post_once(self, route: str, payload: dict, *, timeout: float) -> dict:
+        """One POST, no retries. Raises on any failure."""
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["X-DARL-Token"] = self.token
+        request = urllib.request.Request(
+            f"{self.url}{route}", data=json.dumps(payload).encode(), headers=headers,
+            method="POST",
+        )
+        with self._opener.open(request, timeout=timeout) as response:
+            return json.loads(response.read() or b"{}")
+
+    def start_heartbeat(self, ranks: int, every: float = 10.0, *,
+                        timeout: float = 15.0, max_inflight: int = 3) -> None:
         """Keep saying "still here" while the inner phase runs.
 
         Without this the server cannot tell a site that is training -- legitimately
         silent for the whole of H steps, minutes at a time -- from one that has died.
         Its only alternative would be to wait out round_timeout for every dead site,
         which at 1800s is half an hour of every other site idling per round.
+
+        Each beat is an independent single attempt with a short timeout, started on
+        its own every `every` seconds, rather than one call that retries. Behind the
+        OLCF proxy a retrying call blocked for up to 3.5 min (six attempts at a 30s
+        timeout plus backoff) while the proxy was down, and the next beat could not
+        start until it gave up -- so a proxy that came back for a few seconds was
+        missed, and the server's liveness window ran out mid-round (Frontier, round
+        662 on 14 Dec: ~230s without a heartbeat through, dropped while training
+        normally). Firing on a fixed clock means any brief window in which the proxy
+        works refreshes liveness. `max_inflight` bounds the threads a hung proxy can
+        pile up.
         """
+        payload = {"cluster": self.cluster_id, "ranks": ranks}
+        lock = threading.Lock()
+        state = {"inflight": 0, "last_ok": time.monotonic(), "next_warn": 60.0}
+
+        def attempt() -> None:
+            error: Exception | None = None
+            try:
+                self._post_once("/join", payload, timeout=timeout)
+            except Exception as exc:                                 # noqa: BLE001
+                # Never fatal: the round itself is what matters, and a missed
+                # heartbeat costs at most one round of membership.
+                error = exc
+            with lock:
+                state["inflight"] -= 1
+                now = time.monotonic()
+                silent = now - state["last_ok"]
+                if error is None:
+                    if state["next_warn"] > 60.0:
+                        logger.info("heartbeat reached the round server again after "
+                                    "%.0fs without one", silent)
+                    state["last_ok"] = now
+                    state["next_warn"] = 60.0
+                elif silent >= state["next_warn"]:
+                    # Once a minute while it lasts, not once per failed beat.
+                    logger.warning("no heartbeat has reached the round server for %.0fs "
+                                   "(%s); still trying every %.0fs", silent, error, every)
+                    state["next_warn"] += 60.0
+
         def beat() -> None:
             while True:
                 time.sleep(every)
-                try:
-                    self._post("/join", {"cluster": self.cluster_id, "ranks": ranks},
-                               timeout=30.0)
-                except Exception:                                    # noqa: BLE001
-                    # Never fatal: the round itself is what matters, and a missed
-                    # heartbeat costs at most one round of membership.
-                    pass
+                with lock:
+                    if state["inflight"] >= max_inflight:
+                        continue
+                    state["inflight"] += 1
+                threading.Thread(target=attempt, daemon=True).start()
 
         threading.Thread(target=beat, daemon=True).start()
 
