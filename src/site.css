@@ -129,6 +129,7 @@ main{display:block}
 .readings{display:grid;grid-template-columns:repeat(4,1fr);gap:0 var(--gap);margin-top:clamp(2rem,4vw,3.5rem)}
 .readings.three{grid-template-columns:repeat(3,1fr)}
 .readings.six{margin-top:0;grid-template-columns:repeat(6,1fr)}
+.readings.six.eight{grid-template-columns:repeat(4,1fr)}
 .readings.six .reading .v{font-size:clamp(1.75rem,3.1vw,3.1rem)}
 .readings.six .reading dd{flex-wrap:wrap}
 .reading{position:relative;padding-top:.8rem;min-width:0}
@@ -305,6 +306,7 @@ main{display:block}
 
 @media (max-width:1099px){
   .readings.six{grid-template-columns:repeat(3,1fr);gap:1.5rem var(--gap)}
+  .readings.six.eight{grid-template-columns:repeat(4,1fr)}
   .row{grid-template-columns:minmax(0,4fr) minmax(0,4fr) minmax(0,4fr) 2.5rem}
   .hero{display:block}
   .hero .readings{grid-template-columns:repeat(4,1fr);margin-top:1.75rem}
@@ -333,6 +335,7 @@ main{display:block}
   :root{--gut:5.1rem}
   .ylab{font-size:.72rem;left:calc(100% + .4rem)}
   .readings.six{grid-template-columns:repeat(2,1fr)}
+  .readings.six.eight{grid-template-columns:repeat(2,1fr)}
   .hero .reading dd{flex-wrap:wrap;white-space:normal}
   .row.hw[data-state=absent] .cell~.cell{display:none}
   .hero.sub .h1{min-height:2.05em}

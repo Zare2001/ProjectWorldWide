@@ -57,7 +57,7 @@ function makeRun(D, raw) {
     gbs: D.gbs, gbt: D.gbt, lr: D.lr, steps: D.steps,
     loss: D.loss, evl: D.evl, tput: D.tput.map((v) => (v == null ? null : Math.round(v))), cum: D.cum, step: D.step,
     tok: pick('tok'), drift: pick('drift'), bs: pick('bs'), plan: PLAN,
-    hw: Object.fromEntries(SITES.map((s) => [s.id, { tps: D.sites[s.id].tps, mfu: D.sites[s.id].mfu, mem: D.sites[s.id].mem, watts: D.sites[s.id].watts, tfl: D.sites[s.id].tfl, ranks: D.sites[s.id].ranks }])),
+    hw: Object.fromEntries(SITES.map((s) => [s.id, { tps: D.sites[s.id].tps, mfu: D.sites[s.id].mfu, mem: D.sites[s.id].mem, watts: D.sites[s.id].watts, wmax: D.sites[s.id].wmax, wsite: D.sites[s.id].wsite, sens: D.sites[s.id].sens, tfl: D.sites[s.id].tfl, ranks: D.sites[s.id].ranks }])),
   };
   /* the corpus at every round: the last row the corpus server logged up to that round, if one is close enough */
   const CP = corpusOf(D);
@@ -406,11 +406,13 @@ ${corpusSection()}
 ${next('training/', 'Loss, batch size and learning rate', 'Training')}`;
   }
 
+  const POWER = 'Newer training code reads every GPU every 10 steps and reports the mean over the round, the highest reading and the sum for the site. On LUMI one sensor covers a card of two GPUs. Rounds from older code carry one reading of one GPU, taken when the round was reported.';
   function sitePage(s) {
     const v = rd.site(s.id, LAST), all = rd.siteReadings(s.id, LAST);
     const k = SITES.findIndex((x) => x.id === s.id), nx = SITES[k + 1];
     const hw = Object.values(R.hw[s.id]).some((a) => a && a.some((x) => x != null));
     const power = R.hw[s.id].watts && R.hw[s.id].watts.some((x) => x != null);
+    const whole = R.hw[s.id].wsite && R.hw[s.id].wsite.some((x) => x != null);
     return `
 <section class="state wrap">
   ${tabs('', false, s)}
@@ -420,13 +422,14 @@ ${next('training/', 'Loss, batch size and learning rate', 'Training')}`;
     <p class="lede" data-r="lede">${v.line}</p></div>
     <dl class="readings">${all.slice(0, 4).map(reading).join('')}</dl>
   </div>
-  ${figure({ focus: s.id, tracks: () => power ? [track({ title: `Power of one ${s.name} GPU per round`, unit: 'W', series: [{ hue: s.hue, arr: R.hw[s.id].watts }], aria: `Power of one ${s.name} GPU per round, in watts.` })] : [],
+  ${figure({ focus: s.id, tracks: () => [whole ? track({ title: `Power of the whole ${s.name} site per round`, unit: 'kW', fmt: (v) => (v / 1000).toFixed(1), series: [{ hue: s.hue, arr: R.hw[s.id].wsite }], aria: `Power of the whole ${s.name} site per round, in kilowatts.` }) : '',
+    power ? track({ title: `Power of one ${s.name} GPU per round`, unit: 'W', series: [{ hue: s.hue, arr: R.hw[s.id].watts }], aria: `Power of one ${s.name} GPU per round, in watts.` }) : ''].filter(Boolean),
     cap: 'Thickness is tokens per round. Drift ratio is the size of this site\'s weight change in a round, relative to the weights it started from.' })}
 </section>${hw ? `
 <section class="sec wrap" aria-labelledby="hardware">
   <div class="sechead"><h2 class="h2 display" id="hardware">Hardware</h2><p class="small muted">As ${s.name} reported it with the round the gauge is on.</p></div>
-  <dl class="readings six" data-panel>${all.slice(4).map(reading).join('')}</dl>
-  <p class="small muted note">Model FLOPs utilisation is the share of the GPU's peak arithmetic the training used. Memory is the most the job reserved on a GPU. Power is one GPU's draw when the round was reported. A rank is one training process, normally on one GPU, and compute per rank is its arithmetic in trillions of floating-point operations a second.</p>
+  <dl class="readings six${all.length > 10 ? ' eight' : ''}" data-panel>${all.slice(4).map(reading).join('')}</dl>
+  <p class="small muted note">Model FLOPs utilisation is the share of the GPU's peak arithmetic the training used. Memory is the most the job reserved on a GPU. A rank is one training process, normally on one GPU, and compute per rank is its arithmetic in trillions of floating-point operations a second. ${POWER}</p>
 </section>` : ''}
 <div class="wrap"><a class="next${nx ? '' : ' is-back'}" href="${nx ? `${base}${nx.id}/` : base}"><span class="go"><span class="small muted">${nx ? 'Next site' : 'Back to'}</span><br><span class="nm display">${nx ? dot(nx.hue) : ''}<span>${nx ? nx.name : 'River'}</span></span></span><span class="ar${nx ? '' : ' back'}" aria-hidden="true">${nx ? '→' : '←'}</span></a></div>`;
   }
@@ -471,11 +474,11 @@ ${next('hardware/', 'Tokens a second and TFLOP/s, site by site', 'Hardware')}`;
 </section>
 <section class="sec wrap" aria-labelledby="persite">
   <div class="sechead"><h2 class="h2 display" id="persite">${SITES.length === 1 ? 'The site' : 'Site by site'}</h2><p class="small muted">As reported with the round the gauge is on.</p></div>
-  <p class="rhead hwhead small muted" aria-hidden="true"><span>Site</span><span>Throughput</span><span>Compute per rank</span><span>Model FLOPs utilisation</span><span>Power of one GPU</span><span>Ranks</span><span></span></p>
+  <p class="rhead hwhead small muted" aria-hidden="true"><span>Site</span><span>Throughput</span><span>Compute per rank</span><span>Model FLOPs utilisation</span><span>Power</span><span>Ranks</span><span></span></p>
   <ul class="rows" data-panel>${SITES.map((q, k) => `<li><a class="row hw" href="${base}${q.id}/" data-site="${q.id}" data-state="${rd.site(q.id, LAST).state}">
     <span class="nm display">${dot(q.hue)}<span>${q.name}</span></span>${all.slice(k * 5, k * 5 + 5).map(cell).join('')}
     <span class="ar" aria-hidden="true">→</span></a></li>`).join('')}</ul>
-  <p class="small muted note">A rank is one training process, normally on one GPU. Compute per rank is the arithmetic one rank did, in trillions of floating-point operations a second (TFLOP/s). Model FLOPs utilisation is the share of the GPU's peak arithmetic the training used. Power is one GPU's draw when the round was reported. Each site's page has its GPU memory and its power over the run.</p>
+  <p class="small muted note">A rank is one training process, normally on one GPU. Compute per rank is the arithmetic one rank did, in trillions of floating-point operations a second (TFLOP/s). Model FLOPs utilisation is the share of the GPU's peak arithmetic the training used. Power is the whole site's draw where the round reports it, else one GPU's. ${POWER} Each site's page has its GPU memory and its power over the run.</p>
 </section>
 ${next('/runs/', 'Every run in the project', 'Runs')}`;
   }
@@ -510,7 +513,7 @@ ${next('/runs/', 'Every run in the project', 'Runs')}`;
   const round = (a, d) => (a ? a.map((x) => (x == null ? null : +x.toFixed(d))) : null);
   const each = (o, f) => Object.fromEntries(Object.entries(o).map(([k, a]) => [k, f(a)]));
   const runjs = `window.RUN=${JSON.stringify({ ...R, step: undefined, loss: round(R.loss, 4), evl: round(R.evl, 4), drift: each(R.drift, (a) => round(a, 7)),
-    hw: each(R.hw, (h) => ({ tps: round(h.tps, 0), mfu: round(h.mfu, 1), mem: round(h.mem, 1), watts: round(h.watts, 0), tfl: round(h.tfl, 1), ranks: h.ranks })),
+    hw: each(R.hw, (h) => ({ tps: round(h.tps, 0), mfu: round(h.mfu, 1), mem: round(h.mem, 1), watts: round(h.watts, 0), wmax: round(h.wmax, 0), wsite: round(h.wsite, 0), sens: h.sens, tfl: round(h.tfl, 1), ranks: h.ranks })),
     lr: round(R.lr, 8) })};`;
 
   return { id: D.id, project: D.project, name: D.name, short, state: D.state, live, stalled: STALL, base, n, sites: SITES, t0: ts[0], t1: ts[LAST], med: MED, segs: segs.length,

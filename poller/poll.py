@@ -35,7 +35,9 @@ RUN_FIELDS = {'round': 'round', 'ts': '_timestamp', 'loss': 'train/loss', 'evl':
               'secs': 'train/round_seconds', 'total': 'train/tokens_this_round', 'gbs': 'train/global_batch_size',
               'gbt': 'train/global_batch_tokens', 'lr': 'train/lr', 'steps': 'train/steps_this_round'}
 SITE_FIELDS = {'tok': 'tokens_this_round', 'drift': 'drift_ratio', 'tps': 'tokens_per_s', 'mfu': 'mfu_pct',
-               'mem': 'peak_memory_gib', 'watts': 'power_watts', 'tfl': 'tflops_per_rank', 'ranks': 'dp_degree', 'bs': 'batch_size'}
+               'mem': 'peak_memory_gib', 'watts': 'power_watts', 'tfl': 'tflops_per_rank', 'ranks': 'dp_degree', 'bs': 'batch_size',
+               # power from the newer training code: the round's mean per sensor, its highest reading, the site's sum
+               'wmax': 'power_watts_max', 'wsite': 'power_watts_site', 'sens': 'power_sensors'}
 # what a run page says about the aggregator itself, and what the worker runs say about the model they train
 AGG_CONF = ['server_learning_rate', 'server_momentum', 'protocol', 'transport', 'num_rounds', 'round_timeout', 'min_clients', 'config']
 WORKER_CONF = ['model.name', 'model.flavor', 'model.hf_assets_path', 'training.seq_len', 'training.dataset_path', 'training.dtype',
