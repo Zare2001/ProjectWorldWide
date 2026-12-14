@@ -663,6 +663,21 @@ overrides   : ${overrides[*]:-<none>} ${EXTRA[*]:-}
 EOF
 echo "=============================================================="
 
+# Where `--tee` puts each rank's stdout/stderr files: node-local, never the shared
+# filesystem. With --tee every rank's log line is a synchronous write to its own file
+# under torchrun's log dir, which defaults to $TMPDIR -- and env.sh points TMPDIR at
+# scratch. So a rank that logs between two collectives is one Lustre hiccup away from
+# stalling the whole cluster: on LUMI job 23885970 rank 5 sat 450s inside
+# `logger.info("validate step ...")` while the other seven waited in the next
+# all-reduce until the watchdog killed them. Nothing is lost by keeping these files
+# local, because --tee already copies every line into the job log.
+RANK_LOG_DIR="${PWW_RANK_LOG_DIR:-/tmp/pww-ranklogs-${USER:-pww}-${SLURM_JOB_ID:-$$}}"
+if ! mkdir -p "${RANK_LOG_DIR}" 2>/dev/null; then
+    echo "WARNING: cannot create ${RANK_LOG_DIR}; per-rank logs fall back to TMPDIR" >&2
+    RANK_LOG_DIR="${TMPDIR:-/tmp}"
+fi
+echo "rank logs   : ${RANK_LOG_DIR} (node-local, tee'd into this log)"
+
 # `python3 -m torch.distributed.run` rather than the torchrun entrypoint: inside
 # the LUMI container the console script is not always on PATH, and the module form
 # always is.
@@ -671,6 +686,7 @@ pww_run python3 -m torch.distributed.run \
     --nproc-per-node="${NPROC}" \
     --rdzv-backend=c10d \
     --rdzv-endpoint="${RDZV_ENDPOINT}" \
+    --log-dir "${RANK_LOG_DIR}" \
     --role rank --tee 3 \
     -m pww.titan.train \
     --job.config-file "${CONFIG}" \
