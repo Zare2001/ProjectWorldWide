@@ -681,3 +681,9 @@ main{flex:1 0 auto}
 .livelist + p{margin:.35rem 0 0}
 @media (max-width:720px){.livelist li{grid-template-columns:1fr;gap:.15rem}.livelist .lgo{justify-self:start;margin-top:.2rem}}
 .livenote{margin-bottom:1rem}
+
+/* the per-site table stays inside its column: values may wrap at their own spaces ("1,599 of / 1,690"),
+   numbers never break, and if a narrow screen still cannot fit it, the table scrolls inside its box */
+.sites td{white-space:normal}
+.sites thead th{white-space:normal}
+.dsites{overflow-x:auto}
