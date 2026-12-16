@@ -1444,7 +1444,8 @@ if HAS_FLWR:
             if solo:
                 log(INFO,
                     "Round %s: single fresh contributor (%s), applying outer step at "
-                    "eta=1.0, beta=%.2f (configured eta=%.2f, beta=%.2f)",
+                    "eta=1.0, beta=%.2f, no outer weight decay (configured eta=%.2f, "
+                    "beta=%.2f)",
                     server_round, fresh_candidates[0].cluster, beta,
                     self.server_learning_rate, self.server_momentum)
             elif self.merge_round < self.momentum_warmup_rounds:
@@ -1456,7 +1457,15 @@ if HAS_FLWR:
 
             step_inc = max((item.steps for item in fresh_candidates), default=0)
             outer_wd_factor = 0.0
-            if self.outer_weight_decay > 0.0 and step_inc > 0 and self._lr_last > 0.0:
+            # Not on a solo round. With one contributor the outer step is that site's own
+            # delta at eta=1, beta=0 -- plain single-site training, whose inner AdamW has
+            # already applied weight decay over the same steps. Decaying again here
+            # doubles it, and without momentum amplifying the update nothing outweighs
+            # it: run v2-28b-b, LUMI alone for rounds 194-279 on 15 Dec, drift rose
+            # 0.034 -> 0.097 (||w|| shrinking ~0.9% per round) and training loss 2.97 ->
+            # 3.07. Multi-contributor rounds keep the decay as configured.
+            if self.outer_weight_decay > 0.0 and step_inc > 0 and self._lr_last > 0.0 \
+                    and not solo:
                 outer_wd_factor = min(0.25, self.outer_weight_decay * step_inc * self._lr_last)
 
             try:
@@ -1712,7 +1721,8 @@ if HAS_FLWR:
             if solo:
                 log(INFO,
                     "Round %s: single contributor (%s), applying outer step at "
-                    "eta=1.0, beta=%.2f (configured eta=%.2f, beta=%.2f)",
+                    "eta=1.0, beta=%.2f, no outer weight decay (configured eta=%.2f, "
+                    "beta=%.2f)",
                     server_round,
                     usable[0][1].metrics.get(proto.CLUSTER, "?"),
                     beta,
@@ -1756,7 +1766,9 @@ if HAS_FLWR:
 
             steps_taken = [int(res.metrics.get(proto.STEPS, 0)) for _, res in usable]
             step_increment = max(steps_taken, default=0)
-            if self.outer_weight_decay > 0.0 and step_increment > 0 and self._lr_last > 0.0:
+            # Not on a solo round: see the blob-path merge above for why.
+            if self.outer_weight_decay > 0.0 and step_increment > 0 and self._lr_last > 0.0 \
+                    and not solo:
                 wd_scale = 1.0 - min(0.25, self.outer_weight_decay * step_increment * self._lr_last)
                 for idx in range(len(w_next)):
                     if w_next[idx].ndim >= 2:

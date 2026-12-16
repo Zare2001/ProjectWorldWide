@@ -970,7 +970,55 @@ def _():
             assert torch.allclose(w1d, torch.ones_like(w1d), atol=1e-6), w1d
 
 
-@check("Fix #4b: _apply_exclude_1d_weight_decay isolates 1D RMSNorm/bias params and preserves LR schedule")
+@check("Fix #4c: no outer weight decay on a solo round; multi-contributor rounds still decay")
+def _():
+    from flwr.common import Code, FitRes, Parameters, Status
+    from pww.central.strategy import FedMom
+
+    def result(r, cid):
+        dname = proto.delta_blob("solo", r, cid)
+        _write_pww(blobs / dname, {"weight": torch.zeros((4, 4), dtype=torch.float32)})
+        return (None, FitRes(
+            status=Status(code=Code.OK, message=""),
+            parameters=Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE),
+            num_examples=1000,
+            metrics={proto.CLUSTER: cid, proto.DELTA_BLOB: dname,
+                     proto.BASE_ROUND: r, proto.STEPS: 100, "lr": 3e-4},
+        ))
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        blobs = root / "blobs"
+        blobs.mkdir()
+        state = GlobalState(root / "state")
+        state.initialise_from_file(_write_pww(
+            root / "init.pww", {"weight": torch.ones((4, 4), dtype=torch.float32)}))
+        # Defaults as the v2-28b config runs them: solo_full_step on, solo_momentum 0.
+        strategy = FedMom(
+            transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+            blob_url="http://127.0.0.1:9999", run_id="solo",
+            server_learning_rate=0.7, server_momentum=0.9, outer_weight_decay=0.1,
+        )
+        # Round 1 seeds _lr_last (decay needs a known lr), with two sites.
+        strategy.aggregate_fit(1, [result(0, "a"), result(0, "b")], [])
+        with state.open_global() as tf:
+            after_multi = float(tf.get("weight", torch.float32)[0, 0])
+        assert after_multi < 1.0, after_multi          # multi-site round decays
+
+        # Five solo rounds of zero delta: the weights must not move at all.
+        for r in range(1, 6):
+            strategy.aggregate_fit(r + 1, [result(r, "a")], [])
+        with state.open_global() as tf:
+            after_solo = float(tf.get("weight", torch.float32)[0, 0])
+        assert abs(after_solo - after_multi) < 1e-6, (after_multi, after_solo)
+
+        # And a two-site round afterwards decays again.
+        strategy.aggregate_fit(7, [result(6, "a"), result(6, "b")], [])
+        with state.open_global() as tf:
+            assert float(tf.get("weight", torch.float32)[0, 0]) < after_solo - 1e-6
+
+
+@check("Fix #4b:_apply_exclude_1d_weight_decay isolates 1D RMSNorm/bias params and preserves LR schedule")
 def _():
     import types
     from pww.titan.train import _apply_exclude_1d_weight_decay
