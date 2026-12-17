@@ -82,6 +82,35 @@ class DARL:
     """Route coordinator RPCs through http_proxy. Needed only when the coordinator
     is outside the facility and the site forces egress through a gateway."""
 
+    stream_url: str = ""
+    """Read the token shards from an object store instead of local disk, for a corpus
+    no single site can hold. ``https://host/bucket/prefix`` (range requests against a
+    public-read or gateway-fronted bucket), ``s3://bucket/prefix`` (boto3, credentials
+    from the AWS_* environment) or a directory. The store must hold the same
+    ``manifest.json`` and shard files `tokenize_corpus` wrote. Empty keeps the local
+    reader and `training.dataset_path`. See titan/stream.py."""
+
+    stream_cache_dir: str = ""
+    """Where leased blocks are cached while they are trained. Holds about two leases.
+    Empty uses $PWW_STREAM_CACHE, else $TMPDIR/pww-stream-$USER. A directory shared by
+    all nodes lets one rank's download (and the leader's prefetch) serve every rank;
+    node-local storage works too, each node then fetching its own copy."""
+
+    stream_threads: int = 16
+    """Concurrent range requests per rank."""
+
+    stream_timeout_s: float = 300.0
+    """How long one phase may wait for its blocks before the phase is handed back.
+    Keep it under the collective timeout the span broadcast runs on."""
+
+    stream_max_failures: int = 5
+    """Consecutive phases that could not be staged before the job gives up. Above
+    DARL's max_attempts (3), so a single corrupt block is quarantined and the run
+    continues instead of dying on it."""
+
+    stream_use_proxy: bool = False
+    """Route object-store requests through http_proxy."""
+
 
 @dataclass
 class Flower:

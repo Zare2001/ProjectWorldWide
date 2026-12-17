@@ -158,6 +158,9 @@ class DARLDataSource:
         # the round's iteration without treating it as the end of the pass.
         self.round_break = False
         self._carry: list[int] = []
+        # The carry as it stood before the phase in hand was built, so that phase can
+        # be abandoned without losing the remainder it absorbed. See `abandon_phase`.
+        self._carry_before: list[int] = []
         self._phase_t0 = 0.0
 
     @property
@@ -189,6 +192,7 @@ class DARLDataSource:
 
         self.epoch = int(payload["epoch"])
         spans = [(lease_id, int(start), int(end)) for lease_id, start, end in payload["spans"]]
+        self._carry_before = list(self._carry)
         phase = self._build_phase(spans)
 
         if self.is_leader:
@@ -207,6 +211,51 @@ class DARLDataSource:
         if self.is_leader:
             get_logger().info("darl: %s", phase.describe())
         return phase
+
+    def agree_max(self, value: int) -> int:
+        """The maximum of `value` over every rank of the stream. Collective.
+
+        Lets ranks reach one verdict about something each of them did on its own --
+        staging a phase's data, in practice -- so they all train the phase or all
+        skip it. A rank that skipped alone would leave the others in an all-reduce
+        that never completes.
+        """
+        if self._broadcast_fn is not None or not dist.is_initialized() \
+                or self.world_size <= 1:
+            return int(value)
+        import torch
+
+        device = "cuda" if dist.get_backend(self.group) == "nccl" else "cpu"
+        box = torch.tensor([int(value)], dtype=torch.int64, device=device)
+        dist.all_reduce(box, op=dist.ReduceOp.MAX, group=self.group)
+        return int(box.item())
+
+    def abandon_phase(self, phase: Phase, *, counted: Sequence[str] = ()) -> int:
+        """Give back a phase that `next_phase` returned but no rank trained.
+
+        Call on every rank, at the same point: each restores the carried remainder
+        the phase had absorbed (those samples belong to earlier, trained blocks and
+        still have to be seen), and the leader releases the phase's leases -- only
+        those, so spans trained earlier in the round stay held for their commit.
+
+        `counted` names the leases whose release should count as a failed attempt
+        against their blocks, i.e. the ones holding data found to be corrupt. The
+        rest are released as this cluster's own fault and cost the blocks nothing.
+        `phase_index` is left advanced: it only seeds the local shuffle, and every
+        rank abandons identically. Returns blocks released (leader), else 0.
+        """
+        self._carry = list(self._carry_before)
+        self.blocks_seen -= phase.blocks
+        self.samples_seen -= phase.samples_global
+        self._phase_t0 = 0.0
+        if not self.is_leader:
+            return 0
+        counted_set = set(counted)
+        plain = [lid for lid in phase.lease_ids if lid not in counted_set]
+        released = self.session.release_spans(plain, count_attempt=False)
+        released += self.session.release_spans(
+            [lid for lid in phase.lease_ids if lid in counted_set], count_attempt=True)
+        return released
 
     def end_phase(self) -> None:
         """Close out a phase: record its duration so the TTL tracks reality.

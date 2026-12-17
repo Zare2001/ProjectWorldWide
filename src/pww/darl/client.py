@@ -45,7 +45,7 @@ import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable, Iterable
 
 from ..logging_utils import get_logger
 from .space import BlockSpace
@@ -433,6 +433,11 @@ class LeaseSession:
         # with a second acquire. See `take_prefetched`.
         self._prefetch_done = threading.Event()
         self._phase_started = 0.0
+        # Called on the prefetch thread with a granted Acquisition, so a streaming
+        # reader can start downloading the next lease's blocks while the current one
+        # trains (titan/stream.py). Exceptions from it are logged and dropped: staging
+        # ahead is an optimisation, and the phase that needs the data stages it again.
+        self.on_prefetch: Callable[[Acquisition], None] | None = None
 
         reply = self.client.register(space, ranks=ranks)
         self.epoch = int(reply.get("epoch", 0))
@@ -653,6 +658,11 @@ class LeaseSession:
             result: Acquisition | None = None
             try:
                 result = self.acquire(blocks, wait=False)
+                if result.granted and self.on_prefetch is not None:
+                    try:
+                        self.on_prefetch(result)
+                    except Exception as exc:                          # noqa: BLE001
+                        get_logger().warning("darl: on_prefetch hook failed: %s", exc)
             except DarlError as exc:
                 get_logger().warning("darl prefetch failed: %s", exc)
             finally:
@@ -753,6 +763,32 @@ class LeaseSession:
             targets = [(span.lease_id, span.consumed) for span in self.spans.values()
                        if span.valid and span.consumed > span.committed]
         return sum(self.commit(lease_id, through) for lease_id, through in targets)
+
+    def release_spans(self, lease_ids: Iterable[str], *,
+                      count_attempt: bool = False) -> int:
+        """Hand back specific leases, leaving every other held span alone.
+
+        For a phase that was acquired but never trained -- its data could not be
+        staged, say. `release_all` is wrong there: under the checkpoint policy the
+        session also holds spans from earlier phases of the same round, trained but
+        not yet committed, and returning those would let another cluster train blocks
+        whose work is about to be merged. Returns blocks released.
+        """
+        released = 0
+        for lease_id in lease_ids:
+            with self._lock:
+                if lease_id not in self.spans:
+                    continue
+            try:
+                reply = self.client.release(lease_id, count_attempt=count_attempt)
+            except DarlError as exc:
+                # Falls back to TTL expiry for this lease, like any failed release.
+                get_logger().warning("darl: release of %s failed: %s", lease_id, exc)
+                continue
+            with self._lock:
+                self.spans.pop(lease_id, None)
+            released += int(reply.get("released", 0))
+        return released
 
     def release_all(self, *, count_attempt: bool = True) -> int:
         """Hand back everything uncommitted. Wire this to SIGTERM.

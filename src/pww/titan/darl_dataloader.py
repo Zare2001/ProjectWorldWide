@@ -68,6 +68,7 @@ from ..darl.space import BlockSpace, blocks_for_phase
 from ..darl.torch_data import DARLDataSource, cluster_identity
 from ..logging_utils import get_logger
 from .shards import ShardedTokenCorpus, read_manifest, verify_compatible
+from .stream import StreamFetchError, StreamingTokenCorpus, chunks_for_spans
 
 logger = get_logger("pww.titan.darl_dataloader")
 
@@ -153,11 +154,13 @@ class DARLWindowDataset(IterableDataset, Stateful):
 
     def __init__(
         self,
-        corpus: ShardedTokenCorpus,
+        corpus: ShardedTokenCorpus | StreamingTokenCorpus,
         source: DARLDataSource,
         *,
         max_epochs: int = 1,
         commit_policy: str = CommitPolicy.CHECKPOINT,
+        stream_timeout_s: float = 300.0,
+        stream_max_failures: int = 5,
     ) -> None:
         if commit_policy not in CommitPolicy.ALL:
             raise ValueError(f"commit_policy must be one of {CommitPolicy.ALL}")
@@ -173,6 +176,19 @@ class DARLWindowDataset(IterableDataset, Stateful):
         # The leader ended this round early (see DARLDataSource.round_break). Not
         # exhaustion: the trainer closes the round, clears this, and iterates again.
         self.round_break = False
+        # Streaming state (titan/stream.py). Inert for the local reader.
+        self.streaming = isinstance(corpus, StreamingTokenCorpus)
+        self.stream_timeout_s = float(stream_timeout_s)
+        self.stream_max_failures = max(1, int(stream_max_failures))
+        self.stage_failures = 0
+        self.phases_abandoned = 0
+        self._prev_chunks: set[int] = set()
+        self._prev_stage_wall = 0.0
+        # Slack on the eviction bound. File mtimes come from another clock than
+        # time.time() -- the kernel's coarse one locally, the file server's on a shared
+        # cache -- and an mtime that reads a little early must not get a block that was
+        # just prefetched for the next phase deleted.
+        self.evict_margin_s = 30.0
 
     def __iter__(self) -> Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]]:
         while True:
@@ -207,6 +223,10 @@ class DARLWindowDataset(IterableDataset, Stateful):
                     return
                 continue
 
+            if self.streaming and not self._stage(phase):
+                # Handed back on every rank; ask the coordinator again.
+                continue
+
             self.phases_started += 1
             for index in phase.indices:
                 tokens = torch.from_numpy(self.corpus.window_tokens(index))
@@ -223,6 +243,86 @@ class DARLWindowDataset(IterableDataset, Stateful):
                 # `commit` and titan/trainer.py -- and the span stays held until a
                 # checkpoint is actually on disk.
                 self.source.commit()
+
+    def _stage(self, phase: Any) -> bool:
+        """Make this phase's blocks local. False means the phase was handed back.
+
+        Each rank stages on its own, then all ranks take one verdict, so they train
+        the phase together or skip it together -- a rank skipping alone would leave
+        the others waiting in the next all-reduce. The lease stays alive meanwhile:
+        the session's heartbeat thread does not depend on the training thread.
+
+        On failure only this phase's leases go back, and how depends on why:
+
+        * the store did not answer -- released without counting an attempt. Counting
+          would let a bad network quarantine good blocks after `max_attempts` tries.
+        * the bytes are not tokens -- the lease holding that block is released *with*
+          an attempt counted, which is what quarantine exists for. The cost is that a
+          lease is the unit of release, so the corrupt block's neighbours in the same
+          span are counted with it. Narrowing that needs a per-block report on the
+          coordinator, which does not exist yet.
+
+        Spans trained earlier in this round are untouched; they are still waiting for
+        their commit.
+        """
+        corpus = self.corpus
+        # From the indices, not the spans: the indices include the carried remainder
+        # of the previous phase, whose blocks may come from before a restart.
+        chunks = sorted({index // corpus.chunk_windows for index in phase.indices})
+        started_wall, started = time.time(), time.monotonic()
+        code, bad_chunk = 0, 0
+        try:
+            corpus.ensure(chunks, timeout=self.stream_timeout_s)
+        except StreamFetchError as exc:
+            code = 2 if exc.corrupt else 1
+            if exc.corrupt and exc.chunk is not None:
+                bad_chunk = exc.chunk + 1                  # 0 means "none"
+            logger.warning("stream: could not stage phase %d: %s", phase.index, exc)
+
+        code = self.source.agree_max(code)
+        if code == 0:
+            self.stage_failures = 0
+            if self.source.is_leader:
+                logger.info("stream: phase %d staged, %d block(s) in %.1fs",
+                            phase.index, len(chunks), time.monotonic() - started)
+            if self._prev_stage_wall:
+                # Everything older than the previous phase and in neither phase. The
+                # previous phase's blocks stay for the carried remainder.
+                corpus.evict(self._prev_chunks | set(chunks),
+                             older_than=self._prev_stage_wall - self.evict_margin_s)
+            self._prev_chunks, self._prev_stage_wall = set(chunks), started_wall
+            return True
+
+        counted: list[str] = []
+        if code == 2:
+            bad_chunk = self.source.agree_max(bad_chunk)
+            if bad_chunk:
+                counted = [
+                    lease_id for lease_id, start, end in phase.spans
+                    if bad_chunk - 1 in chunks_for_spans(
+                        self.source.space, [(lease_id, start, end)], phase.epoch)
+                ]
+        released = self.source.abandon_phase(phase, counted=counted)
+        self.stage_failures += 1
+        self.phases_abandoned += 1
+        if self.source.is_leader:
+            logger.warning(
+                "stream: phase %d handed back (%s), %d block(s) released; "
+                "%d consecutive failure(s)", phase.index,
+                "corrupt data, attempt counted" if code == 2 else "store unreachable, "
+                "no attempt counted", released, self.stage_failures,
+            )
+        if self.stage_failures >= self.stream_max_failures:
+            # The job is about to die. Give everything back as this cluster's fault
+            # first; otherwise it all expires on its TTL with an attempt counted.
+            self.source.release_unused(count_attempt=False)
+            raise RuntimeError(
+                f"stream: {self.stage_failures} consecutive phases could not be "
+                f"staged from {corpus.backend.describe()}; giving up"
+            )
+        # Same on every rank, so they re-enter the span broadcast together.
+        time.sleep(min(60.0, 10.0 * self.stage_failures))
+        return False
 
     def _advance_epoch(self) -> bool:
         """True if another epoch was opened and iteration should continue.
@@ -415,19 +515,39 @@ def build_darl_dataloader(
     darl_cfg = job_config.darl
     training = job_config.training
 
-    corpus_dir = training.dataset_path
-    if not corpus_dir:
-        raise ValueError(
-            "training.dataset_path must point at a pww token shard directory when "
-            "training.dataset is 'pww_tokens' -- build one with "
-            "`python3 -m pww.titan.tokenize_corpus`"
+    corpus: ShardedTokenCorpus | StreamingTokenCorpus
+    if darl_cfg.stream_url:
+        # The corpus stays in the object store; only leased blocks come here. The
+        # manifest is read from the store, and the same compatibility and digest
+        # checks run against it as against a local copy.
+        corpus = StreamingTokenCorpus.open(
+            darl_cfg.stream_url,
+            darl_cfg.stream_cache_dir or None,
+            chunk_windows=darl_cfg.block_size,
+            use_proxy=darl_cfg.stream_use_proxy,
+            threads=darl_cfg.stream_threads,
         )
-
-    manifest = read_manifest(corpus_dir)
-    verify_compatible(
-        manifest, seq_len=training.seq_len, assets_path=job_config.model.hf_assets_path
-    )
-    corpus = ShardedTokenCorpus(corpus_dir, manifest)
+        manifest = corpus.manifest
+        corpus_dir = corpus.describe()
+        verify_compatible(
+            manifest, seq_len=training.seq_len,
+            assets_path=job_config.model.hf_assets_path,
+        )
+    else:
+        corpus_dir = training.dataset_path
+        if not corpus_dir:
+            raise ValueError(
+                "training.dataset_path must point at a pww token shard directory when "
+                "training.dataset is 'pww_tokens' -- build one with "
+                "`python3 -m pww.titan.tokenize_corpus` -- or set darl.stream_url to "
+                "read the shards from an object store"
+            )
+        manifest = read_manifest(corpus_dir)
+        verify_compatible(
+            manifest, seq_len=training.seq_len,
+            assets_path=job_config.model.hf_assets_path,
+        )
+        corpus = ShardedTokenCorpus(corpus_dir, manifest)
 
     space = BlockSpace(
         num_samples=len(corpus),
@@ -482,6 +602,18 @@ def build_darl_dataloader(
             commit_policy=darl_cfg.commit_policy,
         )
         _release_on_sigterm(session)
+        if isinstance(corpus, StreamingTokenCorpus):
+            # Download the next lease's blocks while the current one trains. On a
+            # cache shared by all ranks this stages them for everyone; with node-local
+            # caches the other nodes fetch at the start of the phase instead.
+            def _stage_ahead(acquisition: Any, _corpus: StreamingTokenCorpus = corpus) -> None:
+                _corpus.prefetch(chunks_for_spans(
+                    space,
+                    [(span.lease_id, span.start, span.end) for span in acquisition.spans],
+                    acquisition.epoch,
+                ))
+
+            session.on_prefetch = _stage_ahead
 
     source = DARLDataSource(
         space,
@@ -501,5 +633,7 @@ def build_darl_dataloader(
         source,
         max_epochs=darl_cfg.epochs if infinite else 1,
         commit_policy=darl_cfg.commit_policy,
+        stream_timeout_s=darl_cfg.stream_timeout_s,
+        stream_max_failures=darl_cfg.stream_max_failures,
     )
     return DARLDataLoader(dataset, training.local_batch_size, dp_rank)
