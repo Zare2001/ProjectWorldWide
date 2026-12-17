@@ -224,7 +224,6 @@ run_2site_arm() {
             --jensen-lo 0.015
             --jensen-hi 0.06
             --jensen-warmup-rounds 3
-            --pure-eval-every 0
         )
     fi
 

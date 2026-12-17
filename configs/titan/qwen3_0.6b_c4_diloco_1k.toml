@@ -1,4 +1,4 @@
-# Qwen3 0.6B on C4, DARL-leased, cross-site DiLoCo 1k-step run via Flower + FedMom.
+# Qwen3 0.6B on C4, DARL-leased, cross-site DiLoCo 1k-step run with a central FedMom aggregator.
 #
 # The short-run pair of configs/titan/qwen3_0.6b_c4_diloco.toml -- 1,000 steps, 10 outer
 # rounds at darl.inner_steps = 100 -- for validating a full central-plus-two-sites setup
@@ -10,7 +10,7 @@
 
 [job]
 dump_folder = "./outputs/qwen3-0.6b-c4-diloco-1k"
-description = "Qwen3 0.6B C4 cross-site DiLoCo 1k-step run (DARL + Flower/FedMom)"
+description = "Qwen3 0.6B C4 cross-site DiLoCo 1k-step run (DARL + FedMom)"
 custom_config_module = "pww.titan.config"
 
 [experimental]
@@ -85,5 +85,4 @@ space_seed = 42
 [flower]
 enable = true
 server_address = ""
-transport = "inline"
 wire_dtype = "bfloat16"

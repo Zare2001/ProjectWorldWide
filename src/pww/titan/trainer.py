@@ -13,7 +13,7 @@ unmodified. It adds exactly three things:
 3. entry of the profiling contexts once for the whole run rather than once per
    phase, which would restart the profiler schedule every round.
 
-Deliberately free of any Flower dependency, so a single-site run
+Deliberately free of any round-protocol dependency, so a single-site run
 (`flower.enable = false`) needs neither flwr nor a central node. The federated
 half lives in `flower_client.py`.
 
@@ -161,7 +161,7 @@ class FederatedTrainer:
           on LUMI than it is.
 
         Collective, so every rank must reach it the same number of times. Both callers
-        do -- rank 0 through the Flower client, the rest through
+        do -- rank 0 through the round client, the rest through
         `flower_client.run_worker_loop`.
 
         The reduction itself lives in `wandb_metrics.cluster_sum`, because the token
@@ -807,7 +807,7 @@ class FederatedTrainer:
     def dp_degree(self) -> int:
         """Data-parallel ranks in this cluster. Reported to the central node.
 
-        Public because the Flower client sends it in the round's metrics: the server
+        Public because the round client sends it in the round's metrics: the server
         used to infer a site's rank count from its cluster id, which is wrong for a
         partial allocation, a third site, or a `--replica`-suffixed id.
         """
@@ -906,7 +906,7 @@ class FederatedTrainer:
         The loss needs no reduction here -- torchtitan's Validator already all-reduces it
         over the dp mesh, so it is a cluster-level mean. The token count does, and it
         matters because it is the weight the central node aggregates by: reporting a
-        constant (this returned `1` to Flower) makes the cross-site held-out loss an
+        constant (this returned `1` to the central node) makes the cross-site held-out loss an
         unweighted mean over clusters, so a site that evaluated a hundred thousand tokens
         counts exactly as much as one that evaluated a hundred.
         """

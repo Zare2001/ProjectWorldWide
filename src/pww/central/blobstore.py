@@ -2,11 +2,10 @@
 
 Why this exists
 ---------------
-The Flower connection carries the *control plane* -- which round it is, who is
-participating, what the metrics were -- and that is all it should carry. gRPC caps
-a single message at 2**31-1 bytes, so a full parameter set stops fitting somewhere
-below 1B parameters (0.6B in float16 is 1.2 GiB; 1.7B is 3.4 GiB and cannot be
-sent at all, at any setting). Past that the weights have to move out of band.
+The round protocol carries the *control plane* -- which round it is, who is
+participating, what the metrics were -- and that is all it should carry: a few
+hundred bytes per message. A parameter set is gigabytes (0.6B in float16 is
+1.2 GiB; 1.7B is 3.4 GiB), so the weights move out of band, here.
 
 This is deliberately a dumb content store, not a smart service: PUT a file, GET it
 back, DELETE it when it has been merged. All the aggregation logic lives in

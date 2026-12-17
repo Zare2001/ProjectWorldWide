@@ -1,15 +1,13 @@
-"""Client side of the HTTP round protocol -- the loop `fl.client.start_client` replaces.
+"""Client side of the HTTP round protocol: join, poll, do what the round says, report.
 
-`DiLoCoFlowerClient` is reused verbatim. Flower only ever calls three of its methods,
-and this calls the same three in the same order, so every piece of the round -- the
-blob fetch, the rank broadcast, the inner steps, the delta upload, the metrics -- is
-shared with the gRPC path rather than reimplemented beside it.
+`run_http_client` drives a `titan.round_client.DiLoCoRoundClient`: it polls the central
+node for an instruction, calls `fit` or `evaluate` with the round's config, and POSTs
+the result back.
 
-What changes is only how the instruction arrives: a short POST that returns, instead
-of a message on a stream held open for the whole job. That matters at a site reachable
-only through an HTTP forward proxy, where the long stream is reaped mid-round but
-discrete request/response has never once failed -- the same reason the DARL client and
-the blob store work there already.
+Every exchange is a short request that returns, never a stream held open for the whole
+job. That matters at a site reachable only through an HTTP forward proxy, where a long
+stream is reaped mid-round but discrete request/response has never once failed -- the
+same reason the DARL client and the blob store work there already.
 """
 
 from __future__ import annotations
@@ -229,14 +227,14 @@ def run_http_client(client, *, url: str, cluster_id: str, ranks: int,
         config = reply.get("config", {}) or {}
         try:
             if action == "fit":
-                _, num_examples, metrics = client.fit([], config)
+                num_examples, metrics = client.fit(config)
                 session.report(server_round, "fit", {
                     "status": "ok",
                     "num_examples": int(num_examples),
                     "metrics": _scalars(metrics),
                 })
             elif action == "evaluate":
-                loss, num_examples, metrics = client.evaluate([], config)
+                loss, num_examples, metrics = client.evaluate(config)
                 session.report(server_round, "evaluate", {
                     "status": "ok",
                     "loss": float(loss),

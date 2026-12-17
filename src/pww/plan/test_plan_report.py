@@ -13,7 +13,7 @@ whether each glyph appears somewhere. The three ways it can lie are all position
 drawing `#` from arrival instead of from productive (which hides c, the startup a chain
 re-pays per link), drawing `#` past the run end (which hides the hours billed after the
 corpus is gone), and deriving `^` from lanes rather than sites (which turns one site's
-two Flower clients into a federated round that never happened).
+two round clients into a federated round that never happened).
 
 The last four checks are about PLANNER.md rather than about code. Its worked example is
 pasted output, and it drifted from the tool in the flattering direction: it quoted 18.2 M
@@ -167,7 +167,7 @@ def _():
 
 @check("the federated row counts SITES, not lanes")
 def _():
-    """Two lanes at one site are two Flower clients and the server does merge them, but
+    """Two lanes at one site are two round clients and the server does merge them, but
     they share the hardware, the queue, the WAN link and the failure -- that is not the
     measurement this campaign makes."""
     rows = rows_of(bars(

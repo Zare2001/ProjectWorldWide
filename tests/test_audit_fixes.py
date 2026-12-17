@@ -48,6 +48,7 @@ from pww.central.globalstate import (  # noqa: E402
     NonFiniteContribution,
 )
 from pww.central.httpround import RoundState  # noqa: E402
+from pww.central.roundtypes import FitRes  # noqa: E402
 from pww.central.strategy import FedMom  # noqa: E402
 from pww.darl.client import LeaseClient, LeaseSession, Span  # noqa: E402
 from pww.darl.server import Coordinator, make_server as make_darl_server  # noqa: E402
@@ -231,7 +232,6 @@ def _():
 
 @check("FedMom blob: solo eta=1.0 on 1 fresh + 1 stale, accurate merged_clusters, multi-run prune, resume republish")
 def _():
-    from flwr.common import Code, FitRes, Parameters, Status
 
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
@@ -247,7 +247,6 @@ def _():
             server_learning_rate=0.5,
             server_momentum=0.0,
             solo_full_step=True,
-            transport=proto.TRANSPORT_BLOB,
             state=GlobalState(state_dir),
             blob_root=str(blob_root),
             blob_url="http://127.0.0.1:29512",
@@ -270,8 +269,6 @@ def _():
             return (
                 None,
                 FitRes(
-                    status=Status(code=Code.OK, message=""),
-                    parameters=Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE),
                     num_examples=100,
                     metrics={
                         proto.CLUSTER: cluster,
@@ -282,11 +279,12 @@ def _():
                 ),
             )
 
-        _, metrics = strat.aggregate_fit(
+        merged, metrics = strat.aggregate_fit(
             1,
             [make_res("gh200", fresh_name, 0), make_res("stale_site", stale_name, 99)],
             [],
         )
+        assert merged is True
         assert metrics["clusters_merged"] == 1, metrics
         assert strat._merged_clusters == ["gh200"], strat._merged_clusters
         # Solo fresh contributor with solo_full_step=True and beta=0.0 -> eta=1.0 -> w = 0 + 1.0*2.0 = 2.0
@@ -300,26 +298,32 @@ def _():
         g1.unlink()
         assert not g1.exists()
 
-        # Resume strategy: initialize_parameters() must republish global-r1.pww
+        # Resume strategy: start() must republish global-r1.pww
         resumed = FedMom(
             server_learning_rate=0.5,
             server_momentum=0.0,
-            transport=proto.TRANSPORT_BLOB,
             state=GlobalState(state_dir),
             blob_root=str(blob_root),
             blob_url="http://127.0.0.1:29512",
             run_id="runA",
         )
-        resumed.initialize_parameters(None)
+        resumed.start()
         assert g1.is_file(), "resumed strategy did not republish global-r1.pww"
 
 
 @check("FedMom clears _last_local_eval when a fit round returns 0 results")
 def _():
-    strat = FedMom(qsr_h0=100, transport=proto.TRANSPORT_INLINE)
-    strat._last_local_eval = (5.0, 2)
-    strat.aggregate_fit(1, [], [])
-    assert strat._last_local_eval is None
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "blobs").mkdir()
+        strat = FedMom(
+            qsr_h0=100, state=GlobalState(root / "state"), blob_root=root / "blobs",
+            blob_url="http://127.0.0.1:9999", run_id="clr",
+        )
+        strat._last_local_eval = (5.0, 2)
+        merged, metrics = strat.aggregate_fit(1, [], [])
+        assert merged is False and metrics == {}
+        assert strat._last_local_eval is None
 
 
 # ---------------------------------------------------------------------------
@@ -708,10 +712,9 @@ def _():
 
 @check("Fix #1: solo_momentum=0.0 eliminates 1.9x round-1 overshoot and 10x multi-round amplification")
 def _():
-    from flwr.common import Code, FitRes, Parameters, Status, ndarrays_to_parameters
     from pww.central.strategy import FedMom
 
-    # Blob transport: 3 consecutive solo rounds with delta=+0.2 each
+    # 3 consecutive solo rounds with delta=+0.2 each
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         blobs = root / "blobs"
@@ -720,7 +723,7 @@ def _():
         init_path = _write_pww(root / "init.pww", {"w": torch.full((16,), 1.0, dtype=torch.float32)})
         state.initialise_from_file(init_path)
         strategy = FedMom(
-            transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+            state=state, blob_root=blobs,
             blob_url="http://127.0.0.1:9999", run_id="solo",
             server_learning_rate=0.7, server_momentum=0.9,
             solo_full_step=True, solo_momentum=0.0,
@@ -729,8 +732,6 @@ def _():
             dname = proto.delta_blob("solo", r, "gh200")
             _write_pww(blobs / dname, {"w": torch.full((16,), 0.2, dtype=torch.float32)})
             res = FitRes(
-                status=Status(code=Code.OK, message=""),
-                parameters=Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE),
                 num_examples=1000,
                 metrics={proto.CLUSTER: "gh200", proto.DELTA_BLOB: dname, proto.BASE_ROUND: r, proto.STEPS: 10},
             )
@@ -743,27 +744,9 @@ def _():
                 # Momentum buffer tracks v_next cleanly so joining sites see no stale v_prev
                 assert torch.allclose(mom, got, atol=1e-5)
 
-    # Inline transport: verify same exact adoption (no 1.9x overshoot)
-    s_inline = FedMom(
-        transport=proto.TRANSPORT_INLINE,
-        initial_parameters=ndarrays_to_parameters([np.ones((8,), dtype=np.float32)]),
-        server_learning_rate=0.7, server_momentum=0.9,
-        solo_full_step=True, solo_momentum=0.0,
-    )
-    s_inline._global_fp32 = [np.ones((8,), dtype=np.float32)]
-    res1 = FitRes(
-        status=Status(code=Code.OK, message=""),
-        parameters=ndarrays_to_parameters([np.full((8,), 1.2, dtype=np.float32)]),
-        num_examples=1000,
-        metrics={proto.CLUSTER: "gh200", proto.STEPS: 10},
-    )
-    s_inline.aggregate_fit(1, [(None, res1)], [])
-    assert np.allclose(s_inline._global_fp32[0], 1.2, atol=1e-5), s_inline._global_fp32[0]
-
 
 @check("Fix #1b: momentum_warmup_rounds runs beta=0 for first N merges then activates Nesterov")
 def _():
-    from flwr.common import Code, FitRes, Parameters, Status
     from pww.central.strategy import FedMom
 
     with tempfile.TemporaryDirectory() as td:
@@ -774,7 +757,7 @@ def _():
         init_path = _write_pww(root / "init.pww", {"w": torch.zeros(8, dtype=torch.float32)})
         state.initialise_from_file(init_path)
         strategy = FedMom(
-            transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+            state=state, blob_root=blobs,
             blob_url="http://127.0.0.1:9999", run_id="warm",
             server_learning_rate=0.5, server_momentum=0.9,
             momentum_warmup_rounds=2,
@@ -786,8 +769,6 @@ def _():
                 dname = proto.delta_blob("warm", r, cid)
                 _write_pww(blobs / dname, {"w": torch.full((8,), 1.0, dtype=torch.float32)})
                 results.append((None, FitRes(
-                    status=Status(code=Code.OK, message=""),
-                    parameters=Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE),
                     num_examples=500,
                     metrics={proto.CLUSTER: cid, proto.DELTA_BLOB: dname, proto.BASE_ROUND: r, proto.STEPS: 5},
                 )))
@@ -920,7 +901,6 @@ def _():
 
 @check("Fix #4: decoupled outer weight decay applies exact (1-wd*H*lr)^R under beta=0.9 and skips 1D tensors")
 def _():
-    from flwr.common import Code, FitRes, Parameters, Status
     from pww.central.strategy import FedMom
 
     with tempfile.TemporaryDirectory() as td:
@@ -935,7 +915,7 @@ def _():
         })
         state.initialise_from_file(init_path)
         strategy = FedMom(
-            transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+            state=state, blob_root=blobs,
             blob_url="http://127.0.0.1:9999", run_id="owd",
             server_learning_rate=0.7, server_momentum=0.9,
             solo_full_step=False, outer_weight_decay=0.1,
@@ -950,8 +930,6 @@ def _():
                     "norm": torch.zeros((4,), dtype=torch.float32),
                 })
                 results.append((None, FitRes(
-                    status=Status(code=Code.OK, message=""),
-                    parameters=Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE),
                     num_examples=1000,
                     metrics={
                         proto.CLUSTER: cid, proto.DELTA_BLOB: dname,
@@ -972,15 +950,12 @@ def _():
 
 @check("Fix #4c: no outer weight decay on a solo round; multi-contributor rounds still decay")
 def _():
-    from flwr.common import Code, FitRes, Parameters, Status
     from pww.central.strategy import FedMom
 
     def result(r, cid):
         dname = proto.delta_blob("solo", r, cid)
         _write_pww(blobs / dname, {"weight": torch.zeros((4, 4), dtype=torch.float32)})
         return (None, FitRes(
-            status=Status(code=Code.OK, message=""),
-            parameters=Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE),
             num_examples=1000,
             metrics={proto.CLUSTER: cid, proto.DELTA_BLOB: dname,
                      proto.BASE_ROUND: r, proto.STEPS: 100, "lr": 3e-4},
@@ -995,7 +970,7 @@ def _():
             root / "init.pww", {"weight": torch.ones((4, 4), dtype=torch.float32)}))
         # Defaults as the v2-28b config runs them: solo_full_step on, solo_momentum 0.
         strategy = FedMom(
-            transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+            state=state, blob_root=blobs,
             blob_url="http://127.0.0.1:9999", run_id="solo",
             server_learning_rate=0.7, server_momentum=0.9, outer_weight_decay=0.1,
         )
@@ -1074,7 +1049,6 @@ def _():
 @check("Dynamic per-round grad_accum balancing adapts to live sites (GH200 + Frontier + solo) and updates loss_fn")
 def _():
     import types
-    from flwr.common import Code, FitRes, Parameters, Status
     from pww.central.httpround import HttpClientManager, RoundState
     from pww.central.strategy import FedMom
     from pww.titan.trainer import FederatedTrainer
@@ -1092,7 +1066,7 @@ def _():
         state.initialise_from_file(init_path)
 
         strategy = FedMom(
-            transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+            state=state, blob_root=blobs,
             blob_url="http://127.0.0.1:9999", run_id="dyn",
             dynamic_balance=True, balance_max=8, throughput_registry=reg,
         )
@@ -1103,14 +1077,14 @@ def _():
         # 1. Solo GH200 -> accum=1 (no unnecessary accumulation while solo)
         mgr1 = HttpClientManager()
         mgr1.touch("gh200")
-        ins1 = strategy.configure_fit(1, Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE), mgr1)
+        ins1 = strategy.configure_fit(1, mgr1)
         assert len(ins1) == 1 and ins1[0][1].config[proto.GRAD_ACCUM] == 1
 
         # 2. Snellius joins GH200 -> GH200 (~0.166s) vs Snellius (~0.356s) -> GH200=2x, Snellius=1x
         mgr_sn = HttpClientManager()
         mgr_sn.touch("gh200")
         mgr_sn.touch("snellius")
-        ins_sn = strategy.configure_fit(2, Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE), mgr_sn)
+        ins_sn = strategy.configure_fit(2, mgr_sn)
         by_sn = {p.cid: fi.config for p, fi in ins_sn}
         assert by_sn["snellius"][proto.GRAD_ACCUM] == 1, by_sn
         assert by_sn["gh200"][proto.GRAD_ACCUM] == 2, by_sn
@@ -1119,7 +1093,7 @@ def _():
         mgr2 = HttpClientManager()
         mgr2.touch("gh200")
         mgr2.touch("frontier")
-        ins2 = strategy.configure_fit(3, Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE), mgr2)
+        ins2 = strategy.configure_fit(3, mgr2)
         by_cid = {p.cid: fi.config for p, fi in ins2}
         assert by_cid["frontier"][proto.GRAD_ACCUM] == 1, by_cid
         assert by_cid["gh200"][proto.GRAD_ACCUM] == 8, by_cid
@@ -1132,21 +1106,17 @@ def _():
 
         # 5. Live measurement updates step_s normalized by previous grad_accum
         res_gh = FitRes(
-            status=Status(code=Code.OK, message=""),
-            parameters=Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE),
             num_examples=1000,
             metrics={proto.CLUSTER: "gh200", proto.STEPS: 100, "seconds": 320.0, proto.GRAD_ACCUM: 8},
         )
         res_fr = FitRes(
-            status=Status(code=Code.OK, message=""),
-            parameters=Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE),
             num_examples=1000,
             metrics={proto.CLUSTER: "frontier", proto.STEPS: 100, "seconds": 160.0, proto.GRAD_ACCUM: 1},
         )
         strategy._observe_fit_results([(types.SimpleNamespace(cid="gh200"), res_gh),
                                        (types.SimpleNamespace(cid="frontier"), res_fr)])
         # gh200 base_step_s = (320/100)/8 = 0.40s, frontier = 1.60s -> ratio = 4x
-        ins3 = strategy.configure_fit(4, Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE), mgr2)
+        ins3 = strategy.configure_fit(4, mgr2)
         by_cid3 = {p.cid: fi.config for p, fi in ins3}
         assert by_cid3["gh200"][proto.GRAD_ACCUM] == 4, by_cid3
         assert by_cid3["frontier"][proto.GRAD_ACCUM] == 1, by_cid3
@@ -1208,7 +1178,6 @@ def _():
 @check("HTTP server stops cleanly after final merge+eval when all clusters report EXHAUSTED=True")
 def _():
     import time, types
-    from flwr.common import FitRes, Parameters, Status, Code
     from pww.central.globalstate import GlobalState
     from pww.central.httpround import HttpClientManager, RoundState, run_rounds
     from pww.central.strategy import FedMom
@@ -1222,14 +1191,12 @@ def _():
         state.initialise_from_file(init_path)
 
         strategy = FedMom(
-            transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+            state=state, blob_root=blobs,
             blob_url="http://127.0.0.1:9999", run_id="exh",
         )
         # Case 1: Only 1 of 2 exhausted -> all_exhausted must be False
-        ok = Status(code=Code.OK, message="")
-        p_empty = Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE)
-        r_a = FitRes(status=ok, parameters=p_empty, num_examples=0, metrics={proto.CLUSTER: "a", proto.EXHAUSTED: True})
-        r_b = FitRes(status=ok, parameters=p_empty, num_examples=0, metrics={proto.CLUSTER: "b", proto.EXHAUSTED: False})
+        r_a = FitRes(num_examples=0, metrics={proto.CLUSTER: "a", proto.EXHAUSTED: True})
+        r_b = FitRes(num_examples=0, metrics={proto.CLUSTER: "b", proto.EXHAUSTED: False})
         strategy.aggregate_fit(1, [(types.SimpleNamespace(cid="a"), r_a), (types.SimpleNamespace(cid="b"), r_b)], [])
         assert strategy.all_exhausted is False
 
@@ -1337,13 +1304,11 @@ def _():
 @check("Minimum site batch floor enforces solo batch >= min_site_batch and composes with dynamic_balance")
 def _():
     import types
-    from flwr.common import Code, FitRes, Parameters, Status
     from pww.central.globalstate import GlobalState
     from pww.central.httpround import HttpClientManager
     from pww.central.strategy import FedMom
 
     reg = Path(__file__).resolve().parents[1] / "configs" / "site_throughput.env"
-    p_empty = Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE)
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         blobs = root / "blobs"
@@ -1351,7 +1316,7 @@ def _():
         state = GlobalState(root / "state")
         state.initialise_from_file(_write_pww(root / "init.pww", {"w": torch.ones((4, 4))}))
         strategy = FedMom(
-            transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+            state=state, blob_root=blobs,
             blob_url="http://127.0.0.1:9999", run_id="floor",
             dynamic_balance=True, balance_max=8, min_site_batch=64,
             throughput_registry=reg,
@@ -1360,21 +1325,20 @@ def _():
         for site, want in [("gh200", 8), ("snellius", 2), ("frontier", 1)]:
             mgr = HttpClientManager()
             mgr.touch(site)
-            ins = strategy.configure_fit(1, p_empty, mgr)
+            ins = strategy.configure_fit(1, mgr)
             assert ins[0][1].config[proto.GRAD_ACCUM] == want, (site, ins[0][1].config)
 
         # Multi-site GH200 + Snellius: GH200 floor=8 (1.328s) > Snellius floor=2 (0.712s) -> Snellius=4x!
         mgr2 = HttpClientManager()
         mgr2.touch("gh200")
         mgr2.touch("snellius")
-        ins2 = strategy.configure_fit(2, p_empty, mgr2)
+        ins2 = strategy.configure_fit(2, mgr2)
         by_cid = {p.cid: fi.config[proto.GRAD_ACCUM] for p, fi in ins2}
         assert by_cid == {"gh200": 8, "snellius": 4}, by_cid
 
         # Unlisted site learns base_batch live from fit metrics (16 seqs/step -> floor 4x for 64)
-        ok = Status(code=Code.OK, message="")
         res_new = FitRes(
-            status=ok, parameters=p_empty, num_examples=16 * 2048 * 10,
+            num_examples=16 * 2048 * 10,
             metrics={
                 proto.CLUSTER: "newbox", proto.STEPS: 10, proto.SEQ_LEN: 2048,
                 proto.TOKENS: 16 * 2048 * 10, proto.GRAD_ACCUM: 1, "seconds": 5.0,
@@ -1383,20 +1347,18 @@ def _():
         strategy._observe_fit_results([(types.SimpleNamespace(cid="newbox"), res_new)])
         mgr3 = HttpClientManager()
         mgr3.touch("newbox")
-        ins3 = strategy.configure_fit(3, p_empty, mgr3)
+        ins3 = strategy.configure_fit(3, mgr3)
         assert ins3[0][1].config[proto.GRAD_ACCUM] == 4, ins3[0][1].config
 
 
 @check("Token-triggered WSD linear cooldown holds 1.0x until 80%, decays linearly to 0.01x, and stops cleanly")
 def _():
     import types
-    from flwr.common import Parameters
     from pww.central.globalstate import Contribution, GlobalState
     from pww.central.httpround import HttpClientManager
     from pww.central.strategy import FedMom
     from pww.titan.trainer import FederatedTrainer
 
-    p_empty = Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE)
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         blobs = root / "blobs"
@@ -1404,7 +1366,7 @@ def _():
         state = GlobalState(root / "state")
         state.initialise_from_file(_write_pww(root / "init.pww", {"w": torch.ones((4, 4))}))
         strategy = FedMom(
-            transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+            state=state, blob_root=blobs,
             blob_url="http://127.0.0.1:9999", run_id="wsd",
             target_tokens=1000, wsd_decay_fraction=0.2, wsd_min_lr_factor=0.01,
         )
@@ -1413,29 +1375,29 @@ def _():
 
         # 0% and 80% of target_tokens -> stable plateau lr_mult == 1.0
         state.total_tokens = 0
-        assert abs(strategy.configure_fit(1, p_empty, mgr)[0][1].config[proto.LR_MULT] - 1.0) < 1e-6
+        assert abs(strategy.configure_fit(1, mgr)[0][1].config[proto.LR_MULT] - 1.0) < 1e-6
         state.total_tokens = 800
-        assert abs(strategy.configure_fit(2, p_empty, mgr)[0][1].config[proto.LR_MULT] - 1.0) < 1e-6
+        assert abs(strategy.configure_fit(2, mgr)[0][1].config[proto.LR_MULT] - 1.0) < 1e-6
 
         # 90% (midpoint of last-20% cooldown) -> linear midpoint 0.505
         state.total_tokens = 900
-        assert abs(strategy.configure_fit(3, p_empty, mgr)[0][1].config[proto.LR_MULT] - 0.505) < 1e-6
+        assert abs(strategy.configure_fit(3, mgr)[0][1].config[proto.LR_MULT] - 0.505) < 1e-6
 
         # 100% -> 0.01, and the budget is spent: no further training is dispatched
         state.total_tokens = 1000
         assert abs(strategy._wsd_lr_multiplier_at(1000) - 0.01) < 1e-6
-        assert strategy.target_tokens_reached and strategy.configure_fit(4, p_empty, mgr) == []
+        assert strategy.target_tokens_reached and strategy.configure_fit(4, mgr) == []
 
         # Per-step interpolation: with no previous round known, end == start ...
         state.total_tokens = 800
-        cfg = strategy.configure_fit(5, p_empty, mgr)[0][1].config
+        cfg = strategy.configure_fit(5, mgr)[0][1].config
         assert abs(cfg[proto.LR_MULT_END] - 1.0) < 1e-6, cfg
         # ... and once a 100-token round was merged, end is predicted one round ahead.
         strategy._last_round_tokens = 100
-        cfg = strategy.configure_fit(6, p_empty, mgr)[0][1].config
+        cfg = strategy.configure_fit(6, mgr)[0][1].config
         assert abs(cfg[proto.LR_MULT] - 1.0) < 1e-6 and abs(cfg[proto.LR_MULT_END] - 0.505) < 1e-6, cfg
         state.total_tokens = 950  # prediction overshoots the target -> clamps at min factor
-        cfg = strategy.configure_fit(7, p_empty, mgr)[0][1].config
+        cfg = strategy.configure_fit(7, mgr)[0][1].config
         assert abs(cfg[proto.LR_MULT] - 0.2575) < 1e-6 and abs(cfg[proto.LR_MULT_END] - 0.01) < 1e-6, cfg
 
     # Client-side FederatedTrainer applies warmup * token_lr_mult cleanly across param groups
@@ -1473,15 +1435,12 @@ def _():
 @check("Audit fixes: floor-only never lowers a site's accum; target reached stops dispatch (also after resume); applied LR is reported")
 def _():
     import types
-    from flwr.common import Code, FitRes, Parameters, Status
     from pww.central.globalstate import GlobalState
     from pww.central.httpround import HttpClientManager
     from pww.central.strategy import FedMom
     from pww.titan.trainer import FederatedTrainer
 
     reg = Path(__file__).resolve().parents[1] / "configs" / "site_throughput.env"
-    p_empty = Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE)
-    ok = Status(code=Code.OK, message="")
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         blobs = root / "blobs"
@@ -1491,31 +1450,31 @@ def _():
         # Floor only (no dynamic balance): Snellius runs its own accum=4 (128 seqs/step),
         # floor 64 needs only 2x -> the server must NOT send 2 and halve its batch.
         strategy = FedMom(
-            transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+            state=state, blob_root=blobs,
             blob_url="http://127.0.0.1:9999", run_id="floor-only",
             dynamic_balance=False, min_site_batch=64, throughput_registry=reg,
         )
-        res = FitRes(status=ok, parameters=p_empty, num_examples=128 * 2048 * 10, metrics={
+        res = FitRes(num_examples=128 * 2048 * 10, metrics={
             proto.CLUSTER: "snellius", proto.STEPS: 10, proto.SEQ_LEN: 2048,
             proto.TOKENS: 128 * 2048 * 10, proto.GRAD_ACCUM: 4, "seconds": 14.0})
         strategy._observe_fit_results([(types.SimpleNamespace(cid="snellius"), res)])
         mgr = HttpClientManager()
         mgr.touch("snellius")
         mgr.touch("gh200")
-        by_cid = {c.cid: fi.config for c, fi in strategy.configure_fit(1, p_empty, mgr)}
+        by_cid = {c.cid: fi.config for c, fi in strategy.configure_fit(1, mgr)}
         assert proto.GRAD_ACCUM not in by_cid["snellius"], by_cid["snellius"]
         assert by_cid["gh200"][proto.GRAD_ACCUM] == 8, by_cid["gh200"]   # 8 seqs -> raised to 8x
 
         # Target reached: no dispatch, and a fresh strategy over the same persisted
         # state (= a resumed server) knows it without another merge.
-        tgt = FedMom(transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+        tgt = FedMom(state=state, blob_root=blobs,
                      blob_url="http://127.0.0.1:9999", run_id="tgt", target_tokens=1000)
         state.total_tokens = 999
-        assert not tgt.target_tokens_reached and tgt.configure_fit(1, p_empty, mgr)
+        assert not tgt.target_tokens_reached and tgt.configure_fit(1, mgr)
         state.total_tokens = 1000
-        resumed = FedMom(transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+        resumed = FedMom(state=state, blob_root=blobs,
                          blob_url="http://127.0.0.1:9999", run_id="tgt", target_tokens=1000)
-        assert resumed.target_tokens_reached and resumed.configure_fit(2, p_empty, mgr) == []
+        assert resumed.target_tokens_reached and resumed.configure_fit(2, mgr) == []
 
     # Reported LR follows the override, not the scheduler that rewrites param_groups.
     p1 = torch.nn.Parameter(torch.ones((4, 4)))
@@ -1540,13 +1499,11 @@ def _():
 @check("Eval schedule: token/round triggers, final merge always, single fastest site, QSR ignores it")
 def _():
     import types
-    from flwr.common import Parameters
     from pww.central.globalstate import GlobalState
     from pww.central.httpround import HttpClientManager
     from pww.central.strategy import FedMom
 
     reg = Path(__file__).resolve().parents[1] / "configs" / "site_throughput.env"
-    p_empty = Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE)
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         blobs = root / "blobs"
@@ -1555,7 +1512,7 @@ def _():
         state.initialise_from_file(_write_pww(root / "init.pww", {"w": torch.ones((4, 4))}))
 
         def make(**kw):
-            st = FedMom(transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
+            st = FedMom(state=state, blob_root=blobs,
                         blob_url="http://127.0.0.1:9999", run_id="ev",
                         throughput_registry=reg, **kw)
             return st
@@ -1567,27 +1524,27 @@ def _():
         # Default (no schedule): every merge, every site.
         st = make()
         state.round, state.total_tokens = 1, 10
-        assert len(st.configure_evaluate(1, p_empty, mgr)) == 2
+        assert len(st.configure_evaluate(1, mgr)) == 2
 
         # Token schedule: 100-token interval.
         st = make(eval_every_tokens=100, num_rounds=50)
         due = []
         for r, toks in enumerate([40, 80, 120, 160, 199, 205, 330], start=1):
             state.round, state.total_tokens = r, toks
-            due.append(bool(st.configure_evaluate(r, p_empty, mgr)))
+            due.append(bool(st.configure_evaluate(r, mgr)))
         assert due == [False, False, True, False, False, True, True], due
         # Same merge twice (a round that merged nothing) is not re-scored.
-        assert st.configure_evaluate(8, p_empty, mgr) == []
+        assert st.configure_evaluate(8, mgr) == []
         # Single site, and it is the fastest: Snellius 89.8 seq/s > GH200 48.2 seq/s.
         state.round, state.total_tokens = 9, 420
-        ins = st.configure_evaluate(9, p_empty, mgr)
+        ins = st.configure_evaluate(9, mgr)
         assert [c.cid for c, _ in ins] == ["snellius"], [c.cid for c, _ in ins]
         # Final merge is always scored: last configured round, or all sites exhausted.
         state.round, state.total_tokens = 10, 430
-        assert st.configure_evaluate(50, p_empty, mgr)
+        assert st.configure_evaluate(50, mgr)
         state.round, state.total_tokens = 11, 440
         st.all_exhausted = True
-        assert st.configure_evaluate(11, p_empty, mgr)
+        assert st.configure_evaluate(11, mgr)
         st.all_exhausted = False
 
         # Round schedule combines with tokens (either triggers).
@@ -1595,13 +1552,13 @@ def _():
         hits = []
         for r in range(12, 18):
             state.round, state.total_tokens = r, 1000 + r
-            hits.append(bool(st.configure_evaluate(r, p_empty, mgr)))
+            hits.append(bool(st.configure_evaluate(r, mgr)))
         assert hits == [True, False, False, True, False, False], hits
 
         # QSR/Jensen needs every round scored: the schedule is ignored.
         st = make(eval_every_tokens=10**9, qsr_h0=100)
         state.round, state.total_tokens = 20, 5
-        assert len(st.configure_evaluate(20, p_empty, mgr)) == 2
+        assert len(st.configure_evaluate(20, mgr)) == 2
 
 
 @check("Standing lanes: round server GET /run (active/finished, token), lane_probe codes, GlobalState instance_id persists")

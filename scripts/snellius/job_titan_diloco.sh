@@ -9,13 +9,12 @@
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.out
 
-# torchtitan (Qwen3) + DARL + Flower/FedMom on Snellius (NVIDIA H100).
+# torchtitan (Qwen3) + DARL + central FedMom on Snellius (NVIDIA H100).
 #
 #   CONFIG=configs/titan/qwen3_0.6b_smoke.toml sbatch scripts/snellius/job_titan_diloco.sh
 #   sbatch scripts/snellius/job_titan_diloco.sh                # the C4 DiLoCo run
 #
-# Unlike scripts/snellius/job_flower_diloco_llm.sh this asks for ONE task per node
-# and lets torchrun fork the four ranks. torchtitan expects to own the process
+# This asks for ONE task per node and lets torchrun fork the four ranks. torchtitan expects to own the process
 # topology -- LOCAL_RANK, the rendezvous, the device mesh -- and srun spawning
 # four independent tasks that each then try to be rank 0 of their own torchrun is
 # the classic way to get four one-GPU jobs that never form a mesh.

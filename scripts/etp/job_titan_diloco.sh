@@ -10,7 +10,7 @@
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.out
 
-# torchtitan (Qwen3 0.6B DiLoCo v2) + DARL + Flower/FedMom on ETP.
+# torchtitan (Qwen3 0.6B DiLoCo v2) + DARL + central FedMom on ETP.
 #
 # The header asks for the L40S node (j20n3, 4 x L40S):
 #

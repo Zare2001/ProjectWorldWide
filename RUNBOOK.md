@@ -227,16 +227,9 @@ site is that single number. Supply it either way:
 ```bash
 cd ~/ProjectWorldWide
 
-# Pick the transport by model size. 0.6B -> inline. Anything larger -> blob.
-# FEDERATION_GUIDE.md #1 has the measured per-flavor table.
-
-# <= ~1B parameters
+# Brings up all three daemons: DARL (29510), the aggregator (29511) and the blob
+# store (29512). FEDERATION_GUIDE.md #1 has the measured per-flavor size table.
 MANIFEST=/tmp/manifest.json BLOCK_SIZE=1024 SEED=42 \
-AGGREGATOR_CONFIG=configs/central_aggregator_titan.yaml \
-  ./scripts/central_node/start_central_services.sh
-
-# above ~1B -- also brings up the blob store on 29512
-TRANSPORT=blob MANIFEST=/tmp/manifest.json BLOCK_SIZE=1024 SEED=42 \
 AGGREGATOR_CONFIG=configs/central_aggregator_titan.yaml \
   ./scripts/central_node/start_central_services.sh
 
@@ -300,7 +293,7 @@ a torchtitan run: it turns FedMom off (`server-momentum: 0.0` is FedAvg), sets
 `num-rounds` to 50 with a 300 s timeout. Check the line the server logs:
 
 ```
-transport=inline | server_learning_rate=0.7, server_momentum=0.9 | min_clients=1 | num_rounds=200 (attempts), round_timeout=1800s
+transport=blob | server_learning_rate=0.7, server_momentum=0.9 | min_clients=1 (elastic: trains with whoever is available) | num_rounds=200 (attempts), round_timeout=1800s
 ```
 
 Both state dirs survive a stop, and the coordinator says which it did:
@@ -347,7 +340,8 @@ darl coordinator on http://0.0.0.0:29510 | 2692 blocks | epoch 0/1 | token yes
 ```
 
 Old state is **renamed, not deleted** — `snapshot.json.superseded`, `journal.jsonl.superseded`,
-`round-*.npz.superseded` — so a mistaken reset is recoverable for one generation.
+and `meta.json.superseded`, `global.pww.superseded`, `momentum.pww.superseded` in
+`runs/central/global/` — so a mistaken reset is recoverable for one generation.
 
 **Switching corpus is the case that requires this.** Going from a placeholder space to real
 C4 is exactly it: the old lease table is not stale, it is *meaningless*, because its
@@ -374,9 +368,9 @@ three are not:
 job that failed after one round has already left one behind.
 
 **The central baseline resumes exactly the same way**, and this is the easy one to forget.
-`scripts/{lumi,snellius}/job_titan_central.sh` has no Flower server and spawns a throwaway
+`scripts/{lumi,snellius}/job_titan_central.sh` has no aggregator and spawns a throwaway
 coordinator that is always `--fresh`, which makes it *look* stateless. It is not:
-torchtitan's checkpointer does not know or care whether Flower is involved, so
+torchtitan's checkpointer does not know or care whether a federation is involved, so
 `configs/titan/qwen3_0.6b_c4_central*.toml` resume from `./outputs/qwen3-0.6b-c4-central*`
 like anything else. A baseline resubmitted without `PWW_FRESH_RUN=1` continues the previous
 one at its old LR-schedule position while reading a block space that just went back to
@@ -434,7 +428,7 @@ intervention:
 | **is this run dead?** | `PWW_FRESH_RUN=1` | **you, never inferred** |
 
 A bare restart after a reboot resumes: DARL restores its snapshot, the geometry comes from
-`space.env`, and the model resumes from the newest finite checkpoint. `min-clients: 1` makes
+`space.env`, and the model resumes from the durable state in `runs/central/global/`. `min-clients: 1` makes
 "nobody connected" a wait, not a failure, and leases held by a job that vanished expire on
 their own TTL.
 
@@ -451,35 +445,6 @@ the same samples
 That is the guard working. It also means the coordinator does not come up at all until
 you either pass `PWW_FRESH_RUN=1` or point `--state-dir` somewhere else.
 
-### Global-model checkpoints
-
-The aggregator snapshots the merged model to `runs/central/global/checkpoints/`, in two
-tiers, and resumes from them automatically:
-
-| | when | kept | for |
-|---|---|---|---|
-| **ephemeral** | every merge | `--keep-ephemeral 2` | crash recovery |
-| **persistent** | every `--persist-every 5` merges | `--keep-persistent 4` | rolling **back** |
-
-```
-round-000005-persistent.npz   round-000010-persistent.npz
-round-000011-ephemeral.npz    round-000012-ephemeral.npz
-```
-
-~4.8 GiB each at 0.6B (weights + momentum, both float32), so ~29 GiB steady state.
-`--keep-persistent 0` is unbounded: 200 rounds at every-5 is ~192 GiB, so check the
-filesystem first — it warns with the projected total.
-
-**Resume picks the newest checkpoint that is finite, not simply the newest.** If a run died
-from a bad merge, the newest checkpoints are the dead ones; it walks back past them and says
-how many it skipped. `--fresh-model` opts out entirely, and is needed when the architecture
-changes, since a checkpoint's tensor shapes must match the model the sites build.
-
-The round in the filename is the **merge** round, so `round-000008-*.npz` is exactly the
-model a site joining at round 9 receives.
-
-See [FEDERATION_GUIDE.md § 2](FEDERATION_GUIDE.md).
-
 ---
 
 ## Part 3 — submit at each site
@@ -492,7 +457,7 @@ export DARL_TOKEN="<from cat runs/darl/token>"
 curl -sS -H "X-DARL-Token: $DARL_TOKEN" http://145.38.206.143:29510/health
 # {"ok": true, "epoch": 0}
 nc -zv 145.38.206.143 29511
-nc -zv 145.38.206.143 29512      # blob transport only
+nc -zv 145.38.206.143 29512
 ```
 
 Two ways to misread the result:
@@ -596,7 +561,7 @@ be the run it claims to be.
 `configs/titan/qwen3_0.6b_c4_central.toml` is `qwen3_0.6b_c4_diloco.toml` with one line
 changed (`flower.enable = false`) plus `validation.freq = 100`, which exists because
 `validation.freq` is *ignored* on the DiLoCo path — the central node evaluates once per
-Flower round there, i.e. every `darl.inner_steps` steps, and 100 reproduces that cadence.
+round there, i.e. every `darl.inner_steps` steps, and 100 reproduces that cadence.
 Diff the two before trusting any chart with both on it:
 
 ```bash
@@ -759,41 +724,30 @@ PWW_FRESH_RUN=1 ENABLE_WANDB=1 NUM_ROUNDS=400 WANDB_PROJECT=<20k project> \
 
 ## Part 3c — parallel experiments: several stacks on one VM
 
-One experiment = one full stack — its own DARL coordinator, its own Flower aggregator
-(and blob store, if blob transport), its own `PWW_OUTPUT_DIR`. Nothing is shared between
+One experiment = one full stack — its own DARL coordinator, its own aggregator
+and blob store, its own `PWW_OUTPUT_DIR`. Nothing is shared between
 stacks: not the lease table, not the global model, not the token.
 
-**Budget the RAM by the merge peak, not the steady state.** Measured at 0.6B inline
-(709.4M params, so one fp32 copy is 2.64 GiB):
+**Budget the disk per stack, and the RAM by the merge peak.** The global model and the
+momentum buffer live on disk in each stack's state dir, and the merge streams one
+tensor at a time, so its RAM peak follows the largest single tensor rather than the
+model (~2 GiB at 0.6B; table in [FEDERATION_GUIDE.md § 1](FEDERATION_GUIDE.md)). Disk at
+0.6B (709.4M params, so one fp32 copy is 2.64 GiB) is ~5 GiB resident for global +
+momentum plus one delta per contributing site during a merge — ~7 GiB with two sites.
+The aggregator logs this budget at startup and logs an error if the volume cannot hold it.
 
-| per stack | 1 contributor | 2 contributors |
-|---|---|---|
-| steady resident — global + momentum | 5.3 GiB | 5.3 GiB |
-| **peak during `aggregate_fit`** | **~15 GiB** | **~19 GiB** |
-| disk at steady state | 31.7 GiB | 31.7 GiB |
-
-The peak is what matters and it is ~3.5x the steady figure: Flower holds every
-contributor's wire payload (bf16, so 1.32 GiB each), then `aggregate_fit` converts and
-scales one at a time in fp32, on top of the resident global and momentum plus an fp32
-accumulator. Three two-site stacks therefore want **~57 GiB of headroom**, not ~15.
-
-Sizing a VM by the steady number is not a theoretical risk: on a 32 GiB box three 0.6B
-stacks were SIGKILLed by the OOM killer twice in one afternoon, staggered minutes apart,
-each dying in or just after a checkpoint write — no traceback, because the kernel does
-not leave one. If your aggregators disappear silently with the last log line mid-round,
-suspect this before anything else.
-
-Disk is `keep_ephemeral 2 + keep_persistent 4` = **six** checkpoints x 5.29 GiB, not two
-— so ~31.7 GiB per stack once `persist_every=5` has filled the persistent slots, which
-happens by round 20. Three stacks is ~95 GiB. Check `df` at round 20, not round 5, or the
-early figure will reassure you at half the true steady state.
+Memory was the binding constraint before the merge streamed: when every contributor's
+whole payload was held in RAM, three 0.6B stacks on a 32 GiB box were SIGKILLed by the
+OOM killer twice in one afternoon, staggered minutes apart — no traceback, because the
+kernel does not leave one. If your aggregators disappear silently with the last log
+line mid-round, still suspect this first.
 
 CPU: one burst per merge, ~25 s of a ~170 s round. With several stacks on one box set
 `OMP_NUM_THREADS` per stack rather than letting each spawn one thread per core.
 
 The elasticity comparison uses this layout:
 
-| arm      | config (sites)                    | DARL  | Flower | `PWW_OUTPUT_DIR` (VM)      | membership                          |
+| arm      | config (sites)                    | DARL  | rounds | `PWW_OUTPUT_DIR` (VM)      | membership                          |
 |----------|-----------------------------------|-------|--------|----------------------------|-------------------------------------|
 | full     | `qwen3_0.6b_c4_diloco.toml`       | 29510 | 29511  | `<scratch>/runs`           | both sites, rounds 1–200            |
 | churn    | `..._diloco_churn.toml`           | 29520 | 29521  | `<scratch>/runs-churn`     | lumi leaves ~5k, rejoins ~15k       |
@@ -825,9 +779,10 @@ NUM_ROUNDS=200 ENABLE_WANDB=1 WANDB_PROJECT=<project> \
 
 Each stack generates its own token (`<PWW_OUTPUT_DIR>/darl/token`) — deliberate: a job
 submitted with the wrong port pair fails the token probe on the login node instead of
-silently joining the wrong experiment. The Flower port has **no** auth, so the one
-discipline the operator owes this layout is that `PWW_DARL_PORT`/`PWW_FLOWER_PORT`
-always move as a pair.
+silently joining the wrong experiment. The aggregator port (`FLOWER_PORT` on the VM,
+`PWW_FLOWER_PORT` at a site — historical names, nothing uses Flower any more) checks
+the same token, but the one discipline the operator still owes this layout is that
+`PWW_DARL_PORT`/`PWW_FLOWER_PORT` always move as a pair.
 
 Sites, per experiment, everything at sbatch and nothing edited:
 
@@ -910,7 +865,7 @@ Four things to actually read, rather than everything:
 
 | | |
 |---|---|
-| **merge round** | counts *successful merges*, not Flower attempts. If it is not advancing, nothing is training. |
+| **merge round** | counts *successful merges*, not round attempts. If it is not advancing, nothing is training. |
 | **tokens** | 0 means a site trained nothing and was not merged. |
 | **drift (max)** | the number `H` is tuned against. Read the max, not the mean. |
 | **ppl** | perplexity. Never appears under `accuracy`. |
@@ -928,7 +883,7 @@ hit:
 | symptom | do this |
 |---|---|
 | server up, no rounds start | `min-clients` is above 1. Set it to 1 in the aggregator config. |
-| client exits citing transport | `flower.transport` in the TOML disagrees with the server's `--transport`. Make them match. |
+| client exits citing `flower.transport` / `flower.protocol` | the TOML sets something other than `blob` / `http`. Delete both lines. |
 | `503 cluster_busy` at startup | another live process holds that cluster id. Pass `--replica`. If it is a requeue after a hard crash, it clears within one TTL by itself. |
 | `digest mismatch` at registration | the two sites tokenised differently, or `SEED`/`NUM_SAMPLES` disagree. Re-check Part 1. |
 | `every delta for round N was stale` | expected after a walltime kill. The next round is current. Nothing to do. |

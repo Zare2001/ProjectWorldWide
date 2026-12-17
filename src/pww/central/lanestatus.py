@@ -87,7 +87,7 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, required=True,
-                    help="the round server's port (flower-port in the aggregator yaml)")
+                    help="the round server's port (flower-port, its historical name, in the aggregator yaml)")
     ap.add_argument("--closed", action="store_true", help="answer 'closed' instead of 'idle'")
     ap.add_argument("--state-file", type=Path, default=None,
                     help="file holding 'idle' or 'closed', re-read per request; overrides --closed")

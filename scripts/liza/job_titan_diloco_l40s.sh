@@ -10,7 +10,7 @@
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.out
 
-# torchtitan (Qwen3 0.6B DiLoCo v2) + DARL + Flower/FedMom on SURF Liza j20n3, 4 x L40S.
+# torchtitan (Qwen3 0.6B DiLoCo v2) + DARL + central FedMom on SURF Liza j20n3, 4 x L40S.
 #
 # Usage:
 #   mkdir -p logs

@@ -1,8 +1,8 @@
 # Central node aggregator settings for the controlled TWO-SITE run, LUMI + Snellius,
-# over inline gRPC.
+# with the same aggregation settings as the Frontier + Snellius run.
 #
 #   PWW_OUTPUT_DIR=/data/thomasistriplet/zpalanciya/runs-twosite-lumi \
-#   DARL_PORT=29516 FLOWER_PORT=29517 TRANSPORT=inline PROTOCOL=grpc \
+#   DARL_PORT=29516 FLOWER_PORT=29517 BLOB_PORT=29518 \
 #   AGGREGATOR_CONFIG=configs/central_aggregator_twosite_lumi.yaml \
 #   NUM_SAMPLES=2756597 BLOCK_SIZE=1024 SEED=42 PWW_FRESH_RUN=1 \
 #       ./scripts/central_node/start_central_services.sh

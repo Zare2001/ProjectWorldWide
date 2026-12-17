@@ -12,10 +12,10 @@ Same shape as tests/test_darl.py: increasing cost, no GPU anywhere.
               process. This is the exactly-once check at the granularity that
               actually matters: windows fed to the model.
   wire        the parameter codec (float16, float32, and the bfloat16 bit-pattern
-              hop), the float16 aggregation regression that overflowed to inf before
-              central/strategy.py did its arithmetic in float32, and the scatter key
-              set -- which must exclude non-persistent buffers, because including
-              them filled the RoPE cache with uninitialised memory
+              hop) and the scatter key set -- which must exclude non-persistent
+              buffers, because including them filled the RoPE cache with
+              uninitialised memory. The merge itself, and what a round sends, are in
+              tests/test_federation.py.
 
 What this file cannot cover: FSDP2 wrapping, the real Qwen3 forward pass, and the
 DTensor gather/scatter in titan/params.py all need GPUs and a process group. Those
@@ -440,8 +440,8 @@ def _():
 
 @check("without the opt-in, a self-held drain is still waited on (old callers)")
 def _():
-    """train_flower.py and train_llm_flower.py read a None phase as end of pass, so
-    they must never be handed a round break."""
+    """A caller that has not opted in reads a None phase as end of pass, so it must
+    never be handed a round break."""
     space = BlockSpace(num_samples=8, block_size=4, seed=1)
     with _Server(space.num_blocks, digest=space.digest(), min_ttl=600.0) as server:
         client = LeaseClient(server.url, "old", retries=2, timeout=5.0)
@@ -496,7 +496,7 @@ def _():
             session.close(release=False)
 
 
-# --- wire: parameter codec and the float16 aggregation regression ----------
+# --- wire: parameter codec and the scatter key set -------------------------
 
 import torch  # noqa: E402
 
@@ -512,7 +512,7 @@ def _():
     }
     codec = ParameterCodec.from_state_dict(state, wire_dtype="float32")
     # Sorted, so two clusters enumerating their parameters independently agree --
-    # Flower carries a bare list and averages position-wise, so a different order
+    # the encoded form is a bare list read back position-wise, so a different order
     # would mix unrelated tensors together.
     assert codec.keys == ("layers.0.w", "layers.1.w", "norm.scale"), codec.keys
     assert codec.numel == 12 + 4 + 5
@@ -551,7 +551,7 @@ def _():
     asserting exactness here failed once every few hundred runs rather than never.
 
     Harmless for training -- a weight of 1e-08 contributes nothing to a forward pass --
-    but a property of the inline transport worth pinning rather than an invariant to
+    but a property of the float16 wire dtype worth pinning rather than an invariant to
     rely on.
     """
     state = {"w": torch.randn(64, 64, dtype=torch.bfloat16)}
@@ -600,13 +600,13 @@ def _():
 
 @check("bfloat16 crosses the wire as uint16 bit patterns, exactly")
 def _():
-    """The bf16 wire path, which the config now actually uses.
+    """The codec's bf16 path.
 
     numpy has no bfloat16, so the codec ships the raw 16 bits as uint16 and both ends
     *reinterpret* them (`.view`) rather than convert (`.astype`). Getting that backwards
     is not a rounding error, it is reading exponent bits as an integer: a weight of 0.5
-    becomes 16128.0. It cost a run -- see central/strategy.py::_from_wire -- so pin both
-    the exactness and the dtype on the wire.
+    becomes 16128.0. It cost a run, when a decoder on the central node converted
+    instead, so pin both the exactness and the dtype on the wire.
     """
     state = {"w": torch.randn(64, 64, dtype=torch.bfloat16)}
     codec = ParameterCodec.from_state_dict(state, wire_dtype="bfloat16")
@@ -686,7 +686,8 @@ def _():
 
 @check("scatter loads the blocks that selective activation checkpointing wraps")
 def _():
-    """Every inline run before this fix trained with half the model never synchronised.
+    """Every run that scattered a full state dict before this fix trained with half
+    the model never synchronised.
 
     torchtitan wraps every second block in torch's checkpoint wrapper. The wrapper adds
     `_checkpoint_wrapped_module.` to the names `named_parameters()` reports and strips it
@@ -749,93 +750,6 @@ def _():
     assert zero["drift_ratio"] == 0.0, "must not divide by zero"
 
 
-@check("FedMom aggregation of float16 clients does not overflow to inf")
-def _():
-    """The regression behind central/strategy.py's float32 arithmetic.
-
-    flwr's own `aggregate` forms `layer * num_examples` before dividing. Once
-    clients report token counts (order 1e6) and send float16 to fit a 0.6B model
-    under the 2 GiB gRPC cap, that intermediate saturates float16's 65504 and every
-    parameter becomes inf on the very first round.
-    """
-    from flwr.common import ndarrays_to_parameters, parameters_to_ndarrays
-    from flwr.common import FitRes, Status, Code
-
-    from pww.central.strategy import FedMom
-
-    weights = np.full((8,), 0.5, dtype=np.float16)
-    initial = ndarrays_to_parameters([weights.copy()])
-
-    strategy = FedMom(
-        min_fit_clients=2, min_evaluate_clients=2, min_available_clients=2,
-        initial_parameters=initial, server_learning_rate=1.0, server_momentum=0.9,
-    )
-    # Seed the float32 global model the way configure_fit does on round 1.
-    strategy._global_fp32 = [weights.astype(np.float32)]
-
-    def result(value: float, examples: int):
-        return None, FitRes(
-            status=Status(code=Code.OK, message=""),
-            parameters=ndarrays_to_parameters(
-                [np.full((8,), value, dtype=np.float16)]
-            ),
-            num_examples=examples,
-            metrics={},
-        )
-
-    # Token counts, not sample counts -- this is what the client now reports.
-    aggregated, _ = strategy.aggregate_fit(
-        1, [result(0.6, 1_600_000), result(0.4, 2_400_000)], []
-    )
-    assert aggregated is not None
-    out = parameters_to_ndarrays(aggregated)[0].astype(np.float32)
-    assert np.all(np.isfinite(out)), f"overflowed: {out}"
-
-    # Weighted mean is 0.6*0.4 + 0.4*0.6 = 0.48, so the pseudo-gradient is
-    # 0.5 - 0.48 = 0.02 and v_next = 0.48. First round has no previous v, so
-    # v_prev = w_t and w_next = 0.48 + 0.9*(0.48 - 0.5) = 0.462.
-    assert np.allclose(out, 0.462, atol=2e-3), out
-    # Momentum state must stay float32 or it quantises away over hundreds of rounds.
-    assert strategy.v_vector[0].dtype == np.float32, strategy.v_vector[0].dtype
-    assert strategy._global_fp32[0].dtype == np.float32
-
-
-@check("a round where every cluster trained nothing does not move the model")
-def _():
-    """The 23-wasted-rounds failure, as a test.
-
-    When DARL runs dry every client reports 0 examples. The old path floored that
-    to 1 with loss 0.0, so FedMom kept averaging untouched weights and the run
-    continued as a no-op with zero failures logged.
-    """
-    from flwr.common import ndarrays_to_parameters, parameters_to_ndarrays
-    from flwr.common import FitRes, Status, Code
-
-    from pww.central.strategy import FedMom
-
-    weights = np.full((4,), 0.25, dtype=np.float32)
-    initial = ndarrays_to_parameters([weights.copy()])
-    strategy = FedMom(min_fit_clients=2, min_evaluate_clients=2,
-                      min_available_clients=2, initial_parameters=initial)
-    strategy._global_fp32 = [weights.copy()]
-
-    def empty():
-        return None, FitRes(
-            status=Status(code=Code.OK, message=""),
-            parameters=ndarrays_to_parameters([np.zeros((4,), dtype=np.float32)]),
-            num_examples=0,
-            metrics={"exhausted": True},
-        )
-
-    aggregated, _ = strategy.aggregate_fit(1, [empty(), empty()], [])
-    # No client contributed, so the strategy never learned a wire dtype and replies
-    # in its default: bfloat16 as uint16 bit patterns (0.25 is 0x3E80 = 16000).
-    # Decode it the way a client would, or the bits are read as integers.
-    out = FedMom._from_wire(parameters_to_ndarrays(aggregated))[0]
-    assert np.allclose(out, 0.25), f"empty round moved the model to {out}"
-    assert np.allclose(strategy._global_fp32[0], 0.25), strategy._global_fp32[0]
-
-
 # --- config -----------------------------------------------------------------
 
 
@@ -856,7 +770,7 @@ def _():
         # torchft is deliberately never used; a config that turned it on would
         # need a dependency this repo does not have.
         assert not config.fault_tolerance.enable, (
-            f"{path.name} enables torchft, but Flower does the outer step here"
+            f"{path.name} enables torchft, but the central node does the outer step here"
         )
 
 
@@ -917,10 +831,6 @@ def _():
 
 # --- the shipped configs -----------------------------------------------------
 
-GRPC_CAP = 2**31 - 1
-WIRE_BYTES = {"float16": 2, "bfloat16": 2, "float32": 4}
-
-
 def _shipped_configs() -> list[tuple[str, dict]]:
     import tomllib
 
@@ -953,47 +863,23 @@ def _():
         )
 
 
-@check("no shipped config asks for a transport its model cannot fit through")
+@check("no shipped config asks for a transport or a round protocol that is gone")
 def _():
-    """The inline transport puts a full parameter set in one gRPC message, and the
-    2 GiB cap is a protocol limit rather than a setting.
+    """Weights move through the blob store and rounds over HTTP; nothing else exists.
 
-    Caught configs/titan/qwen3_1.7b_scaling.toml declaring transport = "inline" for a
-    flavor that is 1,947,329,536 parameters with this vocabulary -- 3.6 GiB in
-    float16. The client refuses at startup, so it was never going to silently corrupt
-    a round, but it would have failed after the queue wait for a reason a config check
-    can catch in milliseconds.
-
-    Built on the meta device: shapes only, no weights, no GPU.
+    `[flower] transport` and `protocol` are still accepted so existing configs load,
+    and any other value is refused when the client starts -- which is after the queue
+    wait, for a reason a config check can catch in milliseconds.
     """
-    import torch
-    from torchtitan.models.qwen3 import Qwen3Model, qwen3_args
-
     for name, config in _shipped_configs():
         flower = config.get("flower", {})
-        if flower.get("transport", "inline") != "inline":
-            continue
-        flavor = config["model"]["flavor"]
-        assert flavor in qwen3_args, f"{name}: unknown flavor {flavor!r}"
-
-        # The vocabulary the model is actually built with: the tokenizer's id count
-        # padded up, which is what makes these flavors bigger than their names.
-        pad = config.get("titan", {}).get("pad_vocab_to_multiple_of", 256)
-        vocab = -(-131073 // pad) * pad if pad > 1 else 131073
-
-        args = qwen3_args[flavor]
-        args.vocab_size = vocab
-        with torch.device("meta"):
-            model = Qwen3Model(args)
-        numel = sum(p.numel() for p in model.parameters())
-
-        dtype = flower.get("wire_dtype", "float16")
-        assert dtype in WIRE_BYTES, f"{name}: unknown wire_dtype {dtype!r}"
-        wire = numel * WIRE_BYTES[dtype]
-        assert wire <= GRPC_CAP, (
-            f"{name} declares transport='inline' with wire_dtype={dtype!r}, but "
-            f"flavor {flavor} is {numel:,} parameters = {wire / 2**30:.1f} GiB, over "
-            f"the {GRPC_CAP:,}-byte gRPC cap. Use transport='blob'."
+        transport = flower.get("transport", "blob")
+        assert transport == "blob", (
+            f"{name} declares transport={transport!r}; 'blob' is the only one"
+        )
+        protocol = flower.get("protocol", "http")
+        assert protocol == "http", (
+            f"{name} declares protocol={protocol!r}; 'http' is the only one"
         )
 
 

@@ -84,8 +84,7 @@ Nothing else to do on LUMI.
 ## 3. Snellius — start the DCLT arm (this is the trigger)
 
 Fresh flags ON — this is a new run. `git pull --ff-only` first: the sites need
-the DCLT client code (the aggregator-side pure-eval addition needs no site
-code, but per-round H and endpoint eval do).
+the DCLT client code (per-round H and endpoint eval).
 
 ```bash
 cd ~/ProjectWorldWideSnellius/ProjectWorldWide && git pull --ff-only
@@ -106,14 +105,12 @@ squeue --me -p gpu_h100
 S=/data/thomasistriplet/zpalanciya
 grep "QSR is ON" $S/runs-dclt/central/flower.log                    # schedule live
 grep -E "Training loss|Jensen gauge" $S/runs-dclt/central/flower.log | tail -4
-grep "PURE average" $S/runs-dclt/central/flower.log | tail -1       # every 5th merge
+
 grep "server set this round" <site .out> | tail -2                  # per-round H reaching sites
 ```
 
-Round-1 loss ≈ 9.9; Jensen lines appear on the first two-site round; the
-`[PURE average, momentum excluded]` perplexity line appears on merge 5, 10, …
-WandB: `qsr/next_inner_steps`, `jensen/gap` vs `jensen/pure_gap` (their
-difference = the Nesterov bias), `jensen/h_multiplier`, per-cluster
+Round-1 loss ≈ 9.9; Jensen lines appear on the first two-site round.
+WandB: `qsr/next_inner_steps`, `jensen/gap`, `jensen/h_multiplier`, per-cluster
 `endpoint_eval_loss`.
 
 ## 5. After (or alongside, queue permitting) — the comparison suite
@@ -170,5 +167,5 @@ If 6e-4 survives 1,000 steps with finite loss and sane grad_norm, DCLT run 2
 1. §1 — check/resume the full arm on both sites (resume = **no fresh flags**).
 2. §2 — one watcher on LUMI.
 3. §3 — submit Snellius DCLT; LUMI follows automatically.
-4. §4 — verify QSR/Jensen/pure lines on the VM.
+4. §4 — verify QSR/Jensen lines on the VM.
 5. §5a when queues allow → §5b after → §5c last.

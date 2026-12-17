@@ -1,7 +1,7 @@
 # Central Orchestrator Node (Ubuntu / Cloud VM / Generic Host)
 #
 # Defines default site configuration when running the DARL lease coordinator
-# or Flower aggregator server on a central VM host.
+# or aggregator server on a central VM host.
 
 export PWW_ACCOUNT="${PWW_ACCOUNT:-central}"
 export PWW_PARTITION="${PWW_PARTITION:-central}"

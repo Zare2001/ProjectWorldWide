@@ -13,7 +13,7 @@ Three things it models that no closed form does:
   * a lane that connects mid-round is sampled by configure_evaluate before
     configure_fit ever sees it, so it pays the evaluate barrier and contributes
     nothing that round (measured, latejoin round 98);
-  * DARL blocks and Flower round attempts are budgets that bind BEFORE walltime does,
+  * DARL blocks and round attempts are budgets that bind BEFORE walltime does,
     and with max_epochs = 1 exhausting the corpus ends the run outright -- `acquire`
     returns epoch_complete forever, there is no wraparound.
 
@@ -72,7 +72,7 @@ def expand_links(
     """One Link per job this option would submit.
 
     A LANE is a durable identity -- replica id, its own PWW_DUMP, its own DCP
-    checkpoint, its own DARL cluster record, its own Flower client id and delta-blob
+    checkpoint, its own DARL cluster record, its own round client id and delta-blob
     key. A LINK is one job inside it. Concurrency comes from adding lanes; it must
     never come from oversubscribing a lane, because two live jobs under one cluster
     id are refused outright (DARL 503 cluster_busy, and the aggregator separately
@@ -351,7 +351,7 @@ def simulate(
         nonlocal blocks_left, attempts_left, global_step, cur_quality
         nonlocal n_fed, n_solo, tokens_total, first_fed_s, last_fed_s
         # Federated means two SITES, not two clients. Two lanes at one site are two
-        # Flower endpoints and the server does merge them, but they share the
+        # round endpoints and the server does merge them, but they share the
         # hardware, the queue, the WAN link and the failure -- averaging them is not
         # the measurement this campaign exists to make, and counting it as one would
         # let the planner "federate" by submitting the same site twice.
@@ -533,7 +533,7 @@ def simulate(
             f"allocation to the horizon: {(billed_s - trained_s) / 3600:.0f} GPU-h of "
             f"the {billed_s / 3600:.0f} reported are billed AFTER there is anything "
             f"left to train on. The client does not exit when the corpus is gone -- "
-            f"FlowerClient sets self.done (flower_client.py:383,447) and nothing reads "
+            f"the round client sets self.done (titan/round_client.py) and nothing reads "
             f"it -- so it keeps answering rounds with zero tokens until Slurm kills it. "
             f"Shorten the chain, or accept the tokens/GPU-h below as the real figure.")
     return Timeline(
@@ -629,7 +629,7 @@ def _ledgers(
         # clipped to when the run ended and drives the hour SPLIT: nothing trains
         # after the corpus is gone. The second is the allocation the plan actually
         # asks Slurm for, and it is what gets BILLED -- the jobs do NOT exit when
-        # DARL runs dry (FlowerClient sets self.done and nothing reads it), so they
+        # DARL runs dry (the round client sets self.done and nothing reads it), so they
         # sit on the hardware answering empty rounds until walltime. Clipping GPU-h
         # to run_end flattered a 6-link chain by 2.7x.
         by_site.setdefault(w.site, []).append((w.start_s, min(w.end_s, run_end_s)))

@@ -7,7 +7,7 @@
     python3 -m pww.plan --alpha 0 --json > plan.json
     python3 -m pww.plan sbatch                            # just the commands
 
-A Flower round is a barrier: the inner phase is a MAX over the live sites and the
+A round is a barrier: the inner phase is a MAX over the live sites and the
 transport/merge/evaluate overhead is a SUM over them. So sites must OVERLAP IN TIME to
 federate at all, adding a slow site lowers the round rate for everyone already in, and
 a solo headstart spends DARL corpus the federated phase then does not have. This tool
@@ -51,7 +51,7 @@ WHY_THIS_OBJECTIVE = """\
 U = N_fed + alpha*N_solo + beta*(Tok/1e9)
 
   N_fed    merges with >= 2 distinct SITES contributing (two lanes at one site are two
-           Flower clients and the server does merge them, but that is not the
+           round clients and the server does merge them, but that is not the
            measurement this campaign exists to make)
   N_solo   merges with one site: DiLoCo k=1, outer lr 1.0, nothing discarded
   alpha    the exchange rate between them. Default 0.25. NEVER buried: every run
@@ -156,7 +156,7 @@ def build_parser() -> argparse.ArgumentParser:
     obj.add_argument("--beta", type=float, default=0.0, help="credit per 1e9 tokens")
     obj.add_argument("--horizon-h", type=float, default=48.0)
     obj.add_argument("--num-rounds", type=int, default=400,
-                     help="Flower round ATTEMPT budget; a started round consumes one, "
+                     help="round ATTEMPT budget; a started round consumes one, "
                           "solo rounds included")
     obj.add_argument("--inner-steps", type=int, default=100, help="H (darl.inner_steps)")
     obj.add_argument("--h-model", default="fixed", choices=["fixed", "qsr", "replay"],

@@ -83,8 +83,6 @@ space_seed = 42
 [flower]
 enable = true
 server_address = ""
-protocol = "http"
-transport = "blob"
 wire_dtype = "int8"
 inner_momentum_decay = 0.5
 rejoin_warmup_steps = 10

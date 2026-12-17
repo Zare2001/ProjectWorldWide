@@ -10,7 +10,7 @@
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.out
 
-# torchtitan (Qwen3) + DARL + Flower/FedMom on LUMI (AMD MI250X, ROCm/RCCL).
+# torchtitan (Qwen3) + DARL + central FedMom on LUMI (AMD MI250X, ROCm/RCCL).
 #
 #   CONFIG=configs/titan/qwen3_0.6b_smoke.toml sbatch scripts/lumi/job_titan_diloco.sh
 #   sbatch -A $PWW_ACCOUNT scripts/lumi/job_titan_diloco.sh

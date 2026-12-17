@@ -401,7 +401,7 @@ class Candidate:
 class Member:
     """A live participant in a round: one LANE, not one site.
 
-    Two lanes at one site are two Flower clients, two DARL cluster records and two
+    Two lanes at one site are two round clients, two DARL cluster records and two
     delta-blob keys, so they enter the barrier max and the overhead sum separately.
     Fields are pre-resolved rather than looked up per round because the search
     evaluates ~10^5 plans and this is the hot loop.

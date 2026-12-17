@@ -1,28 +1,24 @@
-"""Central Flower aggregator: FedMom with elastic membership over queued HPC sites.
+"""Central aggregator: FedMom with elastic membership over queued HPC sites.
 
     python3 -m pww.central.server --config configs/central_aggregator_titan.yaml
 
-Two transports, chosen with `--transport`:
-
-    inline  weights ride inside the Flower gRPC message. One moving part, and hard
-            capped by gRPC's 2 GiB per-message limit -- about 1B parameters in
-            float16, and no setting raises it.
-    blob    the message carries a blob name; the bytes move over HTTP to
-            `pww.central.blobstore`, and the merge is streamed one tensor at a time.
-            Required above ~1B, and needs `--state-dir`, `--blob-root` and `--blob-url`.
+Three small HTTP services make up the central node, and this is the one that owns the
+round: it asks the live clusters to train (`httpround`), reads the delta each uploads
+to `pww.central.blobstore`, and merges them one tensor at a time into the durable
+global model (`globalstate`). It needs `--state-dir`, `--blob-root` and `--blob-url`.
 
 Elastic membership is the default rather than an option: `--min-clients 1` means the
 server starts, holds the run, and merges whatever is actually present. With durable
-state (`--state-dir`) it also survives its own restart, so "every site is queued" and
-"the aggregator was rebooted" are both ordinary states.
+state it also survives its own restart, so "every site is queued" and "the aggregator
+was rebooted" are both ordinary states.
 
 Two round numbers, deliberately
 -------------------------------
-Flower's `server_round` counts *attempts*; it advances even for a round in which every
-cluster was killed at walltime and nothing changed. The **merge round** counts
-successful merges, is what deltas are validated against, and is what survives in the
-state directory. `--num-rounds` bounds the former, so set it generously -- the run
-ends when DARL runs out of tokens, not when Flower runs out of round numbers.
+The round driver's `server_round` counts *attempts*; it advances even for a round in
+which every cluster was killed at walltime and nothing changed. The **merge round**
+counts successful merges, is what deltas are validated against, and is what survives
+in the state directory. `--num-rounds` bounds the former, so set it generously -- the
+run ends when DARL runs out of tokens, not when the attempts run out.
 """
 
 from __future__ import annotations
@@ -54,20 +50,17 @@ EVAL_SPREAD_WARN_NATS = 1.0
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="PWW Central Node Flower Aggregator Server (FedMom)"
+        description="PWW central aggregator server (FedMom)"
     )
     parser.add_argument("--config", type=str, default=None, help="YAML config file")
     parser.add_argument("--host", type=str, default="0.0.0.0", help="Host address to bind")
     parser.add_argument("--port", type=int, default=None, help="Port to listen on")
-    parser.add_argument("--flower-port", type=int, default=None, help="Alias for --port")
+    parser.add_argument("--round-port", type=int, default=None, help="Alias for --port")
+    # The old name of --round-port, kept because every shipped config uses the key.
+    parser.add_argument("--flower-port", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument(
-        "--protocol", choices=("grpc", "http"), default="grpc",
-        help="How the ROUND protocol reaches the sites. 'grpc' is Flower's own "
-             "transport. 'http' serves the same rounds over short request/response "
-             "calls instead, for a site whose compute nodes reach us only through an "
-             "HTTP forward proxy -- there the gRPC stream is reaped mid-round. Weights "
-             "are unaffected either way; 'http' requires --transport blob.",
-    )
+        "--protocol", choices=("http",), default="http", help=argparse.SUPPRESS,
+    )   # accepted so existing configs and launch scripts keep working; http is the only one
     parser.add_argument("--darl-port", type=int, default=29510, help="DARL coordinator port")
     parser.add_argument(
         "--darl-settle", action=argparse.BooleanOptionalAction, default=True,
@@ -87,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--num-rounds", type=int, default=50,
-        help="Upper bound on Flower rounds (attempts, not merges). Set generously.",
+        help="Upper bound on rounds (attempts, not merges). Set generously.",
     )
     parser.add_argument(
         "--min-clients", type=int, default=1,
@@ -152,13 +145,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     g = parser.add_argument_group("transport")
     g.add_argument(
-        "--transport", type=str, default=proto.TRANSPORT_INLINE, choices=proto.TRANSPORTS,
-        help="inline: weights in the gRPC message (<=~1B params). blob: out of band.",
+        "--transport", type=str, default=proto.TRANSPORT_BLOB, choices=proto.TRANSPORTS,
+        help=argparse.SUPPRESS,    # accepted for existing configs; blob is the only one
     )
     g.add_argument(
         "--state-dir", type=str, default=None,
-        help="Durable global model, momentum buffer and membership. Required for "
-             "blob transport; also what lets the server restart without losing the run.",
+        help="Durable global model, momentum buffer and membership. Required; it is "
+             "also what lets the server restart without losing the run.",
     )
     g.add_argument(
         "--blob-root", type=str, default=None,
@@ -341,42 +334,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Under an eval schedule, evaluate on every live site instead of only the "
              "fastest one (they hold the same model and score the same windows).",
     )
-    g.add_argument(
-        "--pure-eval-every", type=int, default=5,
-        help="Every Nth merge, the evaluate phase scores the PLAIN token-weighted "
-             "average (theta_bar) instead of the momentum-stepped global, so the "
-             "Jensen gauge is periodically measured uncontaminated by the outer step "
-             "-- late in a QSR run, Nesterov overshoot can otherwise mimic basin "
-             "fracture. Logged as jensen/pure_* instead of eval/loss; the published "
-             "global model is untouched. Inline transport + QSR only. 0 disables.",
-    )
-
-    g = parser.add_argument_group("global-model checkpoints")
-    g.add_argument(
-        "--checkpoint-dir", type=str, default=None,
-        help="Where to snapshot the merged global model and momentum buffer. Defaults "
-             "to <state-dir>/checkpoints. Without a state dir there is nowhere to put "
-             "them and checkpointing is off",
-    )
-    g.add_argument(
-        "--keep-ephemeral", type=int, default=2,
-        help="Per-merge snapshots retained (crash recovery). 0 disables them",
-    )
-    g.add_argument(
-        "--persist-every", type=int, default=5,
-        help="Write a retained snapshot every N merges (rollback history). 0 disables",
-    )
+    g = parser.add_argument_group("global model")
     g.add_argument(
         "--fresh-model", action="store_true",
-        help="Ignore existing checkpoints and re-seed from the first cluster to connect. "
-             "The counterpart of DARL_FRESH: needed when the architecture changes, since "
-             "a checkpoint's tensor shapes must match the model the sites build",
+        help="Ignore the durable global model and re-seed from the first cluster to "
+             "connect. The counterpart of DARL_FRESH: needed when the architecture "
+             "changes, since the stored tensor shapes must match the model the sites build",
     )
-    g.add_argument(
-        "--keep-persistent", type=int, default=4,
-        help="Retained snapshots kept, newest first. 0 means unbounded -- at 0.6B that "
-             "is ~4.8 GiB each, so 200 rounds at --persist-every 5 is ~192 GiB",
-    )
+    # Options of the removed in-message weight transport. Still accepted, and ignored,
+    # so a config or launch script that names them keeps working.
+    for _name, _type in (("--pure-eval-every", int), ("--checkpoint-dir", str),
+                         ("--keep-ephemeral", int), ("--persist-every", int),
+                         ("--keep-persistent", int)):
+        parser.add_argument(_name, type=_type, default=None, help=argparse.SUPPRESS)
     return parser
 
 
@@ -470,7 +440,7 @@ def build_metric_aggregators(
             state["site_tokens"][cid] = state["site_tokens"].get(cid, 0) + n
 
         avg_loss = sum(n * m.get(proto.LOSS, 0.0) for n, m in metrics) / total
-        # `global_step` is returned as well as logged: Flower keeps aggregated fit metrics
+        # `global_step` is returned as well as logged: the driver keeps aggregated fit metrics
         # in its history, so this is where the run's step counter is recoverable after the
         # fact -- and it is what makes the accumulation testable without a wandb install.
         out = {"loss": avg_loss, "cum_tokens": cum_tokens, "global_step": global_step}
@@ -618,12 +588,6 @@ def build_metric_aggregators(
                 len(dropped), ", ".join(f"{c}={v}" for c, v in dropped),
             )
 
-        # Set by the strategy when this round's evaluate scored the PLAIN average
-        # (theta_bar) instead of the momentum-stepped global. Those measurements go
-        # to jensen/pure_* below, never to eval/loss -- the headline series must be
-        # one model's curve, not a mixture of two.
-        pure = control.get("eval_variant") == "pure_avg"
-
         res = {}
         if losses:
             weight = sum(n for n, _, _ in losses)
@@ -633,9 +597,9 @@ def build_metric_aggregators(
                 f"{math.exp(min(20.0, v)):.2f}" for _, v, _ in losses
             )
             logger.info(
-                "  >> Perplexity %.2f%s  (held-out loss %.4f; per-cluster ppl [%s], "
+                "  >> Perplexity %.2f  (held-out loss %.4f; per-cluster ppl [%s], "
                 "%s eval tokens)",
-                pooled_ppl, " [PURE average, momentum excluded]" if pure else "",
+                pooled_ppl,
                 pooled_loss, per_cluster, f"{weight:,}",
             )
 
@@ -676,10 +640,7 @@ def build_metric_aggregators(
             # broke.
             global_step = state["global_step"]
             wb_eval = {STEP_METRIC: global_step}
-            if "perplexity" in res and pure:
-                wb_eval["jensen/pure_loss"] = res["eval_loss"]
-                wb_eval["jensen/pure_perplexity"] = res["perplexity"]
-            elif "perplexity" in res:
+            if "perplexity" in res:
                 wb_eval["eval/loss"] = res["eval_loss"]
                 wb_eval["eval/perplexity"] = res["perplexity"]
                 for n, v, c in losses:
@@ -687,7 +648,7 @@ def build_metric_aggregators(
             elif "accuracy" in res:
                 wb_eval["eval/accuracy"] = res["accuracy"]
             try:
-                # Flower calls aggregate_evaluate after aggregate_fit for the same
+                # The round driver calls aggregate_evaluate after aggregate_fit for the same
                 # round, so this is normally the *same* step the training half just
                 # logged; wandb merges a repeat at an equal step, and MonotonicStep
                 # only intervenes if the counter ever went backwards.
@@ -733,140 +694,13 @@ def make_darl_settler(port: int, token: str, *, timeout: float = 10.0, retries: 
     return settle
 
 
-def _install_init_retry(backoff: float = 2.0) -> None:
-    """Stop one cluster's disconnect during INIT from ending the run for everyone.
-
-    `FedMom.initialize_parameters` already answers without a client in three of the four
-    cases (blob either way; inline once `_has_global`). The gap is inline on a cold
-    start: the server cannot know the tensor shapes until some cluster tells it, so it
-    returns None and Flower asks a random client for them. If that client dies
-    mid-request the bridge closes, `GrpcBridgeClosed` leaves `Server.fit`, and nothing
-    catches it -- observed 2026-08-19, when one cluster registered with DARL and vanished
-    five minutes later, ending the run for every other site before they were out of the
-    queue.
-
-    The retry goes here, on `_get_initial_parameters`, and NOT around
-    `fl.server.start_server`. start_server only calls `grpc_server.stop()` on the way out
-    of a clean `run_fl`, so an exception escaping it leaks the listening socket inside
-    this process: the port never frees, a rebind can never succeed, and wrapping it
-    converts the crash into a slower crash. Retrying here leaves the gRPC server bound
-    and serving throughout, so a site arriving mid-retry still connects normally.
-
-    Scoping to this method also keeps the blast radius honest -- Flower calls it only
-    from the INIT phase, so a bridge failure during an actual round still surfaces
-    instead of being looped over.
-    """
-    try:
-        from flwr.server.server import Server
-        from flwr.server.superlink.fleet.grpc_bidi.grpc_bridge import GrpcBridgeClosed
-    except ImportError:
-        # Deliberately narrow: if flwr moved these, do nothing rather than fall back to a
-        # broad `except Exception` that would also swallow real faults.
-        logger.warning(
-            "flwr does not expose Server._get_initial_parameters / GrpcBridgeClosed "
-            "where this expects them, so a cluster dropping during the INIT handshake "
-            "will stop the server. Check the import paths in %s.", __file__,
-        )
-        return
-
-    original = Server._get_initial_parameters
-
-    def _retrying(self, server_round, timeout):  # type: ignore[no-untyped-def]
-        attempt = 0
-        while True:
-            try:
-                return original(self, server_round=server_round, timeout=timeout)
-            except GrpcBridgeClosed:
-                attempt += 1
-                logger.warning(
-                    "a cluster disconnected while seeding the global model (INIT "
-                    "attempt %d); the model is still cold, so waiting for the next "
-                    "cluster instead of ending the run", attempt,
-                )
-                # Let the servicer unregister the dead proxy, so `sample(1)` does not
-                # immediately hand back the client that just died.
-                time.sleep(backoff)
-
-    Server._get_initial_parameters = _retrying
-
-
-def _install_grpc_keepalive(keepalive_ms: int) -> bool:
-    """Ping the clients often enough that a proxy does not reap the idle stream.
-
-    A site whose compute nodes reach us only through an HTTP gateway (ORNL routes
-    Frontier through proxy.ccs.ornl.gov:3128) holds the Flower stream inside a CONNECT
-    tunnel. The tunnel goes quiet for as long as the merge takes -- this VM has no GPU,
-    so deserialising the inbound parameters, evaluating and re-serialising the outbound
-    ones is a minute-plus with nothing on the wire -- and the gateway reaps it. The
-    client then dies on `Stream removed (recvmsg: Connection reset by peer)`, which is
-    observed as a round failure here and a dead job there. Seen 2026-08-20: the reset
-    landed 92s after a 1.32 GiB upload had completed successfully.
-
-    Flower's own default is 210000ms and its docstring says why -- it is aimed at
-    cloud providers that drop idle TCP after ~4 minutes. A site gateway is far more
-    aggressive than that, and start_server() does not expose the knob at all, so this
-    patches the reference `flwr.compat.server.app` holds.
-
-    BOTH options are load-bearing. `keepalive_time_ms` alone is silently clamped:
-    grpc.http2.min_time_between_pings_ms defaults to 300000ms and throttles pings sent
-    while no data frame has gone out -- which is exactly the idle window this is meant
-    to cover, so the pings would be spaced 5 minutes apart no matter what keepalive
-    asked for. flwr sets max_pings_without_data=0 (no count limit) but leaves the
-    interval alone.
-    """
-    try:
-        import grpc
-        from flwr.compat.server import app as _flwr_app
-    except ImportError:
-        logger.warning(
-            "cannot reach flwr's gRPC server factory to set a keepalive; clients behind "
-            "an HTTP proxy may have their stream reaped during a long merge"
-        )
-        return False
-
-    original = _flwr_app.start_grpc_server
-
-    def _with_keepalive(*args, **kwargs):  # type: ignore[no-untyped-def]
-        kwargs["keepalive_time_ms"] = keepalive_ms
-        # generic_create_grpc_server builds the option list itself and offers no way to
-        # extend it, so intercept the grpc.server call it makes rather than duplicating
-        # flwr's list here -- that list is where max_message_length also comes from, and
-        # a copy of it would rot silently the next time flwr changes a default.
-        real_grpc_server = grpc.server
-
-        def _grpc_server(*sargs, **skwargs):  # type: ignore[no-untyped-def]
-            merged = dict(skwargs.get("options") or [])
-            merged["grpc.keepalive_time_ms"] = keepalive_ms
-            merged["grpc.http2.min_time_between_pings_ms"] = keepalive_ms
-            skwargs["options"] = list(merged.items())
-            return real_grpc_server(*sargs, **skwargs)
-
-        grpc.server = _grpc_server
-        try:
-            return original(*args, **kwargs)
-        finally:
-            grpc.server = real_grpc_server
-
-    _flwr_app.start_grpc_server = _with_keepalive
-    return True
-
-
 def main() -> None:
     setup_logging(rank=0)
     args = apply_config_file(build_parser())
 
-    try:
-        import flwr as fl
-    except ImportError:
-        logger.error(
-            "Flower (`flwr`) is not installed in the environment. "
-            "Please install it using: pip install flwr"
-        )
-        sys.exit(1)
-
     from .strategy import FedMom
 
-    port = args.port or args.flower_port or 29511
+    port = args.port or args.round_port or args.flower_port or 29511
     server_address = f"{args.host}:{port}"
 
     state = None
@@ -879,14 +713,13 @@ def main() -> None:
         # --fresh-model has to reach the BLOB store of the global model too, and before
         # GlobalState opens it.
         #
-        # It used to move only the inline checkpoints aside, and `checkpoint_dir` is
-        # None under blob transport -- so PWW_FRESH_RUN=1 printed "discarding the lease
+        # It once left the durable model in place -- so PWW_FRESH_RUN=1 printed "discarding the lease
         # table AND the global model", reset the lease table, and left the model at
         # whatever merge round it had reached. That is exactly the half-reset the
         # switch exists to prevent, and the loud half of it was the lie: every block
         # was handed out again to a model that had already trained on it.
         #
-        # Moved aside rather than deleted, like the npz path, so a mistaken --fresh-
+        # Moved aside rather than deleted, so a mistaken --fresh-
         # model is recoverable -- these are 2.1 GiB each and the only copy.
         if args.fresh_model:
             moved = []
@@ -912,51 +745,35 @@ def main() -> None:
             global_delta_wire=wire_is_int8_delta,
         )
 
-    if args.transport == proto.TRANSPORT_BLOB:
-        missing = [
-            name for name, value in (
-                ("--state-dir", args.state_dir),
-                ("--blob-root", args.blob_root),
-                ("--blob-url", args.blob_url),
-            ) if not value
-        ]
-        if missing:
-            logger.error(
-                "blob transport requires %s. The server reads deltas straight off the "
-                "local blob directory and tells clients where to reach the store.",
-                ", ".join(missing),
-            )
-            sys.exit(2)
-        blob_root = Path(args.blob_root)
-        blob_root.mkdir(parents=True, exist_ok=True)
-        if state is not None and state.initialised:
-            state.log_disk_budget(sites=max(1, args.min_clients))
-
-    # Checkpoints of the merged global model. Only inline transport needs these: the
-    # blob path already writes the global model through GlobalState, while inline held
-    # it purely in memory -- --state-dir was set, the startup line said "durable state
-    # in ...", and the directory stayed empty through every successful merge.
-    checkpoint_dir = None
-    if args.checkpoint_dir:
-        checkpoint_dir = Path(args.checkpoint_dir)
-    elif args.state_dir and args.transport != proto.TRANSPORT_BLOB:
-        checkpoint_dir = Path(args.state_dir) / "checkpoints"
-    if checkpoint_dir is not None:
-        logger.info(
-            "global checkpoints in %s | %d ephemeral (every merge) + %s persistent "
-            "(every %d merges)",
-            checkpoint_dir, args.keep_ephemeral,
-            args.keep_persistent or "unbounded", args.persist_every,
+    missing = [
+        name for name, value in (
+            ("--state-dir", args.state_dir),
+            ("--blob-root", args.blob_root),
+            ("--blob-url", args.blob_url),
+        ) if not value
+    ]
+    if missing:
+        logger.error(
+            "the server requires %s. It reads deltas straight off the local blob "
+            "directory and tells clients where to reach the store.",
+            ", ".join(missing),
         )
-        if not args.keep_persistent:
-            logger.warning(
-                "--keep-persistent 0 is unbounded: at 0.6B a checkpoint is ~4.8 GiB, so "
-                "%d rounds at --persist-every %d would need ~%.0f GiB",
-                args.num_rounds, max(1, args.persist_every),
-                args.num_rounds / max(1, args.persist_every) * 4.8,
-            )
+        sys.exit(2)
+    blob_root = Path(args.blob_root)
+    blob_root.mkdir(parents=True, exist_ok=True)
+    if state.initialised:
+        state.log_disk_budget(sites=max(1, args.min_clients))
 
-    logger.info("Starting Flower Aggregator Server (FedMom) on %s...", server_address)
+    ignored = [name for name in ("pure_eval_every", "checkpoint_dir", "keep_ephemeral",
+                                 "persist_every", "keep_persistent")
+               if getattr(args, name) is not None]
+    if ignored:
+        logger.warning(
+            "ignoring %s: these belonged to the removed in-message weight transport. "
+            "The global model is kept in --state-dir.",
+            ", ".join("--" + name.replace("_", "-") for name in ignored))
+
+    logger.info("Starting the aggregator server (FedMom) on %s...", server_address)
     logger.info(
         "transport=%s | server_learning_rate=%s, server_momentum=%s | "
         "min_clients=%d%s | num_rounds=%d (attempts), round_timeout=%.0fs",
@@ -966,17 +783,10 @@ def main() -> None:
         " (blocks until this many sites are out of the queue)",
         args.num_rounds, args.round_timeout,
     )
-    if state is not None:
-        logger.info(
-            "durable state in %s | merge round %d | clusters known: %s",
-            args.state_dir, state.round, sorted(state.clusters) or "none yet",
-        )
-    else:
-        logger.warning(
-            "no --state-dir: the global model lives only in memory, so a restart of "
-            "this process loses the run and the server cannot start before a cluster "
-            "connects"
-        )
+    logger.info(
+        "durable state in %s | merge round %d | clusters known: %s",
+        args.state_dir, state.round, sorted(state.clusters) or "none yet",
+    )
     if args.server_momentum == 0.0:
         logger.warning(
             "server_momentum is 0.0, which makes the outer step algebraically identical "
@@ -1041,10 +851,6 @@ def main() -> None:
         blob_url=args.blob_url,
         run_id=args.run_id,
         keep_rounds=args.keep_rounds,
-        checkpoint_dir=checkpoint_dir,
-        keep_ephemeral=args.keep_ephemeral,
-        persist_every=args.persist_every,
-        keep_persistent=args.keep_persistent,
         solo_full_step=args.solo_full_step,
         solo_momentum=args.solo_momentum,
         momentum_warmup_rounds=args.momentum_warmup_rounds,
@@ -1070,7 +876,6 @@ def main() -> None:
         jensen_lo=args.jensen_lo,
         jensen_hi=args.jensen_hi,
         jensen_warmup_rounds=args.jensen_warmup_rounds,
-        pure_eval_every=args.pure_eval_every,
         eval_every_tokens=args.eval_every_tokens,
         eval_every_rounds=args.eval_every_rounds,
         eval_single_site=not args.eval_all_sites,
@@ -1078,96 +883,27 @@ def main() -> None:
         control=control,
     )
 
-    # Resume from disk before Flower's INIT, so `initialize_parameters` answers from the
-    # checkpoint and no client is asked to re-seed a run that already has a model.
-    if checkpoint_dir is not None and args.fresh_model:
-        # Same reasoning as DARL's --fresh: not loading them is not enough, because they
-        # stay on disk and the *next* restart without this flag would adopt them. Moved
-        # aside rather than deleted so a mistaken --fresh-model is recoverable.
-        moved = 0
-        for stale in sorted(checkpoint_dir.glob("round-*.npz")):
-            try:
-                stale.replace(stale.with_suffix(".npz.superseded"))
-                moved += 1
-            except OSError as exc:
-                logger.warning("could not move %s aside: %s", stale.name, exc)
-        if moved:
-            logger.info("--fresh-model: moved %d checkpoint(s) aside; this run starts from "
-                        "whichever cluster seeds it", moved)
-
-    if checkpoint_dir is not None and not args.fresh_model:
-        resumed = strategy.resume_from_checkpoint()
-        if resumed is not None:
-            logger.info("resumed the global model at merge round %d from %s",
-                        resumed, checkpoint_dir)
-        else:
-            logger.info("no usable checkpoint in %s; the first cluster to connect will "
-                        "seed the global model", checkpoint_dir)
-
-    # Both of these patch flwr's gRPC transport, so neither means anything under
-    # --protocol http, where that transport is not used at all.
-    if args.protocol == "grpc":
-        _install_init_retry()
-
-    # Env rather than a flag: it is a property of the least-reachable site in the
-    # federation, not of this run, so it wants setting once on the VM.
-    # 30s, not 60s: the only measurement of the gateway that prompted this is a single
-    # reset 92s into an idle stream, so the reaper's real threshold is unknown and a
-    # 60s ping would be racy against a 60s timeout. A ping frame costs nothing.
-    keepalive_ms = int(os.environ.get("PWW_GRPC_KEEPALIVE_MS", "30000"))
-    if args.protocol == "grpc" and _install_grpc_keepalive(keepalive_ms):
-        logger.info(
-            "gRPC keepalive %.0fs (flwr default 210s): proxied sites are reaped during "
-            "a merge if the stream goes quiet for longer", keepalive_ms / 1000,
-        )
-
     if args.min_clients <= 1:
         logger.info(
             "waiting for the first cluster; every site being queued is a normal state "
             "and nothing is lost while it lasts"
         )
 
-    if args.protocol == "http":
-        # The weights must already be out of band. Carrying them here would put 1.32 GiB
-        # in a control message, which is the thing this protocol exists to avoid.
-        if args.transport != proto.TRANSPORT_BLOB:
-            logger.error(
-                "--protocol http requires --transport blob: the HTTP round protocol "
-                "carries round config and metrics only, and inline would put the whole "
-                "model in a control message. Start the node with --transport blob."
-            )
-            sys.exit(2)
-        from .httpround import serve as serve_http_rounds
+    from .httpround import serve as serve_http_rounds
 
-        serve_http_rounds(
-            strategy,
-            host=args.host,
-            port=port,
-            token=os.environ.get("DARL_TOKEN", ""),
-            num_rounds=args.num_rounds,
-            round_timeout=args.round_timeout,
-            min_clients=args.min_clients,
-        )
-        if state is not None:
-            logger.info(
-                "server stopped at merge round %d; state in %s is complete and a "
-                "restart resumes from it", state.round, args.state_dir,
-            )
-        return
-
-    fl.server.start_server(
-        server_address=server_address,
-        config=fl.server.ServerConfig(
-            num_rounds=args.num_rounds, round_timeout=args.round_timeout
-        ),
-        strategy=strategy,
+    serve_http_rounds(
+        strategy,
+        host=args.host,
+        port=port,
+        token=os.environ.get("DARL_TOKEN", ""),
+        num_rounds=args.num_rounds,
+        round_timeout=args.round_timeout,
+        min_clients=args.min_clients,
     )
-
-    if state is not None:
-        logger.info(
-            "server stopped at merge round %d; state in %s is complete and a restart "
-            "resumes from it", state.round, args.state_dir,
-        )
+    logger.info(
+        "server stopped at merge round %d; state in %s is complete and a restart "
+        "resumes from it", state.round, args.state_dir,
+    )
 
 
 if __name__ == "__main__":

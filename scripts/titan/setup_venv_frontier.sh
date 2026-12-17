@@ -38,7 +38,7 @@ cat "${CONSTRAINT}"
 python3 -m pip install -c "${CONSTRAINT}" \
     "torchdata>=0.8.0" "datasets>=3.6.0" "tokenizers>=0.15.0" "tyro>=1.0.5" \
     safetensors tensorboard tabulate fsspec "zstandard>=0.22" "sentencepiece>=0.2.0" \
-    transformers "huggingface_hub[cli]" wandb "flwr>=1.20"
+    transformers "huggingface_hub[cli]" wandb
 rm -f "${CONSTRAINT}"
 
 python3 - <<'PY'

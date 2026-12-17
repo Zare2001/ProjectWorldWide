@@ -12,7 +12,7 @@ Both sites run the same code independently, verified end to end:
 
 The cross-site mechanism is built, CPU-verified, and **has now run on GPUs at both
 sites simultaneously**: **DARL** partitions the corpus by lease so the sites cover it
-exactly once, and **Flower + `PWWFedMom`** does the DiLoCo outer step on the central VM.
+exactly once, and the aggregator's **`PWWFedMom`** does the DiLoCo outer step on the central VM.
 
 Where it actually stands, as of the last run:
 
@@ -37,11 +37,11 @@ matches the plan it came from.
 
 | original plan | what happened instead |
 |---|---|
-| `--site-index i` / `--site-count N` to pre-partition CIFAR-10 | DARL. The partition is decided at run time by a coordinator that knows who is alive, so a site that joins late or dies at walltime still yields exactly-once coverage. A static split cannot do that. `train_flower.py` leases like the LLM path. |
-| `--round-epochs K` to bound a round without wrecking the LR schedule | a Flower round *is* the bound: `fit` runs H inner steps and returns. torchtitan's LR schedule is global and continues across rounds. |
+| `--site-index i` / `--site-count N` to pre-partition CIFAR-10 | DARL. The partition is decided at run time by a coordinator that knows who is alive, so a site that joins late or dies at walltime still yields exactly-once coverage. A static split cannot do that. |
+| `--round-epochs K` to bound a round without wrecking the LR schedule | a round *is* the bound: `fit` runs H inner steps and returns. torchtitan's LR schedule is global and continues across rounds. |
 | `average_checkpoints(paths, weights)` in a new `federated.py` | `central/strategy.py` (the round protocol) and `central/globalstate.py` (the durable global model and the streaming per-tensor merge). Averaging whole checkpoints was never going to reach 7B: three dense copies is 84 GB at 7B in float32 on a VM with tens of GB of RAM. |
 | average BatchNorm buffers, handle `num_batches_tracked` | only `named_parameters()` is exchanged. Correct for Qwen3, which is RMSNorm with learned weights and no accumulated statistics; its buffers are RoPE tables recomputed at init. This is also exactly why the ResNet path pins outer momentum to 0.0 — a BatchNorm model *would* need its buffers, and momentum can push averaged weights outside the convex hull of the client weights. A model with learned buffer state needs this revisited. |
-| SSH push/pull between sites, Snellius orchestrating | Flower gRPC on 29511, plus an HTTP blob store on 29512 for models above ~1B. Neither site talks to the other; both talk to the central VM. |
+| SSH push/pull between sites, Snellius orchestrating | an HTTP round protocol on 29511, plus an HTTP blob store on 29512 for the weights. Neither site talks to the other; both talk to the central VM. |
 | "if one site's job dies, does the round stall or proceed?" | proceeds. `min-clients: 1`, and 0/1/N live replicas are all normal states. A requeued site's first stale delta is rejected by `base_round` rather than averaged in. |
 | — (not foreseen) | **two jobs at one site.** Partial-node allocations make co-location routine, and the cluster id was the site name alone. Resolved with a per-session incarnation token judged by liveness — a stale incumbent means a requeue and is taken over, a live one means a second concurrent job and is refused. Plus `--replica` to avoid the refusal, release scoped to the incarnation, and a duplicated-id guard in `aggregate_fit` for runs that never register with DARL. |
 
@@ -149,7 +149,7 @@ and returns non-finite weights, so something in this list runs without being rig
       points at optimisation.
 - [ ] deliberately kill one site at walltime mid-round and confirm the survivor
       continues and the requeued site's stale delta is rejected once, then rejoins
-- [ ] 8B, blob transport, and measure the actual WAN transfer time per round
+- [ ] 8B, and measure the actual WAN transfer time per round
       against the H that was chosen
 
 ### 5. Hyperparameters that are guesses until measured
@@ -254,8 +254,8 @@ run that is about to start; the notes below are what the implementation has to g
       cannot be given an expected value — it holds no shards, no tokenizer and no manifest
       by design, and [that is a property worth keeping](FEDERATION_GUIDE.md), so the first
       cluster to report one defines the run and later clusters are checked against it
-- [ ] an empty digest must stay legal and unchecked. The legacy HuggingFace path
-      (`train_llm_flower.py`) and `darl/simulate.py` have no manifest at all, and a
+- [ ] an empty digest must stay legal and unchecked. `darl/simulate.py` has no
+      manifest at all, and a
       mixed-version deployment must not break mid-run. Those clusters are simply not
       covered, and the status output should make that visible rather than implying they are
 - [ ] persist it in `snapshot()`/`restore()`. This is the same trap as the incarnation in
@@ -302,16 +302,15 @@ one is caught by a human remembering to run two commands.
 
 ---
 
-### 9. The HTTP round protocol, and when to delete it
+### 9. The HTTP round protocol
 
 `src/pww/central/httpround.py` + `src/pww/http_round_client.py` carry the round
-protocol over short HTTP request/response calls instead of Flower's gRPC stream.
-Selected with `--protocol http` on the server and `flower.protocol = "http"` on the
-client; **gRPC remains the default and is untouched**, so this is an option for sites
-that need it, not a migration.
+protocol over short HTTP request/response calls. It is the only round protocol: the
+Flower gRPC stream it was first written as an alternative to has been removed, at
+every site.
 
 It exists because a site whose compute nodes have no route out except an HTTP forward
-proxy cannot hold a gRPC stream open. Frontier is such a site: OLCF documents that
+proxy cannot hold a long-lived stream open. Frontier is such a site: OLCF documents that
 "by default, the compute nodes are closed off from the internet ... you can go through
 the proxy server", and the proxy is provisioned for the short fetches that sentence
 describes. Measured 2026-08-20 through that proxy:
@@ -325,28 +324,11 @@ describes. Measured 2026-08-20 through that proxy:
 The gigabytes got through and the small message that followed did not, which is what
 makes this a transport-shape problem rather than a bandwidth or firewall one.
 
-- [ ] **Delete this module once Flower ships an HTTP Fleet API.** As of 1.33 the
-      `--enable-http-api --disable-grpc-api` mode converts only the CONTROL plane
-      (`/create-federation`, `/list-nodes`, `/list-runs` -- operator routes). The Fleet
-      API that clients actually connect through is still gRPC-only
-      (`grpc_bidi`/`grpc_rere`/`grpc_adapter`), and the one runtime route that looks
-      like message passing, `POST /messages`, raises 501 and is not even mounted. So
-      `--disable-grpc-api` today would leave NO channel for any site to connect on.
-      Flower's own docs call the conversion in progress; when it reaches the fleet
-      plane, our join/poll/result shape is close enough to their `pull_messages` design
-      that swapping should be small.
-- [ ] **Prefer gRPC again at any site that opens the ports.** Frontier may get a direct
-      egress exception for 29514 eventually. HTTP costs a poll round-trip per round and
-      loses gRPC's immediate detection of a dropped client -- which is why the client
-      heartbeats and the server gives up early on a silent cluster. A site with real
-      egress should go back to `--protocol grpc`; the two are per-federation, not
-      per-site, so that is a whole-campaign switch.
-- [ ] **It is HTTP, not HTTPS.** No TLS on the round protocol, same as the gRPC path
-      (`SSL is disabled`). Fine inside a trusted collaboration, and worth fixing before
+- [ ] **It is HTTP, not HTTPS.** No TLS on the round protocol. Fine inside a trusted collaboration, and worth fixing before
       anyone asks a security team to approve an egress exception for it.
 - [ ] Untested against a real client: the protocol is covered end to end with stubs
       (3 rounds two-site, a site dying mid-campaign, early give-up on a silent site),
-      but `DiLoCoFlowerClient`'s blob fetch and rank broadcast need a GPU, so the first
+      but `DiLoCoRoundClient`'s blob fetch and rank broadcast need a GPU, so the first
       real run is still the test that matters.
 
 ## Notes on the machines
@@ -398,4 +380,3 @@ Checklist for adding one:
 - [ ] give it a **stable** `darl.cluster_id` across requeues: the coordinator sizes
       grants from a cluster's measured throughput, and a fresh id on every
       resubmission throws that history away
-- [ ] set `flower.transport` to whatever the server is running

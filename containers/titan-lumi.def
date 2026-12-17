@@ -21,7 +21,7 @@ From: /appl/local/laifs/containers/lumi-multitorch-u24r64f21m43t29-20260319_1534
 #   torchtitan  a bind-mounted submodule, reaching the interpreter via PYTHONPATH
 #               (see scripts/titan/run_train.sh). Pinning it into an image would
 #               mean rebuilding the image to change a commit.
-#   torchft     not used. Flower + FedMom does the outer step in this repo, so
+#   torchft     not used. The central FedMom aggregator does the outer step in this repo, so
 #               torchft's DiLoCo would be a second implementation of the same
 #               thing. This also avoids building its Rust extension from source
 #               per site: PyPI's torchft==0.1.1 predates DiLoCo, and a
@@ -63,8 +63,6 @@ From: /appl/local/laifs/containers/lumi-multitorch-u24r64f21m43t29-20260319_1534
         "sentencepiece>=0.2.0" \
         transformers
 
-    # The Flower client half. The FedMom strategy itself runs on the central VM.
-    pip install --no-cache-dir -c /tmp/base-torch-constraint.txt "flwr>=1.20"
 
     rm /tmp/base-torch-constraint.txt
 
@@ -78,13 +76,13 @@ assert 'rocm' in torch.__version__ or torch.version.hip, \
     f'not a ROCm build: {torch.__version__} -- a dependency replaced it'
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
-import torchdata, tyro, datasets, tokenizers, flwr
+import torchdata, tyro, datasets, tokenizers
 print('fsdp2 + dtensor + deps: ok')
 "
 
 %labels
     Base lumi-multitorch-full-u24r64f21m43t29-20260319_153422 (LAIF, ROCm 6.4 / torch 2.9.1)
-    Adds torchdata, tyro, datasets, tokenizers, safetensors, flwr
+    Adds torchdata, tyro, datasets, tokenizers, safetensors
     Purpose ProjectWorldWide torchtitan path (torchft deliberately absent)
 
 %help

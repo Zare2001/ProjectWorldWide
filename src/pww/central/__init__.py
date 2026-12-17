@@ -1,8 +1,11 @@
-"""Central Node / Aggregator for multi-cluster training using Flower with FedMom strategy.
+"""Central node / aggregator for multi-cluster training with the FedMom strategy.
 
 This package contains:
-  - strategy.py: FedMom strategy (Huo et al., 2020) for Flower.
-  - server.py:   Flower server entrypoint running on open port 29511.
+  - server.py:      the aggregator entrypoint (round endpoint on port 29511).
+  - httpround.py:   the HTTP round protocol the sites poll, and the round loop.
+  - strategy.py:    FedMom (Huo et al., 2020): who trains, and the merge.
+  - globalstate.py: the durable global model and the streamed outer step.
+  - blobstore.py:   the HTTP store the weights travel through.
 """
 
 from __future__ import annotations

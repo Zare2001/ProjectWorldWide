@@ -31,8 +31,8 @@ Layout
 
 Every tensor is stored as raw bytes with its dtype recorded, so bfloat16
 round-trips exactly. That matters because numpy has no bfloat16: anything that goes
-through a numpy dtype (as the inline Flower path must) has to detour via float32 or
-float16, and this path deliberately does not.
+through a numpy dtype has to detour via float32 or float16, and this path
+deliberately does not.
 """
 
 from __future__ import annotations

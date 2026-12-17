@@ -209,7 +209,7 @@ run_2site_arm() {
 
     local extra_agg=()
     if [[ "${qsr_h0}" != "0" ]]; then
-        extra_agg+=(--qsr-h0 "${qsr_h0}" --qsr-max 15 --qsr-warmup-steps 10 --jensen-warmup-rounds 2 --pure-eval-every 0)
+        extra_agg+=(--qsr-h0 "${qsr_h0}" --qsr-max 15 --qsr-warmup-steps 10 --jensen-warmup-rounds 2)
     fi
 
     run_py -m pww.central.server \

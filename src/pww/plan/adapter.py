@@ -398,14 +398,14 @@ def _darl_state(
             except (KeyError, TypeError, ValueError) as exc:
                 # A 200 from something that is not the coordinator. This is the
                 # operator error the module docstring warns about -- 29510/29520/
-                # 29530/29540 are four DARL epochs, 29511 is Flower and 29513 is the
+                # 29530/29540 are four DARL epochs, 29511 is the aggregator and 29513 is the
                 # scanner, all on one VM -- and it must read as "wrong port", not as
                 # a KeyError traceback with the planner's guts in it.
                 notes.append(
                     f"{src.darl_url}/status answered HTTP 200 but the body is not a "
                     f"DARL coordinator status ({type(exc).__name__}: {exc}). That "
                     f"port is almost certainly a different service: 29510/29520/"
-                    f"29530/29540 are four DARL epochs, 29511 is the Flower server "
+                    f"29530/29540 are four DARL epochs, 29511 is the aggregator "
                     f"and 29513 is the scanner. Remaining corpus is UNKNOWN -- pass "
                     f"--blocks <n>, or point --darl-url at the right port.")
                 payload = None

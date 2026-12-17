@@ -21,7 +21,7 @@ and pinning variable from the environment rather than assuming ROCm or CUDA.
 | interconnect | Slingshot (`hsn`) + aws-ofi-rccl | InfiniBand | Slingshot (`hsn`) + aws-ofi-rccl |
 | MIOpen cache workaround | required | not applicable | required |
 | compute-node egress | outbound | outbound | **HTTP(S) forward proxy only** |
-| round transport | gRPC inline / blob | gRPC inline / blob | **HTTP round protocol + blob** |
+| round transport | HTTP round protocol + blob | HTTP round protocol + blob | HTTP round protocol + blob |
 | site scripts in this repo | yes | yes | **no** — see below |
 
 ## How it works
@@ -54,13 +54,13 @@ One central VM with no GPUs coordinates; the two facilities never talk to each o
                     |    the only map of which token blocks are        |
                     |    unassigned / leased / committed               |
                     |                                                  |
-                    |  Flower + PWWFedMom          :29511              |
+                    |  aggregator (PWWFedMom)      :29511              |
                     |    theta_global, momentum buffer, membership     |
                     |    -- all durable on disk, so a restart or an    |
                     |    empty queue loses nothing                     |
                     |                                                  |
                     |  blob store                  :29512              |
-                    |    only for models above ~1B                     |
+                    |    every global model down, every delta up       |
                     +---------^--------------------------^-------------+
                               |                          |
              leases, then     |                          |    leases, then
@@ -147,11 +147,10 @@ Two things about it are not the same, and both are policy rather than hardware.
 **Compute nodes reach the outside world only through an HTTP forward proxy**
 (`http_proxy=http://proxy.ccs.ornl.gov:3128`, with `no_proxy` covering
 `.olcf.ornl.gov`, `.ornl.gov`, `.ccs.ornl.gov`). The proxy's load balancer reaps
-long-lived gRPC streams, so Flower's normal transport does not survive a round.
-The same round protocol therefore runs over short HTTP requests instead
-(`src/pww/central/httpround.py`), with weights moving through the blob store
-rather than inline. Nothing about the aggregation changes -- only how the bytes
-travel. This is the reason the HTTP path exists at all.
+long-lived streams, so a round protocol held open on one connection does not
+survive a round. The round protocol therefore runs over short HTTP requests
+(`src/pww/central/httpround.py`), with weights moving through the blob store.
+This is the reason the HTTP path exists at all, and every site now uses it.
 
 **The environment is native modules, not a container.** LUMI ships an Apptainer
 image; on Frontier the run used the site's own module stack. Allocations are
@@ -222,7 +221,7 @@ commands** — including first-time setup, which this omits.
 | which tokens a site may train on | [src/pww/darl/](src/pww/darl/) — `table.py` is the state machine, `server.py` the coordinator, `client.py` the site side |
 | the inner training loop | [src/pww/titan/trainer.py](src/pww/titan/trainer.py) — wraps torchtitan's `Trainer` to run `H` steps at a time |
 | the outer step | [src/pww/central/globalstate.py](src/pww/central/globalstate.py) — the streaming FedMom merge; [strategy.py](src/pww/central/strategy.py) — the round protocol |
-| getting weights across | [src/pww/titan/params.py](src/pww/titan/params.py) inline, [src/pww/delta.py](src/pww/delta.py) out-of-band |
+| getting weights across | [src/pww/delta.py](src/pww/delta.py) — per-tensor streaming through the blob store; [src/pww/titan/params.py](src/pww/titan/params.py) — whole-state gather/scatter |
 | single-site DiLoCo (no WAN) | [src/pww/diloco.py](src/pww/diloco.py) — same algorithm as a collective inside one allocation |
 | which sites to submit, and when | [src/pww/plan/](src/pww/plan/) — `timeline.py` simulates the round barrier forward, `search.py` picks the submission plan ([PLANNER.md](PLANNER.md)) |
 
@@ -282,8 +281,8 @@ tests/
 ```
 
 There is a second, newer training path built on **torchtitan** -- Qwen3 flavors,
-FSDP2, C4, and the OpenEuroLLM 128k tokenizer -- which keeps DARL and Flower/FedMom
-but replaces the hand-rolled HuggingFace inner loop. It needs its own environment
+FSDP2, C4, and the OpenEuroLLM 128k tokenizer -- which uses DARL and the central
+FedMom aggregator. It needs its own environment
 (torch >= 2.9, which conflicts with this repo's deliberate 2.7.1 pin), so it is
 documented separately in **[scripts/titan/README.md](scripts/titan/README.md)**.
 Start there rather than here if that is what you are running.
@@ -314,20 +313,21 @@ src/pww/
     tokenize_corpus.py   the one-off offline tokenisation pass
     darl_dataloader.py   DARL-leased torchtitan BaseDataLoader
     trainer.py           torchtitan Trainer, one inner phase at a time
-    params.py            whole-state gather/scatter and the inline wire codec
-    flower_client.py     the cross-site outer round, over either transport
+    params.py            whole-state gather/scatter and the parameter wire codec
+    round_client.py      the cross-site outer round, weights via the blob store
     wandb_metrics.py     the one metrics hook BOTH drivers install, so a baseline
                          and a DiLoCo run cannot compute train/loss, the token
                          axis or the held-out loss differently
     train.py             entrypoint (torchrun -m pww.titan.train)
 tests/
   test_titan.py          shards, DARL leasing, wire codec
-  test_federation.py     blob store, elastic membership, both transports
+  test_federation.py     blob store, elastic membership, the round strategy
 ```
 
-The central node runs three daemons: the DARL coordinator (29510), the Flower
-aggregator (29511) and — only for models above ~1B, where weights no longer fit in a
-gRPC message — the blob store (29512). Membership is elastic by default: zero live
+The central node runs three daemons: the DARL coordinator (29510), the aggregator
+(29511) and the blob store (29512), which carries the weights. Some names still say
+`flower` — the `[flower]` config section, `FLOWER_PORT`, `flower.log` — and are
+historical; nothing uses Flower any more. Membership is elastic by default: zero live
 replicas (every site queued), one, or several are all normal states, and the run
 survives a restart of the aggregator itself. See
 [scripts/titan/README.md](scripts/titan/README.md).
@@ -1077,17 +1077,13 @@ layout.
 
 ## Extending to LLM Training
 
-Two client paths share the same central node. **Prefer torchtitan for new work** — it is
-the only one that scales past ~1B parameters. To run it: **[RUNBOOK.md](RUNBOOK.md)** for
+LLM training runs on the torchtitan path. To run it: **[RUNBOOK.md](RUNBOOK.md)** for
 the steps, [FEDERATION_GUIDE.md](FEDERATION_GUIDE.md) for what the knobs mean,
 [scripts/titan/README.md](scripts/titan/README.md) for the environment.
 
 | | inner loop | model | config | torch |
 |---|---|---|---|---|
 | **torchtitan** | `pww.titan.train` | Qwen3, FSDP2, C4, OpenEuroLLM 128k | `configs/titan/*.toml` | >= 2.9 |
-| **legacy HF** | `pww.train_llm_flower` | GPT-2 / LLaMA via `AutoModel` | `configs/llm_*.yaml` | 2.7.1 |
-
-The rest of this section documents the legacy path, which still runs unchanged.
 
 ### System architecture
 
@@ -1096,15 +1092,15 @@ The rest of this section documents the legacy path, which still runs unchanged.
                 |                 CENTRAL ORCHESTRATOR NODE                |
                 |                (Ubuntu 24.04 @ 145.38.206.143)           |
                 |  +---------------+  +----------------+  +-------------+  |
-                |  | DARL          |  | Flower server  |  | Blob store  |  |
-                |  | coordinator   |  | PWWFedMom      |  | (>1B only)  |  |
-                |  | HTTP 29510    |  | gRPC 29511      |  | HTTP 29512  |  |
+                |  | DARL          |  | Aggregator     |  | Blob store  |  |
+                |  | coordinator   |  | PWWFedMom      |  | (weights)   |  |
+                |  | HTTP 29510    |  | HTTP 29511     |  | HTTP 29512  |  |
                 |  +-------+-------+  +--------^-------+  +------^------+  |
                 |          |                   |                 |         |
                 |   durable global model, momentum buffer, membership      |
                 |          |    (--state-dir: survives a restart)          |
                 +----------|-------------------|-----------------|---------+
-                           | lease spans       | deltas          | weights
+                           | lease spans       | rounds          | weights
               +------------+---------+         |                 |
               |                      |         |                 |
   +-----------v----------+  +--------v---------+-----------------+--+
@@ -1117,22 +1113,20 @@ The rest of this section documents the legacy path, which still runs unchanged.
 Membership is **elastic**: zero live replicas (every site queued), one, or several
 are all normal states, and the run survives a restart of the aggregator itself.
 
-Weights move either inline in the gRPC message or out of band through the blob store.
-The gRPC cap is 2,147,483,647 bytes exactly — a protocol limit, not a setting — which
-puts the inline ceiling at 1,073,741,823 parameters in float16. Measured against the
-Qwen3 flavors this repo ships configs for, with the 128k tokenizer's vocabulary padded
-to 131,328 rows:
+Weights move out of band through the blob store; a round message only names a blob.
+The sizes of the Qwen3 flavors this repo ships configs for, with the 128k tokenizer's
+vocabulary padded to 131,328 rows:
 
-| flavor | actual parameters | fp16 wire | transport |
-|---|---|---|---|
-| 0.6B | 709,427,200 | 1.3 GiB | inline (float16 only — float32 is 2.6 GiB, over the cap) |
-| 1.7B | 1,947,329,536 | 3.6 GiB | blob |
-| 8B | 8,021,914,624 | 14.9 GiB | blob |
-| 32B | 32,551,097,344 | 60.6 GiB | blob |
+| flavor | actual parameters | fp16 wire |
+|---|---|---|
+| 0.6B | 709,427,200 | 1.3 GiB |
+| 1.7B | 1,947,329,536 | 3.6 GiB |
+| 8B | 8,021,914,624 | 14.9 GiB |
+| 32B | 32,551,097,344 | 60.6 GiB |
 
 The names understate the sizes: at the 0.6B flavor the embedding and output projection
 are ~38% of the model, because a 131,328-row vocabulary is far larger than Qwen's own
-defaults assume. Blob transport streams one tensor at a time, so peak memory tracks
+defaults assume. The transport streams one tensor at a time, so peak memory tracks
 the largest tensor and stops growing once the embedding dimension does — 14B and 32B
 have identical merge peaks (~10 GiB, against 271 GiB and 606 GiB held densely). Full
 table in [FEDERATION_GUIDE.md](FEDERATION_GUIDE.md).
@@ -1144,15 +1138,13 @@ table in [FEDERATION_GUIDE.md](FEDERATION_GUIDE.md).
 1. **Continuous 1D Token Stream**: The pre-tokenized corpus (e.g. FineWeb, C4, RedPajama) is sliced into fixed-length sequence windows (`seq_len=1024/2048/4096`).
 2. **Dynamic 1-Epoch Leasing (`DARL_EPOCHS=1`)**: The dataset is divided into DARL token blocks (e.g., 100,000 tokens per block). All blocks start in the pool as `UNASSIGNED`.
 3. **Zero Sample Duplication**: Before each inner phase, Snellius and LUMI lease fresh token block spans via lightweight 50-byte HTTP `/acquire` calls. Snellius and LUMI train on completely disjoint token blocks.
-4. **Decoupled Rounds & Epochs**: A single 1-epoch corpus supports hundreds or thousands of Flower outer aggregation rounds ($H$ inner steps per round) without repeating a single token.
+4. **Decoupled Rounds & Epochs**: A single 1-epoch corpus supports hundreds or thousands of outer aggregation rounds ($H$ inner steps per round) without repeating a single token.
 
 #### Note on tokenizers
-This path loads tokenizers from HuggingFace via `AutoTokenizer.from_pretrained()` and
-tokenises on the fly in [src/pww/data/text.py](src/pww/data/text.py). There is no
-tokenizer-training utility in the repo; earlier revisions of this file described a
-`src/pww/data/tokenizer.py` that was never written.
+There is no tokenizer-training utility in the repo; earlier revisions of this file
+described a `src/pww/data/tokenizer.py` that was never written.
 
-The torchtitan path works differently and deliberately so: tokenisation is a
+Tokenisation is a
 **one-off offline pass** ([scripts/titan/tokenize_c4.sh](scripts/titan/tokenize_c4.sh))
 that writes fixed-width memmap shards plus a manifest, and DARL leases over window
 indices into those shards. That is what makes a lease mean the same thing at both
@@ -1162,44 +1154,24 @@ partitions of "the corpus".
 
 ---
 
-### Inner Loop Optimization & Parallelism Stack
-
-Inside each HPC cluster, the inner training loop is managed by HuggingFace `Trainer` + PyTorch FSDP:
-
-* **Optimizer**: `AdamW` with cosine decay and `weight_decay=0.01/0.1`.
-* **Gradient Accumulation & Clipping**: Micro-batch size accumulation with `max_grad_norm=1.0` gradient norm clipping.
-* **Mixed Precision (`bf16`)**: Native bfloat16 computation on H100 and MI250X tensor cores.
-* **FSDP (Fully Sharded Data Parallel)**: Shards model parameters, gradients, and optimizer states across all node GPUs, enabling 1B to 7B+ model training without VRAM OOM.
-* **FlashAttention-2 / PyTorch SDPA**: Native scaled dot-product attention for high throughput.
-
----
-
 ### Quick Start Commands
 
 #### Step 1: Launch Central Daemons
 ```bash
-./scripts/central_node/start_central_services.sh
+NUM_SAMPLES=<windows> BLOCK_SIZE=1024 SEED=42 \
+AGGREGATOR_CONFIG=configs/central_aggregator_titan.yaml \
+  ./scripts/central_node/start_central_services.sh
 ```
 
 #### Step 2: Submit Slurm Jobs
 
-* **Fast Integration Test (GPT-2 124M on WikiText-2)**:
-  ```bash
-  # On Snellius
-  sbatch scripts/snellius/job_flower_diloco_llm.sh
+```bash
+# On Snellius
+DARL_TOKEN="<token>" sbatch scripts/snellius/job_titan_diloco.sh
 
-  # On LUMI
-  sbatch scripts/lumi/job_flower_diloco_llm.sh
-  ```
-
-* **Scaling Run (1B - 7B LLaMA-3 / Qwen-2.5)**:
-  ```bash
-  # On Snellius
-  sbatch scripts/snellius/job_flower_diloco_llm.sh --config configs/llm_7b_diloco.yaml
-
-  # On LUMI
-  sbatch scripts/lumi/job_flower_diloco_llm.sh --config configs/llm_7b_diloco.yaml
-  ```
+# On LUMI
+DARL_TOKEN="<token>" sbatch scripts/lumi/job_titan_diloco.sh
+```
 
 #### Step 3: The baseline it is measured against
 
@@ -1237,7 +1209,7 @@ tail -f runs/central/flower.log
 ```
 
 Log outputs report:
-* **`merge round`** — the count of *successful merges*, not Flower's round number. A
+* **`merge round`** — the count of *successful merges*, not the round driver's round number. A
   round in which every site was killed at walltime consumes a round number and
   changes nothing.
 * **Aggregated training loss** weighted by tokens, with perplexity alongside it.

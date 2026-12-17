@@ -40,7 +40,7 @@ what and the why.
 ## 1. Deploy — BOTH sites need the new code
 
 The client half (per-round H, endpoint eval, an 8-field control broadcast) is
-in `src/pww/titan/flower_client.py` and `src/pww/fedproto.py`. **Pull on
+in `src/pww/titan/round_client.py` and `src/pww/fedproto.py`. **Pull on
 Snellius and LUMI before submitting.** Version skew degrades safely but
 pointlessly: an old client ignores `pww_inner_steps` and trains fixed H=100
 while a new one follows QSR (per-site H is supported), and an old server sends
@@ -161,8 +161,8 @@ endpoint has no dispersion to measure. That is normal elastic behaviour.
 | `jensen/h_multiplier` pinned at 0.5 | endpoints keep fracturing: the hot LR + long H combination is too much late in the run. Lower `qsr-max` to 300 in the yaml and restart the aggregator (state survives) |
 | H thrashing round to round | widen the band (`jensen-lo: 0.01`, `jensen-hi: 0.08`) — the gauge noise on ~1M val tokens is a few hundredths of a nat |
 | rounds dropped at timeout late in the run | H=500 rounds are ~35–40 min; the yaml already sets `round-timeout: 5400`. If it still fires, the slow site is the problem, not the timeout |
-| aggregator restarted mid-run | fine: weights, momentum, merge round, global step AND the controller state (η_max, multiplier, gauge EMA) all resume from the npz checkpoint |
+| aggregator restarted mid-run | fine: weights, momentum, merge round and global step resume from the state dir. The controller state (η_max, multiplier, gauge EMA) is not stored: the multiplier restarts at 1.0 and η_max and the gauge EMA are re-learned from the next rounds |
 
-Tests covering all of this: `tests/test_federation.py` (48 checks — QSR
-schedule, controller law, cap interaction, restart persistence, old-checkpoint
-compatibility) and `tests/test_darl.py` (47) — both green on the VM venv.
+Tests covering all of this: `tests/test_federation.py` (QSR schedule,
+controller law, cap interaction, restart persistence of the global state) and
+`tests/test_darl.py` (47) — both green on the VM venv.

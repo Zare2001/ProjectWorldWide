@@ -3,7 +3,7 @@
 # Runs on the Central Ubuntu Cloud VM (145.38.206.143).
 # Configured to use explicit open Security Group ports:
 #   - DARL HTTP port: 29510
-#   - Flower gRPC port: 29511
+#   - Aggregator round port (HTTP): 29511
 
 darl-port: 29510
 flower-port: 29511

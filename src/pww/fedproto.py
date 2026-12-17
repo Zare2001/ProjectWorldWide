@@ -1,23 +1,20 @@
 """The contract between the central node and a cluster, in one place.
 
-Flower carries two free-form string-keyed dictionaries per round -- `config` on the
-way out and `metrics` on the way back -- and this module names every key that travels
-in them. Both sides import from here so a rename cannot desynchronise them: a typo in
-a key name would otherwise show up as a cluster silently training against stale
-weights, which is exactly the class of failure the generation check exists to catch.
+A round carries two free-form string-keyed dictionaries -- `config` on the way out and
+`metrics` on the way back -- and this module names every key that travels in them.
+Both sides import from here so a rename cannot desynchronise them: a typo in a key
+name would otherwise show up as a cluster silently training against stale weights,
+which is exactly the class of failure the generation check exists to catch.
 
-Two transports
---------------
-``inline``  parameters travel inside the Flower gRPC message as numpy arrays. Simple,
-            one moving part, and hard-capped by gRPC's 2 GiB per-message limit --
-            about 1B parameters in float16, and no setting raises it.
-``blob``    the message carries only a blob *name*; the bytes move over plain HTTP to
-            `pww.central.blobstore`. No size ceiling, at the cost of one more daemon.
+Weights
+-------
+A round message carries only a blob *name*; the bytes move over plain HTTP to
+`pww.central.blobstore`.
 
 The round, and why there are two of them
 ----------------------------------------
 `PWW_ROUND` is the central node's **merge counter** -- how many times the global model
-has actually changed -- and it is not Flower's `server_round`. Flower's counter
+has actually changed -- and it is not the round driver's `server_round`, which
 advances even for a round in which every cluster was killed at walltime and
 contributed nothing. Deltas are stamped and validated against the merge counter,
 because that is the thing a delta is actually derived from.
@@ -30,7 +27,7 @@ import re
 # --- config: central node -> cluster ---------------------------------------
 
 TRANSPORT = "pww_transport"
-"""'inline' or 'blob'."""
+"""Always 'blob'."""
 
 ROUND = "pww_round"
 """The merge counter the global model is currently at. A cluster stamps this into its
@@ -150,13 +147,10 @@ The central node used to infer it from the cluster id -- 8 for anything containi
 third site, or a `--replica`-suffixed id, and is what per-rank throughput is divided
 by."""
 
-TRANSPORT_INLINE = "inline"
 TRANSPORT_BLOB = "blob"
-TRANSPORTS = (TRANSPORT_INLINE, TRANSPORT_BLOB)
-
-# Empty-parameter placeholder type, so a mode mismatch is visible rather than being
-# read as a zero-tensor model.
-BLOB_PARAMETERS_TYPE = "pww-blob"
+TRANSPORTS = (TRANSPORT_BLOB,)
+"""The only weight transport. The key is still sent each round so that a cluster
+running older code, which checks it, keeps working."""
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 

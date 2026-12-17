@@ -1,9 +1,8 @@
-# Qwen3 8B on C4, DARL-leased, cross-site DiLoCo over out-of-band weight transport.
+# Qwen3 8B on C4, DARL-leased, cross-site DiLoCo.
 #
-# This is the >1B configuration. It differs from qwen3_0.6b_c4_diloco.toml in exactly
-# one architectural way -- `flower.transport = "blob"` -- because at this size the
-# weights cannot travel inside a Flower gRPC message: 8B parameters is 16 GiB in
-# bfloat16 against gRPC's hard 2 GiB per-message cap, which no setting raises.
+# This is the >1B configuration: 8B parameters is 16 GiB in bfloat16. The weights move
+# through the central blob store one tensor at a time, as in every run, so the model
+# size sets the disk and WAN budget and nothing else.
 #
 # 8B, not 7B: torchtitan's Qwen3 flavor table has 0.6B / 1.7B / 4B / 8B / 14B / 32B and
 # no 7B, so naming one would fail at startup. See
@@ -38,7 +37,7 @@
 
 [job]
 dump_folder = "./outputs/qwen3-8b-c4-diloco"
-description = "Qwen3 8B C4 cross-site DiLoCo (DARL + Flower/FedMom, blob transport)"
+description = "Qwen3 8B C4 cross-site DiLoCo (DARL + FedMom)"
 custom_config_module = "pww.titan.config"
 
 [experimental]
@@ -113,7 +112,7 @@ freq = 1000
 steps = 20
 
 [fault_tolerance]
-# torchft off: Flower + FedMom does the outer step. See scripts/titan/README.md.
+# torchft off: the central FedMom aggregator does the outer step. See scripts/titan/README.md.
 enable = false
 
 [darl]
@@ -132,6 +131,3 @@ space_seed = 42
 [flower]
 enable = true
 server_address = ""
-# The whole point of this config. 'inline' would refuse at startup with the
-# arithmetic: 16 GiB does not fit in a 2 GiB gRPC message.
-transport = "blob"

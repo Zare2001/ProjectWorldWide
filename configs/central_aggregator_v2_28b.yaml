@@ -15,8 +15,6 @@
 darl-port: 29510
 flower-port: 29511
 
-transport: blob
-protocol: http
 storage-dtype: float32
 global-wire-dtype: int8_delta
 

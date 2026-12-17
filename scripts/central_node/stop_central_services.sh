@@ -32,17 +32,17 @@ BLOB_PORT="${BLOB_PORT:-$(_recorded BLOB_PORT || true)}"
 DARL_PORT="${DARL_PORT:-29510}"
 FLOWER_PORT="${FLOWER_PORT:-29511}"
 BLOB_PORT="${BLOB_PORT:-29512}"
-echo "Ports to free for this stack: darl=${DARL_PORT} flower=${FLOWER_PORT} blob=${BLOB_PORT} (state: ${STATE_DIR})"
+echo "Ports to free for this stack: darl=${DARL_PORT} round=${FLOWER_PORT} blob=${BLOB_PORT} (state: ${STATE_DIR})"
 
 echo "Stopping DARL Lease Coordinator..."
 "${PWW_ROOT}/scripts/darl_coordinator.sh" stop || true
 
-echo "Stopping Flower Aggregator Server..."
+echo "Stopping the aggregator..."
 if [[ -f "${FLOWER_PID_FILE}" ]]; then
     PID="$(cat "${FLOWER_PID_FILE}")"
     if kill -0 "${PID}" 2>/dev/null; then
         kill "${PID}"
-        echo "Stopped Flower server PID ${PID}."
+        echo "Stopped aggregator PID ${PID}."
     fi
     rm -f "${FLOWER_PID_FILE}"
 fi

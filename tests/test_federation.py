@@ -11,9 +11,10 @@ No GPUs, no torchtitan, no allocation. Three layers:
               normal: zero (all sites queued), one (training alone), several, a
               site joining hundreds of rounds late, a site killed at walltime and
               requeued with a stale delta, and the aggregator itself restarting
-  strategy    the Flower round protocol over both transports, with a fake client
-              manager, so `configure_fit`/`aggregate_fit` are exercised without a
-              server or a model
+  strategy    the round protocol as the strategy sees it, with a fake client
+              manager and delta blobs written straight into a blob directory, so
+              `configure_fit`/`aggregate_fit` are exercised without a server or a
+              model
 
 What needs GPUs and so is not here: the DTensor gather/scatter in `pww/delta.py`
 against a really sharded model (covered on CPU gloo by the probe in
@@ -625,14 +626,9 @@ def _():
                 assert error < 1e-5, f"{key}: FedAvg mismatch {error:.3e}"
 
 
-# --- the Flower round protocol ---------------------------------------------
+# --- the round protocol ----------------------------------------------------
 
-HAS_FLWR = True
-try:
-    from flwr.common import Code, FitRes, Parameters, Status, ndarrays_to_parameters
-    from flwr.server.client_proxy import ClientProxy
-except ImportError:
-    HAS_FLWR = False
+from pww.central.roundtypes import FitRes  # noqa: E402
 
 
 class _FakeClient:
@@ -658,754 +654,609 @@ class _FakeManager:
         return self.clients[:num_clients]
 
 
-def _fit_res(metrics: dict, num_examples: int, arrays=None) -> FitRes:
-    return FitRes(
-        status=Status(code=Code.OK, message=""),
-        parameters=(
-            ndarrays_to_parameters(arrays)
-            if arrays is not None
-            else Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE)
-        ),
-        num_examples=num_examples,
-        metrics=metrics,
+def _fit_res(metrics: dict, num_examples: int) -> FitRes:
+    return FitRes(num_examples=num_examples, metrics=metrics)
+
+
+def _seeded_strategy(**options):
+    """A strategy over a freshly seeded `GlobalState`, in a temp directory of its own.
+
+    For the checks that are about the strategy's own arithmetic or bookkeeping and
+    have no use for the directory. The directory lives as long as the strategy does.
+    Returns the strategy; its state is `strategy.state`, its blobs `strategy.blob_root`.
+    """
+    from pww.central.strategy import FedMom
+
+    tmp = tempfile.TemporaryDirectory()
+    root = Path(tmp.name)
+    blobs = root / "blobs"
+    blobs.mkdir()
+    state = GlobalState(root / "state")
+    write_state_dict(root / "init.pww", _model())
+    state.initialise_from_file(root / "init.pww")
+    strategy = FedMom(
+        state=state, blob_root=blobs, blob_url="http://vm:29512", run_id="t",
+        keep_rounds=0, **options,
     )
+    strategy._scratch = tmp
+    return strategy
 
 
-if HAS_FLWR:
+def _site(strategy, cluster: str, value: float, tokens: int, **metrics):
+    """Write `cluster`'s delta against the current merge round -- every tensor filled
+    with `value` -- into the strategy's blob directory, and return its fit reply."""
+    name = proto.delta_blob(strategy.run_id, strategy.merge_round, cluster)
+    _delta(strategy.blob_root / name, value, strategy.merge_round)
+    return (None, _fit_res({proto.CLUSTER: cluster, proto.DELTA_BLOB: name,
+                            proto.BASE_ROUND: strategy.merge_round, **metrics}, tokens))
 
-    @check("zero live replicas: the server starts without asking any client for a model")
-    def _():
-        """With min_clients=1 and blob transport, `initialize_parameters` must answer.
 
-        Returning None is what makes Flower block sampling a client to ask for the
-        architecture -- so every site being queued became a deadlock instead of a wait.
-        """
-        from pww.central.strategy import FedMom
+@check("zero live replicas: the server starts without asking any client for a model")
+def _():
+    """`start` takes no client and asks none for anything.
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            state = GlobalState(root / "state")
-            strategy = FedMom(
-                transport=proto.TRANSPORT_BLOB, state=state,
-                blob_root=root / "blobs", blob_url="http://vm:29512", run_id="t",
-            )
-            (root / "blobs").mkdir()
-            empty = _FakeManager(0)
-            params = strategy.initialize_parameters(empty)
-            assert params is not None, "would block waiting for a client"
-            assert params.tensor_type == proto.BLOB_PARAMETERS_TYPE
-            assert strategy.merge_round == 0
+    The architecture arrives with the init blob the first cluster uploads, so every
+    site being queued is a wait rather than a deadlock: the server comes up, and a
+    training round with nobody live asks nobody.
+    """
+    from pww.central.strategy import FedMom
 
-    @check("cold start asks exactly one cluster to seed the global model")
-    def _():
-        from pww.central.strategy import FedMom
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "blobs").mkdir()
-            state = GlobalState(root / "state")
-            strategy = FedMom(
-                transport=proto.TRANSPORT_BLOB, state=state,
-                blob_root=root / "blobs", blob_url="http://vm:29512", run_id="t",
-            )
-            instructions = strategy.configure_fit(
-                1, Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE),
-                _FakeManager(2),
-            )
-            # Two available, but only one is asked: several concurrent uploads would
-            # leave the global model depending on which PUT finished last.
-            assert len(instructions) == 1, len(instructions)
-            config = instructions[0][1].config
-            assert config[proto.NEED_INIT] == "1"
-            assert config[proto.INIT_BLOB] == proto.init_blob("t")
-            assert config[proto.TRANSPORT] == proto.TRANSPORT_BLOB
-            assert proto.GLOBAL_BLOB not in config
-
-    @check("two clients reporting the same cluster id in one round are dropped, not merged")
-    def _():
-        """Closes a path the DARL coordinator cannot see.
-
-        Registration now refuses a second live process on one cluster id, but a run can
-        reach the aggregator without ever registering: `pww_qwen3_local` uses
-        torchtitan's own dataloader, so a config with `flower.enable = true` and no DARL
-        has no coordinator to refuse it.
-
-        Left unchecked the result is not a lost round, it is a *wrong* one. Delta blobs
-        are named (run, round, cluster), so both clients wrote the same object and one
-        overwrote the other; two Contributions then point at one file and the merge sums
-        `share_i * delta` over both, counting the survivor twice with the combined weight
-        of both jobs. Nothing about the output looks wrong, which is why this has to be
-        refused rather than warned about.
-        """
-        from pww.central.strategy import FedMom
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            blobs = root / "blobs"
-            blobs.mkdir()
-            state = GlobalState(root / "state")
-            write_state_dict(root / "init.pww", _model())
-            state.initialise_from_file(root / "init.pww")
-            strategy = FedMom(
-                transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
-                blob_url="http://vm:29512", run_id="t", keep_rounds=0,
-            )
-
-            # Two jobs at one site, both calling themselves "lumi", so both wrote this
-            # one blob and only the last writer's content is in it.
-            shared = proto.delta_blob("t", 0, "lumi")
-            _delta(blobs / shared, 0.2, 0)
-            # A third, correctly-named site in the same round.
-            _delta(blobs / proto.delta_blob("t", 0, "snellius"), 0.3, 0)
-
-            before = state.round
-            params, metrics = strategy.aggregate_fit(
-                1,
-                [
-                    (None, _fit_res({proto.CLUSTER: "lumi",
-                                     proto.DELTA_BLOB: shared,
-                                     proto.BASE_ROUND: 0}, 400)),
-                    (None, _fit_res({proto.CLUSTER: "lumi",
-                                     proto.DELTA_BLOB: shared,
-                                     proto.BASE_ROUND: 0}, 500)),
-                    (None, _fit_res({proto.CLUSTER: "snellius",
-                                     proto.DELTA_BLOB: proto.delta_blob("t", 0, "snellius"),
-                                     proto.BASE_ROUND: 0}, 600)),
-                ],
-                [],
-            )
-
-            # The round still happens -- snellius did nothing wrong and its tokens
-            # should not be thrown away because another site was misconfigured.
-            assert state.round == before + 1, state.round
-            # But only snellius is in it. Both "lumi" entries are gone: with one file
-            # and two token counts there is no way to know whose weights survived, so
-            # there is no correct weight to give it.
-            assert set(state.clusters) == {"snellius"}, sorted(state.clusters)
-            assert state.clusters["snellius"].tokens_total == 600
-
-    @check("the server tells DARL which clusters it merged, on the inline transport")
-    def _():
-        """A cluster's blocks are committed by the merge, not by the cluster.
-
-        The strategy hands every round a tag, and after the round reports which
-        clusters' updates are in the global model. Everything else pending goes back
-        to the pool, which is what `settle` with a shorter list means.
-        """
-        from pww.central.strategy import FedMom
-
-        calls = []
-        zeros = [np.zeros((4,), dtype=np.float16)]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        state = GlobalState(root / "state")
         strategy = FedMom(
-            transport=proto.TRANSPORT_INLINE,
-            initial_parameters=ndarrays_to_parameters(zeros),
-            darl_settle=lambda tag, merged: calls.append((tag, sorted(merged))),
+            state=state,
+            blob_root=root / "blobs", blob_url="http://vm:29512", run_id="t",
         )
-        ins = strategy.configure_fit(7, ndarrays_to_parameters(zeros), _FakeManager(2))
-        assert ins[0][1].config[proto.DARL_TAG] == 7, "the tag is the attempt number"
+        (root / "blobs").mkdir()
+        assert strategy.start() is None
+        assert strategy.merge_round == 0
+        assert not state.initialised, "nothing seeds the model but a cluster's init blob"
 
-        good = _fit_res({proto.CLUSTER: "snellius"}, 1000,
-                        arrays=[np.ones((4,), dtype=np.float16)])
-        diverged = _fit_res({proto.CLUSTER: "lumi"}, 1000,
-                            arrays=[np.full((4,), np.nan, dtype=np.float16)])
-        strategy.aggregate_fit(7, [(None, good), (None, diverged)], [])
-        assert calls == [(7, ["snellius"])], calls      # lumi's update was dropped
+        # The real client manager with nobody polling: the round is empty, not blocked.
+        from pww.central.httpround import HttpClientManager
 
-        # A round without any result still settles, with nobody merged.
-        strategy.aggregate_fit(8, [], [])
-        assert calls[-1] == (8, []), calls
-        # So does a round in which nobody trained anything.
-        strategy.aggregate_fit(9, [(None, _fit_res({proto.CLUSTER: "snellius"}, 0,
-                                                   arrays=zeros))], [])
-        assert calls[-1] == (9, []), calls
+        manager = HttpClientManager()
+        assert manager.num_available() == 0
+        assert strategy.configure_fit(1, manager) == []
+        assert strategy.configure_evaluate(1, manager) == []
 
-        # Without a settler the round config carries no tag, so clusters commit
-        # by themselves as before.
-        plain = FedMom(transport=proto.TRANSPORT_INLINE,
-                       initial_parameters=ndarrays_to_parameters(zeros))
-        ins = plain.configure_fit(1, ndarrays_to_parameters(zeros), _FakeManager(1))
-        assert proto.DARL_TAG not in ins[0][1].config
+@check("cold start asks exactly one cluster to seed the global model")
+def _():
+    from pww.central.strategy import FedMom
 
-    @check("the server tells DARL which clusters it merged, on the blob transport")
-    def _():
-        from pww.central.strategy import FedMom
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            blobs = root / "blobs"
-            blobs.mkdir()
-            state = GlobalState(root / "state")
-            write_state_dict(root / "init.pww", _model())
-            state.initialise_from_file(root / "init.pww")
-            calls = []
-            strategy = FedMom(
-                transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
-                blob_url="http://vm:29512", run_id="t", keep_rounds=0,
-                darl_settle=lambda tag, merged: calls.append((tag, sorted(merged))),
-            )
-            _delta(blobs / proto.delta_blob("t", 0, "snellius"), 0.3, 0)
-            strategy.aggregate_fit(
-                3,
-                [
-                    (None, _fit_res({proto.CLUSTER: "snellius",
-                                     proto.DELTA_BLOB: proto.delta_blob("t", 0, "snellius"),
-                                     proto.BASE_ROUND: 0}, 600)),
-                    # lumi reports an upload that never reached the blob store.
-                    (None, _fit_res({proto.CLUSTER: "lumi",
-                                     proto.DELTA_BLOB: proto.delta_blob("t", 0, "lumi"),
-                                     proto.BASE_ROUND: 0}, 400)),
-                ],
-                [],
-            )
-            assert state.round == 1
-            assert calls == [(3, ["snellius"])], calls
-
-            # A stale update merges nothing, and is settled as such.
-            _delta(blobs / proto.delta_blob("t", 0, "frontier"), 0.3, 0)
-            strategy.aggregate_fit(
-                4,
-                [(None, _fit_res({proto.CLUSTER: "frontier",
-                                  proto.DELTA_BLOB: proto.delta_blob("t", 0, "frontier"),
-                                  proto.BASE_ROUND: 0}, 600))],
-                [],
-            )
-            assert state.round == 1 and calls[-1] == (4, []), (state.round, calls)
-
-    @check("a merge that cannot be saved is not merged, and its blocks are not committed")
-    def _():
-        """The disk filled up during a run and the checkpoints of two rounds failed.
-
-        The server had already told DARL to commit those rounds' blocks, and after a
-        restart it came back at an older round: blocks committed, their updates in no
-        model. A round whose model cannot be saved now counts as not merged.
-        """
-        import pww.central.strategy as strategy_module
-        from pww.central.strategy import FedMom
-
-        zeros = [np.zeros((4,), dtype=np.float16)]
-
-        def one_round(strategy, server_round, value):
-            strategy.configure_fit(server_round, strategy._current_parameters()
-                                   or ndarrays_to_parameters(zeros), _FakeManager(1))
-            strategy.aggregate_fit(server_round, [(None, _fit_res(
-                {proto.CLUSTER: "snellius", proto.STEPS: 100}, 1000,
-                arrays=[np.full((4,), value, dtype=np.float16)]))], [])
-
-        real_savez = strategy_module.np.savez
-
-        def full_disk(*args, **kwargs):
-            raise OSError(28, "No space left on device")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            calls = []
-            strategy = FedMom(
-                transport=proto.TRANSPORT_INLINE,
-                initial_parameters=ndarrays_to_parameters(zeros),
-                server_learning_rate=1.0, server_momentum=0.0, checkpoint_dir=tmp,
-                darl_settle=lambda tag, merged: calls.append((tag, sorted(merged))),
-            )
-            one_round(strategy, 1, 1.0)
-            assert calls == [(1, ["snellius"])], calls
-            assert strategy.merge_round == 1 and strategy.global_step == 100
-            saved = [float(x) for x in strategy._global_fp32[0]]
-
-            strategy_module.np.savez = full_disk
-            try:
-                one_round(strategy, 2, 2.0)
-            finally:
-                strategy_module.np.savez = real_savez
-            assert calls[-1] == (2, []), calls           # nothing to commit
-            assert strategy.merge_round == 1 and strategy.global_step == 100
-            assert [float(x) for x in strategy._global_fp32[0]] == saved, "the merge was undone"
-            assert not list(Path(tmp).glob("*.tmp")), "no half-written file is left"
-
-            # With space again, the next round merges and commits as usual.
-            one_round(strategy, 3, 2.0)
-            assert calls[-1] == (3, ["snellius"]) and strategy.merge_round == 2, calls
-
-            # A server that does not settle keeps the old behaviour: the merge stands.
-            plain = FedMom(transport=proto.TRANSPORT_INLINE,
-                           initial_parameters=ndarrays_to_parameters(zeros),
-                           server_learning_rate=1.0, server_momentum=0.0,
-                           checkpoint_dir=str(Path(tmp) / "plain"))
-            strategy_module.np.savez = full_disk
-            try:
-                one_round(plain, 1, 1.0)
-            finally:
-                strategy_module.np.savez = real_savez
-            assert plain.merge_round == 1
-
-    @check("end to end: a merged site's blocks are committed, an unmerged site's are re-issued")
-    def _():
-        """The strategy, the settle call and a real coordinator together.
-
-        Two sites lease blocks, train, and mark them under the tag the server sent.
-        One site's update is merged and the other's is dropped. Only the first site's
-        blocks are committed, and the other's are free for the next grant.
-        """
-        import threading
-
-        from pww.central.server import make_darl_settler
-        from pww.central.strategy import FedMom
-        from pww.darl.client import LeaseClient, LeaseSession
-        from pww.darl.server import Coordinator, make_server
-        from pww.darl.space import BlockSpace
-        from pww.darl.table import LeaseTable
-
-        space = BlockSpace(num_samples=1000, block_size=10)      # 100 blocks
-        coordinator = Coordinator(
-            LeaseTable(space.num_blocks, digest=space.digest(), first_grant_fraction=1.0),
-            None)
-        httpd = make_server(coordinator, host="127.0.0.1", port=0, token="secret")
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        thread.start()
-        try:
-            port = httpd.server_address[1]
-            settle = make_darl_settler(port, "secret", retries=1)
-            assert settle(0, []) == {"committed": 0, "returned": 0, "epoch": 0,
-                                     "epoch_complete": False}
-
-            zeros = [np.zeros((4,), dtype=np.float16)]
-            strategy = FedMom(transport=proto.TRANSPORT_INLINE,
-                              initial_parameters=ndarrays_to_parameters(zeros),
-                              darl_settle=settle)
-            ins = strategy.configure_fit(1, ndarrays_to_parameters(zeros), _FakeManager(2))
-            tag = ins[0][1].config[proto.DARL_TAG]
-
-            def site(name: str) -> None:
-                client = LeaseClient(f"http://127.0.0.1:{port}", name, token="secret",
-                                     retries=1, timeout=5.0)
-                client.pending_tag = tag
-                session = LeaseSession(client, space, blocks_per_phase=8, min_ttl=5.0,
-                                       heartbeat=False)
-                for span in session.acquire(wait=False).spans:
-                    session.note_consumed(span.lease_id, span.end)
-                assert session.commit_all() == 8
-
-            site("snellius")
-            site("lumi")
-            assert coordinator.status()["pending"] == 16
-            assert coordinator.table.committed == 0, "nothing is committed before the merge"
-
-            strategy.aggregate_fit(1, [
-                (None, _fit_res({proto.CLUSTER: "snellius"}, 1000,
-                                arrays=[np.ones((4,), dtype=np.float16)])),
-                (None, _fit_res({proto.CLUSTER: "lumi"}, 1000,
-                                arrays=[np.full((4,), np.inf, dtype=np.float16)])),
-            ], [])
-            status = coordinator.status()
-            assert status["committed"] == 8 and status["pending"] == 0, status
-            assert status["unassigned"] == 92, status
-            assert status["clusters"]["snellius"]["blocks_committed"] == 8
-            assert status["clusters"]["lumi"]["blocks_committed"] == 0
-            assert status["clusters"]["lumi"]["blocks_unmerged"] == 8
-            coordinator.table.verify()
-        finally:
-            httpd.shutdown()
-            httpd.server_close()
-            thread.join(timeout=5)
-
-    @check("a round with one site uses eta=1 on the blob transport, and eta<1 with two")
-    def _():
-        """The single-site rule must not depend on the transport.
-
-        It existed on the inline path only, so every single-site round of a blob run
-        was damped by the configured eta (0.7 in the three-site and one-site runs).
-        """
-        from pww.central.strategy import FedMom
-
-        def run(sites: dict[str, float], **options) -> torch.Tensor:
-            with tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                blobs = root / "blobs"
-                blobs.mkdir()
-                state = GlobalState(root / "state")
-                write_state_dict(root / "init.pww", _model())
-                state.initialise_from_file(root / "init.pww")
-                before = state.open_global().get("norm.scale", torch.float32).clone()
-                strategy = FedMom(
-                    transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
-                    blob_url="http://vm:29512", run_id="t", keep_rounds=0,
-                    server_learning_rate=0.7, server_momentum=0.9, **options,
-                )
-                results = []
-                for cluster, value in sites.items():
-                    name = proto.delta_blob("t", 0, cluster)
-                    _delta(blobs / name, value, 0)
-                    results.append((None, _fit_res({proto.CLUSTER: cluster,
-                                                    proto.DELTA_BLOB: name,
-                                                    proto.BASE_ROUND: 0}, 500)))
-                strategy.aggregate_fit(1, results, [])
-                assert state.round == 1, state.round
-                return state.open_global().get("norm.scale", torch.float32) - before
-
-        # The first Nesterov step from a zero velocity is (1 + beta) * eta * delta.
-        # On a solo round, solo_momentum defaults to 0.0 so the single site's local
-        # weights are adopted verbatim (1.0 * delta) without 1.9x round-1 overshoot;
-        # passing solo_momentum=0.9 opts into the legacy Nesterov solo step.
-        def step(eta: float, beta: float = 0.9) -> float:
-            return (1.0 + beta) * eta * 0.2
-
-        solo = run({"snellius": 0.2})
-        assert torch.allclose(solo, torch.full_like(solo, step(1.0, 0.0)), atol=1e-6), solo[0]
-        solo_nesterov = run({"snellius": 0.2}, solo_momentum=0.9)
-        assert torch.allclose(solo_nesterov, torch.full_like(solo_nesterov, step(1.0, 0.9)), atol=1e-6), solo_nesterov[0]
-        damped = run({"snellius": 0.2}, solo_full_step=False)
-        assert torch.allclose(damped, torch.full_like(damped, step(0.7, 0.9)), atol=1e-6), damped[0]
-        pair = run({"snellius": 0.2, "frontier": 0.2})
-        assert torch.allclose(pair, torch.full_like(pair, step(0.7, 0.9)), atol=1e-6), pair[0]
-
-    @check("a duplicated cluster id does not stop the other sites' round")
-    def _():
-        """And if the duplicated pair is *all* there is, the model must not move."""
-        from pww.central.strategy import FedMom
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            blobs = root / "blobs"
-            blobs.mkdir()
-            state = GlobalState(root / "state")
-            write_state_dict(root / "init.pww", _model())
-            state.initialise_from_file(root / "init.pww")
-            strategy = FedMom(
-                transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
-                blob_url="http://vm:29512", run_id="t", keep_rounds=0,
-            )
-            shared = proto.delta_blob("t", 0, "lumi")
-            _delta(blobs / shared, 0.2, 0)
-
-            with state.open_global() as handle:
-                original = {k: handle.get(k, torch.float32).clone() for k in handle.keys}
-
-            strategy.aggregate_fit(
-                1,
-                [(None, _fit_res({proto.CLUSTER: "lumi", proto.DELTA_BLOB: shared,
-                                  proto.BASE_ROUND: 0}, n)) for n in (400, 500)],
-                [],
-            )
-            assert state.round == 0, "the model moved on a round with nothing valid in it"
-            with state.open_global() as handle:
-                for key, value in original.items():
-                    assert torch.equal(handle.get(key, torch.float32), value), key
-
-    @check("blob round: seed, merge, publish, then hand the new global to both sites")
-    def _():
-        from pww.central.strategy import FedMom
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            blobs = root / "blobs"
-            blobs.mkdir()
-            state = GlobalState(root / "state")
-            strategy = FedMom(
-                transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
-                blob_url="http://vm:29512", run_id="t", keep_rounds=0,
-            )
-
-            # Round 1: one cluster seeds and contributes.
-            write_state_dict(blobs / proto.init_blob("t"), _model())
-            _delta(blobs / proto.delta_blob("t", 0, "lumi"), 0.2, 0)
-            params, metrics = strategy.aggregate_fit(
-                1,
-                [(None, _fit_res({
-                    proto.CLUSTER: "lumi",
-                    proto.DELTA_BLOB: proto.delta_blob("t", 0, "lumi"),
-                    proto.BASE_ROUND: 0,
-                    proto.UPLOADED_INIT: "1",
-                }, 1000))],
-                [],
-            )
-            assert state.round == 1, state.round
-            assert metrics["merge_round"] == 1
-            # The merged global is published under this round's name, so the next
-            # configure_fit can point clusters at it.
-            published = blobs / proto.global_blob("t", 1)
-            assert published.is_file(), sorted(p.name for p in blobs.iterdir())
-
-            # Round 2: both sites, and the newcomer is handed the current global.
-            instructions = strategy.configure_fit(2, params, _FakeManager(2))
-            assert len(instructions) == 2
-            for _, ins in instructions:
-                assert ins.config[proto.GLOBAL_BLOB] == proto.global_blob("t", 1)
-                assert ins.config[proto.ROUND] == 1
-                assert proto.NEED_INIT not in ins.config
-
-            for cluster, value in (("lumi", 0.1), ("snellius", 0.3)):
-                _delta(blobs / proto.delta_blob("t", 1, cluster), value, 1)
-            strategy.aggregate_fit(
-                2,
-                [
-                    (None, _fit_res({proto.CLUSTER: c,
-                                     proto.DELTA_BLOB: proto.delta_blob("t", 1, c),
-                                     proto.BASE_ROUND: 1}, n))
-                    for c, n in (("lumi", 400), ("snellius", 600))
-                ],
-                [],
-            )
-            assert state.round == 2
-            assert set(state.clusters) == {"lumi", "snellius"}
-            # keep_rounds=0 means the round-1 global is gone once round 2 exists.
-            assert (blobs / proto.global_blob("t", 2)).is_file()
-            assert not (blobs / proto.global_blob("t", 1)).is_file()
-
-    @check("a round in which every site trained nothing leaves the model untouched")
-    def _():
-        from pww.central.strategy import FedMom
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            blobs = root / "blobs"
-            blobs.mkdir()
-            state = GlobalState(root / "state")
-            state.initialise_from_file(write_state_dict(root / "init.pww", _model()))
-            strategy = FedMom(
-                transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
-                blob_url="http://vm:29512", run_id="t",
-            )
-            before = state.open_global().get("norm.scale", torch.float32).clone()
-            strategy.aggregate_fit(
-                5,
-                [(None, _fit_res({proto.CLUSTER: "lumi", proto.EXHAUSTED: True}, 0))],
-                [],
-            )
-            assert state.round == 0, "an empty round must not advance the merge counter"
-            assert torch.equal(state.open_global().get("norm.scale", torch.float32), before)
-
-    @check("no results at all keeps the current global model rather than returning None")
-    def _():
-        from pww.central.strategy import FedMom
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            blobs = root / "blobs"
-            blobs.mkdir()
-            state = GlobalState(root / "state")
-            strategy = FedMom(
-                transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
-                blob_url="http://vm:29512", run_id="t",
-            )
-            params, _ = strategy.aggregate_fit(3, [], [RuntimeError("walltime")])
-            assert params is not None
-            assert state.round == 0
-
-    @check("inline transport still works and keeps its arithmetic in float32")
-    def _():
-        from pww.central.strategy import FedMom
-
-        weights = np.full((8,), 0.5, dtype=np.float16)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "blobs").mkdir()
+        state = GlobalState(root / "state")
         strategy = FedMom(
-            transport=proto.TRANSPORT_INLINE,
-            initial_parameters=ndarrays_to_parameters([weights.copy()]),
-            server_learning_rate=1.0, server_momentum=0.9,
+            state=state,
+            blob_root=root / "blobs", blob_url="http://vm:29512", run_id="t",
         )
-        strategy.configure_fit(
-            1, ndarrays_to_parameters([weights.copy()]), _FakeManager(2)
+        instructions = strategy.configure_fit(1, _FakeManager(2))
+        # Two available, but only one is asked: several concurrent uploads would
+        # leave the global model depending on which PUT finished last.
+        assert len(instructions) == 1, len(instructions)
+        config = instructions[0][1].config
+        assert config[proto.NEED_INIT] == "1"
+        assert config[proto.INIT_BLOB] == proto.init_blob("t")
+        assert config[proto.TRANSPORT] == proto.TRANSPORT_BLOB
+        assert proto.GLOBAL_BLOB not in config
+
+@check("two clients reporting the same cluster id in one round are dropped, not merged")
+def _():
+    """Closes a path the DARL coordinator cannot see.
+
+    Registration now refuses a second live process on one cluster id, but a run can
+    reach the aggregator without ever registering: `pww_qwen3_local` uses
+    torchtitan's own dataloader, so a config with `flower.enable = true` and no DARL
+    has no coordinator to refuse it.
+
+    Left unchecked the result is not a lost round, it is a *wrong* one. Delta blobs
+    are named (run, round, cluster), so both clients wrote the same object and one
+    overwrote the other; two Contributions then point at one file and the merge sums
+    `share_i * delta` over both, counting the survivor twice with the combined weight
+    of both jobs. Nothing about the output looks wrong, which is why this has to be
+    refused rather than warned about.
+    """
+    from pww.central.strategy import FedMom
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        blobs = root / "blobs"
+        blobs.mkdir()
+        state = GlobalState(root / "state")
+        write_state_dict(root / "init.pww", _model())
+        state.initialise_from_file(root / "init.pww")
+        strategy = FedMom(
+            state=state, blob_root=blobs,
+            blob_url="http://vm:29512", run_id="t", keep_rounds=0,
         )
-        aggregated, metrics = strategy.aggregate_fit(
+
+        # Two jobs at one site, both calling themselves "lumi", so both wrote this
+        # one blob and only the last writer's content is in it.
+        shared = proto.delta_blob("t", 0, "lumi")
+        _delta(blobs / shared, 0.2, 0)
+        # A third, correctly-named site in the same round.
+        _delta(blobs / proto.delta_blob("t", 0, "snellius"), 0.3, 0)
+
+        before = state.round
+        merged, metrics = strategy.aggregate_fit(
             1,
             [
-                (None, _fit_res({proto.CLUSTER: "lumi"}, 1_600_000,
-                                arrays=[np.full((8,), 0.6, dtype=np.float16)])),
-                (None, _fit_res({proto.CLUSTER: "snellius"}, 2_400_000,
-                                arrays=[np.full((8,), 0.4, dtype=np.float16)])),
+                (None, _fit_res({proto.CLUSTER: "lumi",
+                                 proto.DELTA_BLOB: shared,
+                                 proto.BASE_ROUND: 0}, 400)),
+                (None, _fit_res({proto.CLUSTER: "lumi",
+                                 proto.DELTA_BLOB: shared,
+                                 proto.BASE_ROUND: 0}, 500)),
+                (None, _fit_res({proto.CLUSTER: "snellius",
+                                 proto.DELTA_BLOB: proto.delta_blob("t", 0, "snellius"),
+                                 proto.BASE_ROUND: 0}, 600)),
             ],
             [],
         )
-        from flwr.common import parameters_to_ndarrays
 
-        out = parameters_to_ndarrays(aggregated)[0].astype(np.float32)
-        # Token counts times float16 weights overflow to inf through flwr's own
-        # `aggregate`; normalised float32 shares do not.
-        assert np.all(np.isfinite(out)), out
-        assert np.allclose(out, 0.462, atol=2e-3), out
-        assert strategy.v_vector[0].dtype == np.float32
+        # The round still happens -- snellius did nothing wrong and its tokens
+        # should not be thrown away because another site was misconfigured.
+        assert merged is True
+        assert state.round == before + 1, state.round
+        # But only snellius is in it. Both "lumi" entries are gone: with one file
+        # and two token counts there is no way to know whose weights survived, so
+        # there is no correct weight to give it.
+        assert set(state.clusters) == {"snellius"}, sorted(state.clusters)
+        assert state.clusters["snellius"].tokens_total == 600
+
+@check("the server tells DARL which clusters it merged, and only those")
+def _():
+    """A cluster's blocks are committed by the merge, not by the cluster.
+
+    The strategy hands every round a tag, and after the round reports which
+    clusters' updates are in the global model. Everything else pending goes back
+    to the pool, which is what `settle` with a shorter list means.
+    """
+    calls = []
+    # eta=1, beta=0, so a merged delta lands on the model exactly as written.
+    strategy = _seeded_strategy(
+        server_learning_rate=1.0, server_momentum=0.0,
+        darl_settle=lambda tag, merged: calls.append((tag, sorted(merged))))
+    state = strategy.state
+    ins = strategy.configure_fit(7, _FakeManager(2))
+    assert ins[0][1].config[proto.DARL_TAG] == 7, "the tag is the attempt number"
+
+    good = _site(strategy, "snellius", 0.1, 1000)
+    diverged = _site(strategy, "lumi", float("nan"), 1000)
+    before = state.open_global().get("norm.scale", torch.float32).clone()
+    merged, _ = strategy.aggregate_fit(7, [good, diverged], [])
+    assert merged is True and state.round == 1
+    assert calls == [(7, ["snellius"])], calls      # lumi's update was dropped
+    # ...and dropped from the model too, not only from the report: snellius' delta
+    # lands whole, at full weight rather than half, and nothing in it is nan.
+    after = state.open_global().get("norm.scale", torch.float32)
+    assert torch.isfinite(after).all(), after
+    assert torch.allclose(after, before + 0.1, atol=1e-6), (before[0], after[0])
+    assert set(state.clusters) == {"snellius"}, sorted(state.clusters)
+
+    # A round without any result still settles, with nobody merged.
+    merged, _ = strategy.aggregate_fit(8, [], [])
+    assert merged is False and calls[-1] == (8, []), calls
+    # So does a round in which nobody trained anything.
+    merged, _ = strategy.aggregate_fit(9, [_site(strategy, "snellius", 0.1, 0)], [])
+    assert merged is False and calls[-1] == (9, []), calls
+    # And one in which the only update is non-finite.
+    merged, _ = strategy.aggregate_fit(
+        10, [_site(strategy, "lumi", float("inf"), 1000)], [])
+    assert merged is False and calls[-1] == (10, []), calls
+    assert state.round == 1
+    assert torch.equal(state.open_global().get("norm.scale", torch.float32), after)
+
+    # Without a settler the round config carries no tag, so clusters commit
+    # by themselves as before.
+    plain = _seeded_strategy()
+    ins = plain.configure_fit(1, _FakeManager(1))
+    assert proto.DARL_TAG not in ins[0][1].config
+
+
+@check("the server tells DARL when an upload never arrived or an update was stale")
+def _():
+    from pww.central.strategy import FedMom
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        blobs = root / "blobs"
+        blobs.mkdir()
+        state = GlobalState(root / "state")
+        write_state_dict(root / "init.pww", _model())
+        state.initialise_from_file(root / "init.pww")
+        calls = []
+        strategy = FedMom(
+            state=state, blob_root=blobs,
+            blob_url="http://vm:29512", run_id="t", keep_rounds=0,
+            darl_settle=lambda tag, merged: calls.append((tag, sorted(merged))),
+        )
+        _delta(blobs / proto.delta_blob("t", 0, "snellius"), 0.3, 0)
+        strategy.aggregate_fit(
+            3,
+            [
+                (None, _fit_res({proto.CLUSTER: "snellius",
+                                 proto.DELTA_BLOB: proto.delta_blob("t", 0, "snellius"),
+                                 proto.BASE_ROUND: 0}, 600)),
+                # lumi reports an upload that never reached the blob store.
+                (None, _fit_res({proto.CLUSTER: "lumi",
+                                 proto.DELTA_BLOB: proto.delta_blob("t", 0, "lumi"),
+                                 proto.BASE_ROUND: 0}, 400)),
+            ],
+            [],
+        )
+        assert state.round == 1
+        assert calls == [(3, ["snellius"])], calls
+
+        # A stale update merges nothing, and is settled as such.
+        _delta(blobs / proto.delta_blob("t", 0, "frontier"), 0.3, 0)
+        strategy.aggregate_fit(
+            4,
+            [(None, _fit_res({proto.CLUSTER: "frontier",
+                              proto.DELTA_BLOB: proto.delta_blob("t", 0, "frontier"),
+                              proto.BASE_ROUND: 0}, 600))],
+            [],
+        )
+        assert state.round == 1 and calls[-1] == (4, []), (state.round, calls)
+
+@check("a merge that fails part-way is not merged, and its blocks are not committed")
+def _():
+    """The disk filled up during a run and two rounds' models could not be saved.
+
+    The server had already told DARL to commit those rounds' blocks, and after a
+    restart it came back at an older round: blocks committed, their updates in no
+    model. A round whose model cannot be saved counts as not merged: DARL is told
+    nobody was merged, and the global model, the merge counter and the step counter
+    stay where the last saved round left them.
+    """
+    import pww.central.globalstate as globalstate_module
+
+    calls = []
+    strategy = _seeded_strategy(
+        server_learning_rate=1.0, server_momentum=0.0,
+        darl_settle=lambda tag, merged: calls.append((tag, sorted(merged))))
+    state = strategy.state
+
+    strategy.aggregate_fit(1, [_site(strategy, "snellius", 0.1, 1000,
+                                     **{proto.STEPS: 100})], [])
+    assert calls == [(1, ["snellius"])], calls
+    assert strategy.merge_round == 1 and strategy.global_step == 100
+    with state.open_global() as handle:
+        saved = {k: handle.get(k, torch.float32).clone() for k in handle.keys}
+
+    real_replace = globalstate_module.os.replace
+
+    def full_disk(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    reply = _site(strategy, "snellius", 0.2, 1000, **{proto.STEPS: 100})
+    globalstate_module.os.replace = full_disk
+    try:
+        expect_raises(OSError, lambda: strategy.aggregate_fit(2, [reply], []),
+                      contains="No space left")
+    finally:
+        globalstate_module.os.replace = real_replace
+    assert calls[-1] == (2, []), calls           # nothing to commit
+    assert strategy.merge_round == 1 and strategy.global_step == 100
+    with state.open_global() as handle:
+        for key, value in saved.items():
+            assert torch.equal(handle.get(key, torch.float32), value), key
+    # What a restarted server would load agrees.
+    again = GlobalState(state.dir)
+    assert again.round == 1 and again.global_step == 100
+
+    # With space again, the next round merges and commits as usual.
+    strategy.aggregate_fit(3, [_site(strategy, "snellius", 0.2, 1000,
+                                     **{proto.STEPS: 100})], [])
+    assert calls[-1] == (3, ["snellius"]) and strategy.merge_round == 2, calls
+
+
+@check("end to end: a merged site's blocks are committed, an unmerged site's are re-issued")
+def _():
+    """The strategy, the settle call and a real coordinator together.
+
+    Two sites lease blocks, train, and mark them under the tag the server sent.
+    One site's update is merged and the other's is dropped. Only the first site's
+    blocks are committed, and the other's are free for the next grant.
+    """
+    import threading
+
+    from pww.central.server import make_darl_settler
+    from pww.darl.client import LeaseClient, LeaseSession
+    from pww.darl.server import Coordinator, make_server
+    from pww.darl.space import BlockSpace
+    from pww.darl.table import LeaseTable
+
+    space = BlockSpace(num_samples=1000, block_size=10)      # 100 blocks
+    coordinator = Coordinator(
+        LeaseTable(space.num_blocks, digest=space.digest(), first_grant_fraction=1.0),
+        None)
+    httpd = make_server(coordinator, host="127.0.0.1", port=0, token="secret")
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = httpd.server_address[1]
+        settle = make_darl_settler(port, "secret", retries=1)
+        assert settle(0, []) == {"committed": 0, "returned": 0, "epoch": 0,
+                                 "epoch_complete": False}
+
+        strategy = _seeded_strategy(darl_settle=settle)
+        ins = strategy.configure_fit(1, _FakeManager(2))
+        tag = ins[0][1].config[proto.DARL_TAG]
+
+        def site(name: str) -> None:
+            client = LeaseClient(f"http://127.0.0.1:{port}", name, token="secret",
+                                 retries=1, timeout=5.0)
+            client.pending_tag = tag
+            session = LeaseSession(client, space, blocks_per_phase=8, min_ttl=5.0,
+                                   heartbeat=False)
+            for span in session.acquire(wait=False).spans:
+                session.note_consumed(span.lease_id, span.end)
+            assert session.commit_all() == 8
+
+        site("snellius")
+        site("lumi")
+        assert coordinator.status()["pending"] == 16
+        assert coordinator.table.committed == 0, "nothing is committed before the merge"
+
+        strategy.aggregate_fit(1, [
+            _site(strategy, "snellius", 1.0, 1000),
+            _site(strategy, "lumi", float("inf"), 1000),
+        ], [])
+        status = coordinator.status()
+        assert status["committed"] == 8 and status["pending"] == 0, status
+        assert status["unassigned"] == 92, status
+        assert status["clusters"]["snellius"]["blocks_committed"] == 8
+        assert status["clusters"]["lumi"]["blocks_committed"] == 0
+        assert status["clusters"]["lumi"]["blocks_unmerged"] == 8
+        coordinator.table.verify()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+@check("a round with one site uses eta=1, and eta<1 with two")
+def _():
+    """A solo round takes the full step, because there is nothing to average.
+
+    eta < 1 damps toward the previous global to reduce variance across replicas.
+    With one contributor w_avg is that cluster's own weights and the damping only
+    discards its progress -- 30% of every solo round at eta = 0.7. Solo rounds are
+    the normal opening of a run, since min-clients is 1 and the first site out of
+    the queue starts training rather than idling.
+    """
+    from pww.central.strategy import FedMom
+
+    def run(sites: dict[str, float], **options) -> torch.Tensor:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blobs = root / "blobs"
+            blobs.mkdir()
+            state = GlobalState(root / "state")
+            write_state_dict(root / "init.pww", _model())
+            state.initialise_from_file(root / "init.pww")
+            before = state.open_global().get("norm.scale", torch.float32).clone()
+            strategy = FedMom(
+                state=state, blob_root=blobs,
+                blob_url="http://vm:29512", run_id="t", keep_rounds=0,
+                server_learning_rate=0.7, server_momentum=0.9, **options,
+            )
+            results = []
+            for cluster, value in sites.items():
+                name = proto.delta_blob("t", 0, cluster)
+                _delta(blobs / name, value, 0)
+                results.append((None, _fit_res({proto.CLUSTER: cluster,
+                                                proto.DELTA_BLOB: name,
+                                                proto.BASE_ROUND: 0}, 500)))
+            strategy.aggregate_fit(1, results, [])
+            assert state.round == 1, state.round
+            return state.open_global().get("norm.scale", torch.float32) - before
+
+    # The first Nesterov step from a zero velocity is (1 + beta) * eta * delta.
+    # On a solo round, solo_momentum defaults to 0.0 so the single site's local
+    # weights are adopted verbatim (1.0 * delta) without 1.9x round-1 overshoot;
+    # passing solo_momentum=0.9 opts into the legacy Nesterov solo step.
+    def step(eta: float, beta: float = 0.9) -> float:
+        return (1.0 + beta) * eta * 0.2
+
+    solo = run({"snellius": 0.2})
+    assert torch.allclose(solo, torch.full_like(solo, step(1.0, 0.0)), atol=1e-6), solo[0]
+    solo_nesterov = run({"snellius": 0.2}, solo_momentum=0.9)
+    assert torch.allclose(solo_nesterov, torch.full_like(solo_nesterov, step(1.0, 0.9)), atol=1e-6), solo_nesterov[0]
+    damped = run({"snellius": 0.2}, solo_full_step=False)
+    assert torch.allclose(damped, torch.full_like(damped, step(0.7, 0.9)), atol=1e-6), damped[0]
+    pair = run({"snellius": 0.2, "frontier": 0.2})
+    assert torch.allclose(pair, torch.full_like(pair, step(0.7, 0.9)), atol=1e-6), pair[0]
+
+@check("a duplicated cluster id does not stop the other sites' round")
+def _():
+    """And if the duplicated pair is *all* there is, the model must not move."""
+    from pww.central.strategy import FedMom
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        blobs = root / "blobs"
+        blobs.mkdir()
+        state = GlobalState(root / "state")
+        write_state_dict(root / "init.pww", _model())
+        state.initialise_from_file(root / "init.pww")
+        strategy = FedMom(
+            state=state, blob_root=blobs,
+            blob_url="http://vm:29512", run_id="t", keep_rounds=0,
+        )
+        shared = proto.delta_blob("t", 0, "lumi")
+        _delta(blobs / shared, 0.2, 0)
+
+        with state.open_global() as handle:
+            original = {k: handle.get(k, torch.float32).clone() for k in handle.keys}
+
+        strategy.aggregate_fit(
+            1,
+            [(None, _fit_res({proto.CLUSTER: "lumi", proto.DELTA_BLOB: shared,
+                              proto.BASE_ROUND: 0}, n)) for n in (400, 500)],
+            [],
+        )
+        assert state.round == 0, "the model moved on a round with nothing valid in it"
+        with state.open_global() as handle:
+            for key, value in original.items():
+                assert torch.equal(handle.get(key, torch.float32), value), key
+
+@check("blob round: seed, merge, publish, then hand the new global to both sites")
+def _():
+    from pww.central.strategy import FedMom
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        blobs = root / "blobs"
+        blobs.mkdir()
+        state = GlobalState(root / "state")
+        strategy = FedMom(
+            state=state, blob_root=blobs,
+            blob_url="http://vm:29512", run_id="t", keep_rounds=0,
+        )
+
+        # Round 1: one cluster seeds and contributes.
+        write_state_dict(blobs / proto.init_blob("t"), _model())
+        _delta(blobs / proto.delta_blob("t", 0, "lumi"), 0.2, 0)
+        merged, metrics = strategy.aggregate_fit(
+            1,
+            [(None, _fit_res({
+                proto.CLUSTER: "lumi",
+                proto.DELTA_BLOB: proto.delta_blob("t", 0, "lumi"),
+                proto.BASE_ROUND: 0,
+                proto.UPLOADED_INIT: "1",
+            }, 1000))],
+            [],
+        )
+        assert merged is True
+        assert state.round == 1, state.round
         assert metrics["merge_round"] == 1
+        # The merged global is published under this round's name, so the next
+        # configure_fit can point clusters at it.
+        published = blobs / proto.global_blob("t", 1)
+        assert published.is_file(), sorted(p.name for p in blobs.iterdir())
 
-    @check("a diverged-but-finite cluster is refused, which bfloat16 range made possible")
-    def _():
-        # Under float16 a diverged cluster overflowed at 65,504 and arrived as inf, so the
-        # finiteness check caught divergence by accident. bfloat16 carries float32's
-        # exponent range, so the same weights now arrive finite and would be averaged in --
-        # destroying the global model with a perfectly valid number.
-        from pww.central.strategy import FedMom
+        # Round 2: both sites, and the newcomer is handed the current global.
+        instructions = strategy.configure_fit(2, _FakeManager(2))
+        assert len(instructions) == 2
+        for _, ins in instructions:
+            assert ins.config[proto.GLOBAL_BLOB] == proto.global_blob("t", 1)
+            assert ins.config[proto.ROUND] == 1
+            assert proto.NEED_INIT not in ins.config
 
-        def build():
-            s = FedMom(
-                transport=proto.TRANSPORT_INLINE,
-                initial_parameters=ndarrays_to_parameters([np.ones((4,), dtype=np.float32)]),
-                server_learning_rate=0.7, server_momentum=0.9,
-            )
-            s.configure_fit(1, ndarrays_to_parameters([np.ones((4,), dtype=np.float32)]),
-                            _FakeManager(2))
-            return s
+        for cluster, value in (("lumi", 0.1), ("snellius", 0.3)):
+            _delta(blobs / proto.delta_blob("t", 1, cluster), value, 1)
+        strategy.aggregate_fit(
+            2,
+            [
+                (None, _fit_res({proto.CLUSTER: c,
+                                 proto.DELTA_BLOB: proto.delta_blob("t", 1, c),
+                                 proto.BASE_ROUND: 1}, n))
+                for c, n in (("lumi", 400), ("snellius", 600))
+            ],
+            [],
+        )
+        assert state.round == 2
+        assert set(state.clusters) == {"lumi", "snellius"}
+        # keep_rounds=0 means the round-1 global is gone once round 2 exists.
+        assert (blobs / proto.global_blob("t", 2)).is_file()
+        assert not (blobs / proto.global_blob("t", 1)).is_file()
 
-        # 1e30 is finite -- isfinite passes -- and 1e30x the incumbent.
-        s = build()
-        s.aggregate_fit(1, [
-            (None, _fit_res({proto.CLUSTER: "good"}, 1_000_000,
-                            arrays=[np.full((4,), 1.1, dtype=np.float32)])),
-            (None, _fit_res({proto.CLUSTER: "diverged"}, 1_000_000,
-                            arrays=[np.full((4,), 1e30, dtype=np.float32)])),
-        ], [])
-        peak = float(np.abs(s._global_fp32[0]).max())
-        assert peak < 10.0, f"a finite 1e30 cluster was merged: global peak {peak:.3e}"
+@check("a round in which every site trained nothing leaves the model untouched")
+def _():
+    from pww.central.strategy import FedMom
 
-        # High drift must NOT trip it: a real opening round moved weights 1.69x their norm.
-        s = build()
-        s.aggregate_fit(1, [
-            (None, _fit_res({proto.CLUSTER: "a"}, 1_000_000,
-                            arrays=[np.full((4,), 3.0, dtype=np.float32)])),
-            (None, _fit_res({proto.CLUSTER: "b"}, 1_000_000,
-                            arrays=[np.full((4,), 3.0, dtype=np.float32)])),
-        ], [])
-        assert abs(float(s._global_fp32[0][0]) - 3.0) > 1e-6, "legitimate drift was refused"
-
-    @check("bfloat16 wire survives a full round trip through the server, not just inbound")
-    def _():
-        # The regression this pins destroyed a two-site run. bfloat16 crosses the wire as
-        # uint16 bit patterns, so decoding is a *reinterpretation* -- and configure_fit's
-        # round-1 adoption used astype(np.float32), which converts the integer instead. A
-        # bf16 1.5 has bits 0x3FC0 = 16320, so the adopted global was 16320.0: four orders
-        # of magnitude too large, with no error raised anywhere.
-        #
-        # The only symptom was a held-out loss of exactly ln(131328) = 11.7855, the
-        # vocabulary size, i.e. uniform logits from a destroyed model -- and then both
-        # sites returned non-finite weights after training on it.
-        #
-        # Inbound-only tests passed throughout. This one goes in AND out.
-        from flwr.common import parameters_to_ndarrays
-        from pww.central.strategy import FedMom
-
-        def pack(x):
-            return torch.tensor(x, dtype=torch.bfloat16).view(torch.uint16).numpy()
-        def unpack(a):
-            return torch.from_numpy(a).view(torch.bfloat16).to(torch.float32).numpy()
-
-        real = [1.5, -0.02, 0.7]
-        wire = pack(real)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        blobs = root / "blobs"
+        blobs.mkdir()
+        state = GlobalState(root / "state")
+        state.initialise_from_file(write_state_dict(root / "init.pww", _model()))
         strategy = FedMom(
-            transport=proto.TRANSPORT_INLINE,
-            initial_parameters=ndarrays_to_parameters([wire.copy()]),
-            server_learning_rate=0.7, server_momentum=0.9,
+            state=state, blob_root=blobs,
+            blob_url="http://vm:29512", run_id="t",
         )
-        strategy.configure_fit(1, ndarrays_to_parameters([wire.copy()]), _FakeManager(1))
-
-        # Adoption must reinterpret, not convert. 16320.0 is the failure mode.
-        adopted = strategy._global_fp32[0]
-        assert np.abs(adopted).max() < 10.0, (
-            f"configure_fit adopted bit patterns as values: {adopted} -- expected ~{real}"
+        before = state.open_global().get("norm.scale", torch.float32).clone()
+        strategy.aggregate_fit(
+            5,
+            [(None, _fit_res({proto.CLUSTER: "lumi", proto.EXHAUSTED: True}, 0))],
+            [],
         )
-        assert np.allclose(adopted, unpack(wire), atol=1e-6), adopted
+        assert state.round == 0, "an empty round must not advance the merge counter"
+        assert torch.equal(state.open_global().get("norm.scale", torch.float32), before)
 
-        out, _ = strategy.aggregate_fit(
-            1, [(None, _fit_res({proto.CLUSTER: "snellius"}, 1_000_000, arrays=[wire.copy()]))], [])
+@check("no results at all reports no merge and leaves the merge counter alone")
+def _():
+    from pww.central.strategy import FedMom
 
-        # Outbound must be bit-packed, and a client decoding it must get the weights back.
-        sent = parameters_to_ndarrays(out)[0]
-        assert sent.dtype == np.uint16, sent.dtype
-        back = unpack(sent)
-        assert np.abs(back).max() < 10.0, f"round trip inflated the model: {back}"
-        assert np.allclose(back, unpack(wire), atol=1e-2), (back, unpack(wire))
-
-    @check("a solo round takes the full step, because there is nothing to average")
-    def _():
-        # eta < 1 damps toward the previous global to reduce variance across replicas.
-        # With one contributor there are no replicas to average, so w_avg is that
-        # cluster's own weights and the damping only discards its progress -- 30% of
-        # every solo round at the paper's eta = 0.7. Solo rounds are the normal opening
-        # of a run, since min-clients is 1 so the first site out of the queue starts
-        # training rather than idling.
-        from flwr.common import parameters_to_ndarrays
-        from pww.central.strategy import FedMom
-
-        start, local = 0.0, 1.0
-        def run(solo_full_step):
-            s = FedMom(
-                transport=proto.TRANSPORT_INLINE,
-                initial_parameters=ndarrays_to_parameters(
-                    [np.full((4,), start, dtype=np.float16)]),
-                server_learning_rate=0.7, server_momentum=0.0,
-                solo_full_step=solo_full_step,
-            )
-            s.configure_fit(1, ndarrays_to_parameters(
-                [np.full((4,), start, dtype=np.float16)]), _FakeManager(1))
-            s.aggregate_fit(1, [(None, _fit_res({proto.CLUSTER: "lumi"}, 1_000_000,
-                arrays=[np.full((4,), local, dtype=np.float16)]))], [])
-            return float(s._global_fp32[0][0])
-
-        # Round 1 is momentum-free by construction (v_prev = w), so a solo full step
-        # lands exactly on the contributor's weights.
-        assert abs(run(True) - local) < 1e-6, run(True)
-        # ...and with it disabled, 30% of the move is discarded: 0 + 0.7*(1-0) = 0.7.
-        assert abs(run(False) - 0.7) < 1e-3, run(False)
-
-        # Two contributors must still be damped -- this is not "always take a full step".
-        s = FedMom(
-            transport=proto.TRANSPORT_INLINE,
-            initial_parameters=ndarrays_to_parameters([np.zeros((4,), dtype=np.float16)]),
-            server_learning_rate=0.7, server_momentum=0.0, solo_full_step=True,
-        )
-        s.configure_fit(1, ndarrays_to_parameters([np.zeros((4,), dtype=np.float16)]),
-                        _FakeManager(2))
-        s.aggregate_fit(1, [
-            (None, _fit_res({proto.CLUSTER: "a"}, 1_000_000,
-                            arrays=[np.ones((4,), dtype=np.float16)])),
-            (None, _fit_res({proto.CLUSTER: "b"}, 1_000_000,
-                            arrays=[np.ones((4,), dtype=np.float16)])),
-        ], [])
-        assert abs(float(s._global_fp32[0][0]) - 0.7) < 1e-3, s._global_fp32[0][0]
-
-    @check("a failed round leaves at the wire dtype, so one crash cannot wedge the server")
-    def _():
-        # The regression this pins cost a whole run. A round that produced no results
-        # returned the *authoritative float32* copy, which is twice the wire size; at
-        # 0.6B that is 2.4 GiB against gRPC's hard 2 GiB per-message cap, so the next
-        # configure_fit could not be sent, which failed the round, which took the same
-        # exit again. Eighteen rounds of "0 results, 1 failure" from one crashed round.
-        from flwr.common import parameters_to_ndarrays
-        from pww.central.strategy import FedMom
-
-        weights = np.full((512,), 0.5, dtype=np.float16)
-        incoming = ndarrays_to_parameters([weights.copy()])
-        wire_bytes = sum(len(t) for t in incoming.tensors)
-
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        blobs = root / "blobs"
+        blobs.mkdir()
+        state = GlobalState(root / "state")
         strategy = FedMom(
-            transport=proto.TRANSPORT_INLINE,
-            initial_parameters=ndarrays_to_parameters([weights.copy()]),
-            server_learning_rate=0.7, server_momentum=0.9,
+            state=state, blob_root=blobs,
+            blob_url="http://vm:29512", run_id="t",
         )
-        strategy.configure_fit(1, incoming, _FakeManager(1))
+        merged, metrics = strategy.aggregate_fit(3, [], [RuntimeError("walltime")])
+        assert merged is False and metrics == {}
+        assert state.round == 0
+        assert not state.initialised
 
-        # A crashed client: no results, one exception.
-        out, _ = strategy.aggregate_fit(1, [], [RuntimeError("DTensor crash")])
-        assert out is not None
-        assert sum(len(t) for t in out.tensors) == wire_bytes, (
-            f"a failed round must not grow the payload: {sum(len(t) for t in out.tensors)} "
-            f"vs {wire_bytes} incoming"
-        )
-        assert parameters_to_ndarrays(out)[0].dtype == np.float16
+@check("the average is weighted by tokens, and token counts do not overflow it")
+def _():
+    """Shares are normalised before anything is multiplied by them.
 
-        # initialize_parameters is the other exit that skipped the downcast, and it is
-        # the one a restarted server takes.
-        resumed = strategy.initialize_parameters(_FakeManager(1))
-        assert sum(len(t) for t in resumed.tensors) == wire_bytes
-        assert parameters_to_ndarrays(resumed)[0].dtype == np.float16
+    Token counts are order 1e6 and the wire is 16 bits wide; an average that
+    multiplied weights by raw counts overflowed to inf. 1.6M tokens at +0.1 and 2.4M
+    at -0.1 average to -0.02, and the first Nesterov step from a zero velocity is
+    (1 + beta) * eta times that.
+    """
+    strategy = _seeded_strategy(server_learning_rate=1.0, server_momentum=0.9)
+    state = strategy.state
+    before = state.open_global().get("norm.scale", torch.float32).clone()
+    merged, metrics = strategy.aggregate_fit(
+        1,
+        [_site(strategy, "lumi", 0.1, 1_600_000),
+         _site(strategy, "snellius", -0.1, 2_400_000)],
+        [],
+    )
+    assert merged is True and metrics["merge_round"] == 1
+    assert metrics["clusters_merged"] == 2
+    moved = state.open_global().get("norm.scale", torch.float32) - before
+    assert torch.isfinite(moved).all(), moved
+    assert torch.allclose(moved, torch.full_like(moved, -0.038), atol=1e-6), moved[0]
+    # An unweighted mean of +0.1 and -0.1 would not have moved at all.
+    assert state.clusters["lumi"].tokens_total == 1_600_000
+    assert state.total_tokens == 4_000_000
 
-        # ...while the copy the outer step is computed on stays float32, because
-        # round-tripping the momentum buffer through float16 quantises it every round.
-        assert strategy._global_fp32[0].dtype == np.float32
 
-    @check("blob transport refuses to start without the pieces it needs")
-    def _():
-        from pww.central.strategy import FedMom
+@check("the strategy refuses to start without the pieces it needs")
+def _():
+    from pww.central.strategy import FedMom
 
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        pieces = dict(state=GlobalState(root / "state"), blob_root=root / "blobs",
+                      blob_url="http://vm:29512")
+        FedMom(**pieces)
+        # Each of the three is required, whichever way it is missing.
+        expect_raises(ValueError, lambda: FedMom(),
+                      contains="needs state=, blob_root= and blob_url=")
+        for missing in pieces:
+            partial = {k: v for k, v in pieces.items() if k != missing}
+            expect_raises(ValueError, lambda: FedMom(**partial),
+                          contains="needs state=, blob_root= and blob_url=")
+        expect_raises(ValueError,
+                      lambda: FedMom(transport=proto.TRANSPORT_BLOB, **{
+                          **pieces, "blob_url": ""}),
+                      contains="needs state=, blob_root= and blob_url=")
         expect_raises(
-            ValueError,
-            lambda: FedMom(transport=proto.TRANSPORT_BLOB),
-            contains="blob transport needs",
-        )
-        expect_raises(
-            ValueError, lambda: FedMom(transport="carrier-pigeon"), contains="transport must be"
+            ValueError, lambda: FedMom(transport="carrier-pigeon", **pieces),
+            contains="transport must be",
         )
 
 
@@ -1528,441 +1379,217 @@ def _():
         assert state.summary()["global_step"] == 0
 
 
-if HAS_FLWR:
+@check("_round_config broadcasts pww_global_step")
+def _():
+    from pww.central.strategy import FedMom
 
-    @check("_round_config broadcasts pww_global_step")
-    def _():
-        from pww.central.strategy import FedMom
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "blobs").mkdir()
-            state = GlobalState(root / "state")
-            write_state_dict(root / "init.pww", _model())
-            state.initialise_from_file(root / "init.pww")
-            strategy = FedMom(
-                transport=proto.TRANSPORT_BLOB, state=state,
-                blob_root=root / "blobs", blob_url="http://vm:29512", run_id="t",
-            )
-            instructions = strategy.configure_fit(
-                1, Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE),
-                _FakeManager(2),
-            )
-            config = instructions[0][1].config
-            assert proto.GLOBAL_STEP in config, f"missing {proto.GLOBAL_STEP} in config"
-            assert config[proto.GLOBAL_STEP] == 0
-
-    @check("inline transport advances global_step by max(H)")
-    def _():
-        from pww.central.strategy import FedMom
-
-        weights = np.full((8,), 0.5, dtype=np.float16)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "blobs").mkdir()
+        state = GlobalState(root / "state")
+        write_state_dict(root / "init.pww", _model())
+        state.initialise_from_file(root / "init.pww")
         strategy = FedMom(
-            transport=proto.TRANSPORT_INLINE,
-            initial_parameters=ndarrays_to_parameters([weights.copy()]),
-            server_learning_rate=1.0, server_momentum=0.0,
+            state=state,
+            blob_root=root / "blobs", blob_url="http://vm:29512", run_id="t",
         )
-        assert strategy.global_step == 0
+        instructions = strategy.configure_fit(1, _FakeManager(2))
+        config = instructions[0][1].config
+        assert proto.GLOBAL_STEP in config, f"missing {proto.GLOBAL_STEP} in config"
+        assert config[proto.GLOBAL_STEP] == 0
 
-        strategy.configure_fit(
-            1, ndarrays_to_parameters([weights.copy()]), _FakeManager(2)
+@check("QSR is off by default and puts nothing new on the wire")
+def _():
+    strategy = _seeded_strategy()
+    config = strategy._round_config(1)
+    assert proto.INNER_STEPS not in config, config
+    assert proto.LOCAL_EVAL not in config, config
+
+@check("QSR holds H at h0 through warmup, grows it as eta^-2, and caps it")
+def _():
+    strategy = _seeded_strategy(qsr_h0=100, qsr_max=500, qsr_warmup_steps=300)
+    # Cold start: no LR observed yet, and inside warmup -- both mean h0.
+    assert strategy._next_inner_steps() == 100
+    strategy.state.global_step = 10_000
+    assert strategy.global_step == 10_000
+    strategy._observe_fit_results([
+        (None, _fit_res({proto.CLUSTER: "lumi", "lr": 4.5e-4}, 1_000)),
+    ])
+    # At eta_max the quadratic term is 1.
+    assert strategy._next_inner_steps() == 100
+    # Halfway down the decay: (eta_max / (eta_max/2))^2 = 4.
+    strategy._observe_fit_results([
+        (None, _fit_res({proto.CLUSTER: "lumi", "lr": 2.25e-4}, 1_000)),
+    ])
+    assert strategy._next_inner_steps() == 400
+    # Deep decay: the raw term is 400x h0; the cap holds.
+    strategy._observe_fit_results([
+        (None, _fit_res({proto.CLUSTER: "lumi", "lr": 2.25e-5}, 1_000)),
+    ])
+    assert strategy._next_inner_steps() == 500
+    # And what goes on the wire is the same number, plus the eval request.
+    config = strategy._round_config(1)
+    assert config[proto.INNER_STEPS] == 500, config
+    assert config[proto.LOCAL_EVAL] == "1", config
+
+@check("the Jensen controller cuts H on fracture even at the QSR cap")
+def _():
+    """The multiplier acts on the CAPPED value. Applied under the cap it would
+    be clamped away late in the decay -- leaving the fracture response, the one
+    guard that must always bite, powerless exactly where H is longest."""
+    # jensen_warmup_rounds=0: this check is about the cut law and its interaction
+    # with the cap, not about the observe-only opening (covered separately).
+    strategy = _seeded_strategy(qsr_h0=100, qsr_max=500, qsr_warmup_steps=0,
+                                jensen_warmup_rounds=0)
+    strategy.state.global_step = 16_000
+    strategy._lr_ref, strategy._lr_last = 4.5e-4, 2.25e-5  # raw term: 40,000
+    assert strategy._next_inner_steps() == 500
+
+    # Two clusters scored their endpoints; the merged model came out WORSE than
+    # their mean -- a positive gap, i.e. the replicas left a common basin.
+    strategy._observe_fit_results([
+        (None, _fit_res({proto.CLUSTER: "lumi",
+                         proto.LOCAL_EVAL_LOSS: 3.70,
+                         proto.LOCAL_EVAL_TOKENS: 1_000}, 1_000)),
+        (None, _fit_res({proto.CLUSTER: "snellius",
+                         proto.LOCAL_EVAL_LOSS: 3.80,
+                         proto.LOCAL_EVAL_TOKENS: 1_000}, 1_000)),
+    ])
+    assert strategy._last_local_eval == (3.75, 2), strategy._last_local_eval
+    strategy._update_jensen(3.76, server_round=9)   # gap = +0.01
+    assert strategy._h_multiplier == 0.7, strategy._h_multiplier
+    assert strategy._next_inner_steps() == 350, "0.7 x cap, not clamped away"
+
+    # A solo round must leave the controller alone: one endpoint, no dispersion.
+    strategy._observe_fit_results([
+        (None, _fit_res({proto.CLUSTER: "lumi",
+                         proto.LOCAL_EVAL_LOSS: 3.70,
+                         proto.LOCAL_EVAL_TOKENS: 1_000}, 1_000)),
+    ])
+    before = (strategy._h_multiplier, strategy._jensen_ema)
+    strategy._update_jensen(3.70, server_round=10)
+    assert (strategy._h_multiplier, strategy._jensen_ema) == before
+
+@check("the Jensen controller raises H when dispersion is under-used, trims when deep")
+def _():
+    def scored(mean_pair):
+        return [(None, _fit_res({proto.CLUSTER: c,
+                                 proto.LOCAL_EVAL_LOSS: v,
+                                 proto.LOCAL_EVAL_TOKENS: 1_000}, 1_000))
+                for c, v in mean_pair]
+
+    strategy = _seeded_strategy(qsr_h0=100, jensen_lo=0.015, jensen_hi=0.06,
+                                jensen_warmup_rounds=0)
+    strategy._observe_fit_results(scored([("a", 3.75), ("b", 3.75)]))
+    strategy._update_jensen(3.745, 1)               # gap -0.005: inside (-lo, 0)
+    assert abs(strategy._h_multiplier - 1.15) < 1e-9
+
+    strategy = _seeded_strategy(qsr_h0=100, jensen_lo=0.015, jensen_hi=0.06,
+                                jensen_warmup_rounds=0)
+    strategy._observe_fit_results(scored([("a", 3.75), ("b", 3.75)]))
+    strategy._update_jensen(3.65, 1)                # gap -0.10: below -hi
+    assert abs(strategy._h_multiplier - 0.85) < 1e-9
+
+    strategy = _seeded_strategy(qsr_h0=100, jensen_lo=0.015, jensen_hi=0.06,
+                                jensen_warmup_rounds=0)
+    strategy._observe_fit_results(scored([("a", 3.75), ("b", 3.75)]))
+    strategy._update_jensen(3.71, 1)                # gap -0.04: in the band
+    assert strategy._h_multiplier == 1.0
+
+    # A non-finite endpoint loss is filtered; the finite one still counts, but
+    # a count of 1 is below the >= 2 the controller needs, so it cannot act.
+    strategy = _seeded_strategy(qsr_h0=100, jensen_warmup_rounds=0)
+    strategy._observe_fit_results(scored([("a", 3.75), ("b", float("nan"))]))
+    assert strategy._last_local_eval == (3.75, 1), strategy._last_local_eval
+    strategy._update_jensen(3.80, 1)
+    assert strategy._h_multiplier == 1.0
+
+@check("the controller sits out the first rounds and heals a transient cut")
+def _():
+    """Replays the first DCLT run's opening, which is what motivated both rules.
+
+    The first two two-site rounds read +0.4048 and +0.1286 -- linear mode
+    connectivity is not established at step 300 of a fresh init, and the site that
+    just joined has colder optimiser moments -- so the controller took two 30% cuts
+    and floored the multiplier. The very next ordinary round read -0.0571, inside
+    the band, but the old law had no way back up: it raised only above -lo and did
+    nothing in band, so H stayed at the floor of 50 for the whole stable-LR phase.
+    """
+    def scored(a, b):
+        return [(None, _fit_res({proto.CLUSTER: c,
+                                 proto.LOCAL_EVAL_LOSS: v,
+                                 proto.LOCAL_EVAL_TOKENS: 1_000}, 1_000))
+                for c, v in (("lumi", a), ("snellius", b))]
+
+    strategy = _seeded_strategy(qsr_h0=100, jensen_warmup_rounds=5)
+    # The two transient fracture readings from the real run.
+    for merged, endpoints in ((6.4235, 6.0187), (5.9613, 5.8327)):
+        strategy._observe_fit_results(scored(endpoints, endpoints))
+        strategy._update_jensen(merged, 1)
+    assert strategy._h_multiplier == 1.0, (
+        f"observe-only rounds must not move H, got {strategy._h_multiplier}")
+    assert strategy._jensen_ema is not None, "but they must still be measured"
+    assert strategy._next_inner_steps() == 100, "H stays at h0 through the warm-up"
+
+    # Past the warm-up, a real fracture still bites.
+    strategy.jensen_warmup_rounds = 0
+    strategy._observe_fit_results(scored(6.0, 6.0))
+    strategy._update_jensen(6.5, 3)
+    assert strategy._h_multiplier == 0.7, strategy._h_multiplier
+
+    # ...and once the gauge is healthy again, the correction relaxes back toward
+    # 1.0 instead of pinning H at whatever the transient left it.
+    for _ in range(20):
+        strategy._observe_fit_results(scored(5.5, 5.5))
+        strategy._update_jensen(5.5 - 0.03, 4)      # gap -0.03, inside the band
+    assert strategy._h_multiplier > 0.9, (
+        f"in-band rounds must heal the cut, got {strategy._h_multiplier}")
+    assert strategy._h_multiplier <= 1.0, "and must not overshoot past no-correction"
+
+@check("the strategy passes steps through to the merge, and broadcasts the result")
+def _():
+    from pww.central.strategy import FedMom
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        blobs = root / "blobs"
+        blobs.mkdir()
+        state = GlobalState(root / "state")
+        write_state_dict(root / "init.pww", _model())
+        state.initialise_from_file(root / "init.pww")
+        strategy = FedMom(
+            state=state, blob_root=blobs,
+            blob_url="http://vm:29512", run_id="t",
         )
-        # Snellius: H=200, 2.4M tokens; LUMI: H=100, 1.6M tokens
-        # Weighted: (2.4/4.0)*200 + (1.6/4.0)*100 = 120+40 = 160
-        aggregated, metrics = strategy.aggregate_fit(
+        # Snellius H=200, LUMI H=100, equal tokens
+        _delta(blobs / proto.delta_blob("t", 0, "snellius"), 0.1, 0)
+        _delta(blobs / proto.delta_blob("t", 0, "lumi"), 0.2, 0)
+
+        strategy.aggregate_fit(
             1,
             [
-                (None, _fit_res({proto.CLUSTER: "snellius", proto.STEPS: 200},
-                                2_400_000,
-                                arrays=[np.full((8,), 0.6, dtype=np.float16)])),
-                (None, _fit_res({proto.CLUSTER: "lumi", proto.STEPS: 100},
-                                1_600_000,
-                                arrays=[np.full((8,), 0.4, dtype=np.float16)])),
+                (None, _fit_res({
+                    proto.CLUSTER: "snellius",
+                    proto.DELTA_BLOB: proto.delta_blob("t", 0, "snellius"),
+                    proto.BASE_ROUND: 0,
+                    proto.STEPS: 200,
+                }, 1_000_000)),
+                (None, _fit_res({
+                    proto.CLUSTER: "lumi",
+                    proto.DELTA_BLOB: proto.delta_blob("t", 0, "lumi"),
+                    proto.BASE_ROUND: 0,
+                    proto.STEPS: 100,
+                }, 1_000_000)),
             ],
             [],
         )
-        assert strategy.global_step == 200, f"expected max(H)=200, got {strategy.global_step}"
-        assert metrics.get("global_step") == 200
-
-    @check("inline transport advances global_step even with a --state-dir attached")
-    def _():
-        """The configuration every real run uses, and the one no test covered.
-
-        `scripts/central_node/start_central_services.sh` passes --state-dir for inline
-        transport too, because durable state is what lets the aggregator restart and hold
-        membership. But `merge_round`/`global_step` read `GlobalState`'s counters, which
-        only the *blob* merge advances -- so with a state dir attached, an inline run
-        broadcast `pww_global_step = 0` on every round forever.
-
-        Downstream that is not cosmetic. `align_to_global_step` is authoritative in both
-        directions, so each site was rewound to step 0 at every outer round: the LR
-        schedule restarted its warmup H steps at a time, `trainer.step` never approached
-        `training.steps`, and the job could not reach its own stopping condition. Observed
-        on a real 1k run as an LR sawtooth of period 100 and a run that would not end.
-
-        The check that would have caught it is one argument different from the test above.
-        """
-        import tempfile
-
-        import torch
-
-        from pww.central.globalstate import GlobalState
-        from pww.central.strategy import FedMom
-
-        weights = np.full((8,), 0.5, dtype=np.float16)
-        with tempfile.TemporaryDirectory() as tmp:
-            strategy = FedMom(
-                transport=proto.TRANSPORT_INLINE,
-                initial_parameters=ndarrays_to_parameters([weights.copy()]),
-                server_learning_rate=1.0, server_momentum=0.0,
-                # The one difference from the test above, and what production does.
-                state=GlobalState(tmp, storage_dtype=torch.float32),
-            )
-            assert strategy.global_step == 0
-            assert strategy.merge_round == 0
-
-            for expected_round, expected_step in ((1, 100), (2, 200), (3, 237)):
-                steps = 100 if expected_round < 3 else 37
-                strategy.configure_fit(
-                    expected_round, ndarrays_to_parameters([weights.copy()]),
-                    _FakeManager(2),
-                )
-                strategy.aggregate_fit(
-                    expected_round,
-                    [
-                        (None, _fit_res({proto.CLUSTER: "lumi", proto.STEPS: steps},
-                                        steps * 16_384,
-                                        arrays=[np.full((8,), 0.6, dtype=np.float16)])),
-                        (None, _fit_res({proto.CLUSTER: "snellius", proto.STEPS: steps},
-                                        steps * 8_192,
-                                        arrays=[np.full((8,), 0.4, dtype=np.float16)])),
-                    ],
-                    [],
-                )
-                assert strategy.global_step == expected_step, (
-                    f"round {expected_round}: global_step is {strategy.global_step}, "
-                    f"expected {expected_step}. A stuck 0 rewinds every site's LR "
-                    f"schedule to warmup at every round."
-                )
-                assert strategy.merge_round == expected_round, strategy.merge_round
-
-            # And it is what actually goes on the wire to the clients.
-            config = strategy._round_config(4)
-            assert config[proto.GLOBAL_STEP] == 237, config
-            assert config[proto.ROUND] == 3, config
-
-    @check("QSR is off by default and puts nothing new on the wire")
-    def _():
-        from pww.central.strategy import FedMom
-
-        strategy = FedMom(
-            transport=proto.TRANSPORT_INLINE,
-            initial_parameters=ndarrays_to_parameters(
-                [np.zeros((4,), dtype=np.float16)]),
-        )
-        config = strategy._round_config(1)
-        assert proto.INNER_STEPS not in config, config
-        assert proto.LOCAL_EVAL not in config, config
-
-    @check("QSR holds H at h0 through warmup, grows it as eta^-2, and caps it")
-    def _():
-        from pww.central.strategy import FedMom
-
-        strategy = FedMom(qsr_h0=100, qsr_max=500, qsr_warmup_steps=300)
-        # Cold start: no LR observed yet, and inside warmup -- both mean h0.
-        assert strategy._next_inner_steps() == 100
-        strategy._inline_global_step = 10_000
-        strategy._observe_fit_results([
-            (None, _fit_res({proto.CLUSTER: "lumi", "lr": 4.5e-4}, 1_000)),
-        ])
-        # At eta_max the quadratic term is 1.
-        assert strategy._next_inner_steps() == 100
-        # Halfway down the decay: (eta_max / (eta_max/2))^2 = 4.
-        strategy._observe_fit_results([
-            (None, _fit_res({proto.CLUSTER: "lumi", "lr": 2.25e-4}, 1_000)),
-        ])
-        assert strategy._next_inner_steps() == 400
-        # Deep decay: the raw term is 400x h0; the cap holds.
-        strategy._observe_fit_results([
-            (None, _fit_res({proto.CLUSTER: "lumi", "lr": 2.25e-5}, 1_000)),
-        ])
-        assert strategy._next_inner_steps() == 500
-        # And what goes on the wire is the same number, plus the eval request.
-        config = strategy._round_config(1)
-        assert config[proto.INNER_STEPS] == 500, config
-        assert config[proto.LOCAL_EVAL] == "1", config
-
-    @check("the Jensen controller cuts H on fracture even at the QSR cap")
-    def _():
-        """The multiplier acts on the CAPPED value. Applied under the cap it would
-        be clamped away late in the decay -- leaving the fracture response, the one
-        guard that must always bite, powerless exactly where H is longest."""
-        from pww.central.strategy import FedMom
-
-        # jensen_warmup_rounds=0: this check is about the cut law and its interaction
-        # with the cap, not about the observe-only opening (covered separately).
-        strategy = FedMom(qsr_h0=100, qsr_max=500, qsr_warmup_steps=0,
-                          jensen_warmup_rounds=0)
-        strategy._inline_global_step = 16_000
-        strategy._lr_ref, strategy._lr_last = 4.5e-4, 2.25e-5  # raw term: 40,000
-        assert strategy._next_inner_steps() == 500
-
-        # Two clusters scored their endpoints; the merged model came out WORSE than
-        # their mean -- a positive gap, i.e. the replicas left a common basin.
-        strategy._observe_fit_results([
-            (None, _fit_res({proto.CLUSTER: "lumi",
-                             proto.LOCAL_EVAL_LOSS: 3.70,
-                             proto.LOCAL_EVAL_TOKENS: 1_000}, 1_000)),
-            (None, _fit_res({proto.CLUSTER: "snellius",
-                             proto.LOCAL_EVAL_LOSS: 3.80,
-                             proto.LOCAL_EVAL_TOKENS: 1_000}, 1_000)),
-        ])
-        assert strategy._last_local_eval == (3.75, 2), strategy._last_local_eval
-        strategy._update_jensen(3.76, server_round=9)   # gap = +0.01
-        assert strategy._h_multiplier == 0.7, strategy._h_multiplier
-        assert strategy._next_inner_steps() == 350, "0.7 x cap, not clamped away"
-
-        # A solo round must leave the controller alone: one endpoint, no dispersion.
-        strategy._observe_fit_results([
-            (None, _fit_res({proto.CLUSTER: "lumi",
-                             proto.LOCAL_EVAL_LOSS: 3.70,
-                             proto.LOCAL_EVAL_TOKENS: 1_000}, 1_000)),
-        ])
-        before = (strategy._h_multiplier, strategy._jensen_ema)
-        strategy._update_jensen(3.70, server_round=10)
-        assert (strategy._h_multiplier, strategy._jensen_ema) == before
-
-    @check("the Jensen controller raises H when dispersion is under-used, trims when deep")
-    def _():
-        from pww.central.strategy import FedMom
-
-        def scored(mean_pair):
-            return [(None, _fit_res({proto.CLUSTER: c,
-                                     proto.LOCAL_EVAL_LOSS: v,
-                                     proto.LOCAL_EVAL_TOKENS: 1_000}, 1_000))
-                    for c, v in mean_pair]
-
-        strategy = FedMom(qsr_h0=100, jensen_lo=0.015, jensen_hi=0.06,
-                          jensen_warmup_rounds=0)
-        strategy._observe_fit_results(scored([("a", 3.75), ("b", 3.75)]))
-        strategy._update_jensen(3.745, 1)               # gap -0.005: inside (-lo, 0)
-        assert abs(strategy._h_multiplier - 1.15) < 1e-9
-
-        strategy = FedMom(qsr_h0=100, jensen_lo=0.015, jensen_hi=0.06,
-                          jensen_warmup_rounds=0)
-        strategy._observe_fit_results(scored([("a", 3.75), ("b", 3.75)]))
-        strategy._update_jensen(3.65, 1)                # gap -0.10: below -hi
-        assert abs(strategy._h_multiplier - 0.85) < 1e-9
-
-        strategy = FedMom(qsr_h0=100, jensen_lo=0.015, jensen_hi=0.06,
-                          jensen_warmup_rounds=0)
-        strategy._observe_fit_results(scored([("a", 3.75), ("b", 3.75)]))
-        strategy._update_jensen(3.71, 1)                # gap -0.04: in the band
-        assert strategy._h_multiplier == 1.0
-
-        # A non-finite endpoint loss is filtered; the finite one still counts, but
-        # a count of 1 is below the >= 2 the controller needs, so it cannot act.
-        strategy = FedMom(qsr_h0=100, jensen_warmup_rounds=0)
-        strategy._observe_fit_results(scored([("a", 3.75), ("b", float("nan"))]))
-        assert strategy._last_local_eval == (3.75, 1), strategy._last_local_eval
-        strategy._update_jensen(3.80, 1)
-        assert strategy._h_multiplier == 1.0
-
-    @check("QSR/Jensen controller state survives an aggregator restart")
-    def _():
-        """Same reasoning as global_step's restart test: the controller's memory --
-        the observed eta_max, the multiplier, the gauge EMA -- should survive the
-        same crash the weights do, or the first post-restart rounds run at h0 with
-        a reset controller. Older checkpoints without the qsr array still load."""
-        from pww.central.strategy import FedMom
-
-        with tempfile.TemporaryDirectory() as tmp:
-            first = FedMom(qsr_h0=100, checkpoint_dir=tmp)
-            first._global_fp32 = [np.ones((4,), dtype=np.float32)]
-            first._lr_last, first._lr_ref = 2e-4, 4.5e-4
-            first._h_multiplier, first._jensen_ema = 0.7, -0.02
-            first._inline_round, first._inline_global_step = 7, 700
-            assert first._checkpoint(7) is not None
-
-            second = FedMom(qsr_h0=100, checkpoint_dir=tmp)
-            assert second.resume_from_checkpoint() == 7
-            assert second._lr_last == 2e-4
-            assert second._lr_ref == 4.5e-4
-            assert second._h_multiplier == 0.7
-            assert second._jensen_ema == -0.02
-            assert second._inline_global_step == 700
-
-            # A pre-QSR checkpoint: only w/meta arrays, and newer by round number.
-            with open(Path(tmp) / "round-000008-ephemeral.npz", "wb") as handle:
-                np.savez(handle, w0=np.ones((4,), dtype=np.float32),
-                         meta=np.array([8, 1, 0, 800], dtype=np.int64))
-            third = FedMom(qsr_h0=100, checkpoint_dir=tmp)
-            assert third.resume_from_checkpoint() == 8
-            assert third._h_multiplier == 1.0, "old format leaves the defaults alone"
-
-    @check("the controller sits out the first rounds and heals a transient cut")
-    def _():
-        """Replays the first DCLT run's opening, which is what motivated both rules.
-
-        The first two two-site rounds read +0.4048 and +0.1286 -- linear mode
-        connectivity is not established at step 300 of a fresh init, and the site that
-        just joined has colder optimiser moments -- so the controller took two 30% cuts
-        and floored the multiplier. The very next ordinary round read -0.0571, inside
-        the band, but the old law had no way back up: it raised only above -lo and did
-        nothing in band, so H stayed at the floor of 50 for the whole stable-LR phase.
-        """
-        from pww.central.strategy import FedMom
-
-        def scored(a, b):
-            return [(None, _fit_res({proto.CLUSTER: c,
-                                     proto.LOCAL_EVAL_LOSS: v,
-                                     proto.LOCAL_EVAL_TOKENS: 1_000}, 1_000))
-                    for c, v in (("lumi", a), ("snellius", b))]
-
-        strategy = FedMom(qsr_h0=100, jensen_warmup_rounds=5)
-        # The two transient fracture readings from the real run.
-        for merged, endpoints in ((6.4235, 6.0187), (5.9613, 5.8327)):
-            strategy._observe_fit_results(scored(endpoints, endpoints))
-            strategy._update_jensen(merged, 1)
-        assert strategy._h_multiplier == 1.0, (
-            f"observe-only rounds must not move H, got {strategy._h_multiplier}")
-        assert strategy._jensen_ema is not None, "but they must still be measured"
-        assert strategy._next_inner_steps() == 100, "H stays at h0 through the warm-up"
-
-        # Past the warm-up, a real fracture still bites.
-        strategy.jensen_warmup_rounds = 0
-        strategy._observe_fit_results(scored(6.0, 6.0))
-        strategy._update_jensen(6.5, 3)
-        assert strategy._h_multiplier == 0.7, strategy._h_multiplier
-
-        # ...and once the gauge is healthy again, the correction relaxes back toward
-        # 1.0 instead of pinning H at whatever the transient left it.
-        for _ in range(20):
-            strategy._observe_fit_results(scored(5.5, 5.5))
-            strategy._update_jensen(5.5 - 0.03, 4)      # gap -0.03, inside the band
-        assert strategy._h_multiplier > 0.9, (
-            f"in-band rounds must heal the cut, got {strategy._h_multiplier}")
-        assert strategy._h_multiplier <= 1.0, "and must not overshoot past no-correction"
-
-    @check("every Nth evaluate scores the pure average, not the momentum-stepped global")
-    def _():
-        """The Jensen gauge's definition uses theta_bar; the model an ordinary
-        evaluate round scores is w_next -- theta_bar AFTER the Nesterov outer step.
-        Every pure_eval_every-th merge the evaluate phase must therefore receive the
-        plain average, marked in control, while the PUBLISHED global (what the next
-        fit round trains on) stays the momentum-stepped one."""
-        from pww.central.strategy import FedMom
-
-        weights = np.full((8,), 0.5, dtype=np.float16)
-        strategy = FedMom(
-            transport=proto.TRANSPORT_INLINE,
-            initial_parameters=ndarrays_to_parameters([weights.copy()]),
-            server_learning_rate=0.7, server_momentum=0.9,   # w_next != theta_bar
-            qsr_h0=100, pure_eval_every=1,
-        )
-        strategy.configure_fit(1, ndarrays_to_parameters([weights.copy()]), _FakeManager(2))
-        aggregated, _ = strategy.aggregate_fit(
-            1,
-            [(None, _fit_res({proto.CLUSTER: "lumi", proto.STEPS: 100}, 1_000_000,
-                             arrays=[np.full((8,), 0.7, dtype=np.float16)])),
-             (None, _fit_res({proto.CLUSTER: "snellius", proto.STEPS: 100}, 3_000_000,
-                             arrays=[np.full((8,), 0.3, dtype=np.float16)]))],
-            [],
-        )
-        # theta_bar = (0.7 + 3*0.3)/4 = 0.4; w_next = 0.5 - 0.7*(0.5-0.4), then the
-        # Nesterov term -- 0.367, so the two genuinely differ. (Equal weights would
-        # put theta_bar exactly at the incumbent and hide a broken substitution.)
-        instructions = strategy.configure_evaluate(
-            1, strategy._current_parameters(), _FakeManager(2))
-        pure = strategy._on_wire(strategy._last_fedavg)
-        published = strategy._current_parameters()
-        assert strategy.control.get("eval_variant") == "pure_avg"
-        assert instructions[0][1].parameters.tensors == pure.tensors, \
-            "evaluate must receive theta_bar on a pure round"
-        assert pure.tensors != published.tensors, \
-            "with momentum on, theta_bar must differ from the published global"
-
-        # Off-switch and cadence: pure_eval_every=0 never substitutes, and a
-        # non-multiple merge round does not either.
-        strategy.pure_eval_every = 0
-        strategy.configure_evaluate(2, strategy._current_parameters(), _FakeManager(2))
-        assert "eval_variant" not in strategy.control
-        strategy.pure_eval_every = 5     # merge_round is 1, not a multiple of 5
-        strategy.configure_evaluate(3, strategy._current_parameters(), _FakeManager(2))
-        assert "eval_variant" not in strategy.control
-
-    @check("uint16 (bfloat16) wire dtype is preserved across inline aggregation rounds")
-    def _():
-        from flwr.common import ndarrays_to_parameters
-        from pww.central.strategy import FedMom
-
-        weights = np.array([1.0, 2.0], dtype=np.float32)
-        strategy = FedMom(
-            transport=proto.TRANSPORT_INLINE,
-            initial_parameters=ndarrays_to_parameters([weights.copy()]),
-            server_learning_rate=1.0, server_momentum=0.0,
-        )
-        strategy.configure_fit(1, ndarrays_to_parameters([weights.copy()]), _FakeManager(1))
-
-        bf16_arr = torch.tensor([1.0, 2.0], dtype=torch.bfloat16).view(torch.uint16).numpy()
-        aggregated, metrics = strategy.aggregate_fit(
-            1,
-            [(None, _fit_res({proto.CLUSTER: "snellius", proto.STEPS: 100},
-                            1_000_000,
-                            arrays=[bf16_arr]))],
-            [],
-        )
-        assert strategy._wire_dtype == np.uint16, f"expected np.uint16, got {strategy._wire_dtype}"
-        assert aggregated is not None
-        # `aggregated.tensors[0] is not None` was the original assertion and is vacuous --
-        # always true, so a bug producing the right dtype and garbage values passed. Check
-        # the values: eta=1 with one contributor means the global IS that contributor's
-        # weights.
-        from flwr.common import parameters_to_ndarrays
-
-        back = torch.from_numpy(parameters_to_ndarrays(aggregated)[0]) \
-                    .view(torch.bfloat16).to(torch.float32).numpy()
-        assert np.allclose(back, [1.0, 2.0], atol=1e-2), back
-
-    @check("blob transport passes steps through to Contribution")
-    def _():
-        from pww.central.strategy import FedMom
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            blobs = root / "blobs"
-            blobs.mkdir()
-            state = GlobalState(root / "state")
-            write_state_dict(root / "init.pww", _model())
-            state.initialise_from_file(root / "init.pww")
-            strategy = FedMom(
-                transport=proto.TRANSPORT_BLOB, state=state, blob_root=blobs,
-                blob_url="http://vm:29512", run_id="t",
-            )
-            # Snellius H=200, LUMI H=100, equal tokens
-            _delta(blobs / proto.delta_blob("t", 0, "snellius"), 0.1, 0)
-            _delta(blobs / proto.delta_blob("t", 0, "lumi"), 0.2, 0)
-
-            strategy.aggregate_fit(
-                1,
-                [
-                    (None, _fit_res({
-                        proto.CLUSTER: "snellius",
-                        proto.DELTA_BLOB: proto.delta_blob("t", 0, "snellius"),
-                        proto.BASE_ROUND: 0,
-                        proto.STEPS: 200,
-                    }, 1_000_000)),
-                    (None, _fit_res({
-                        proto.CLUSTER: "lumi",
-                        proto.DELTA_BLOB: proto.delta_blob("t", 0, "lumi"),
-                        proto.BASE_ROUND: 0,
-                        proto.STEPS: 100,
-                    }, 1_000_000)),
-                ],
-                [],
-            )
-            # Equal tokens, H=200/100 -> max() = 200. See the note above.
-            assert state.global_step == 200, f"expected 200, got {state.global_step}"
+        # Equal tokens, H=200/100 -> max() = 200. See the note above.
+        assert state.global_step == 200, f"expected 200, got {state.global_step}"
+        # And it is what goes to the clients next round. A stuck 0 here rewinds every
+        # site's LR schedule to warmup at every round.
+        config = strategy._round_config(2)
+        assert config[proto.GLOBAL_STEP] == 200, config
+        assert config[proto.ROUND] == 1, config
 
 
 @check("bfloat16 wire dtype round-trips values exceeding float16 max (65504)")
@@ -2119,8 +1746,6 @@ def _():
 
 def main() -> int:
     print(f"{len(PASSED)} passed, {len(FAILED)} failed")
-    if not HAS_FLWR:
-        print("(flwr not installed -- strategy checks skipped)")
     if FAILED:
         print()
         for name, exc in FAILED:

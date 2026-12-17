@@ -4,7 +4,7 @@
 long, starting when** — given the queue as `sbatch --test-only` currently sees it, the
 corpus DARL has left, and the measured cost of a round.
 
-It exists because a Flower round is a barrier. Every live site runs `H` inner AdamW
+It exists because a round is a barrier. Every live site runs `H` inner AdamW
 steps and the server merges whoever delivered; the round cannot close until the slowest
 live site is done. So the inner phase is a **max** over the live sites and the
 transport/merge/evaluate overhead is a **sum** over them. Three things follow that no
@@ -35,7 +35,7 @@ U = N_fed + alpha * N_solo + beta * (tokens / 1e9)      alpha default 0.25, beta
 ```
 
 `N_fed` counts merges with two or more distinct **sites** contributing (two lanes at one
-site are two Flower clients, but they share the hardware, the queue, the WAN link and the
+site are two round clients, but they share the hardware, the queue, the WAN link and the
 failure — that is not the measurement this campaign makes). Solo rounds are real work —
 this campaign's own finding is that a centralized run beats the federated one at matched
 tokens — but a run whose purpose is a federated measurement needs federated rounds, so
@@ -128,8 +128,9 @@ handler in milliseconds or by TTL on a hard kill.
 
 **Budgets that bind before walltime does.** DARL blocks (`unassigned` from `GET /status`;
 with `max_epochs = 1` exhaustion *ends the run*, `acquire` returns `epoch_complete`
-forever) and Flower round attempts (`--num-rounds`; every started round consumes one,
-solo included; zero live clients consumes none, because `sample()` blocks in `wait_for`).
+forever) and round attempts (`--num-rounds`; every started round consumes one,
+solo included; zero live clients consumes none, because the round driver waits for
+`min-clients` live sites before it starts one).
 The simulator debits both round by round and prints `recommended_num_rounds`.
 
 **Traps.** A plan that federates zero times is degenerate rather than low-scoring, so it

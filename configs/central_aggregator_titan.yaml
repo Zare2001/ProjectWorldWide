@@ -62,7 +62,7 @@ num-rounds: 200
 # 1, not 2. This is the difference between a run that survives HPC queues and one
 # that does not.
 #
-# min-clients gates whether a round STARTS, and Flower blocks in the client manager
+# min-clients gates whether a round STARTS, and the round driver waits
 # until that many are connected -- round-timeout does not bound that wait, it only
 # bounds waiting for results once a round has begun. So min-clients: 2 means that
 # while Snellius sits in the queue for six hours, LUMI connects and idles, and the
@@ -87,15 +87,9 @@ min-clients: 1
 # further for blob transport at 8B, where the transfer alone is ~16 GiB each way.
 round-timeout: 1800.0
 
-# --- Transport --------------------------------------------------------------
-# Set by scripts/central_node/start_central_services.sh via the TRANSPORT env var,
-# not here, because it also decides whether the blob store daemon starts:
-#
-#   ./scripts/central_node/start_central_services.sh                 # inline, <=~1B
-#   TRANSPORT=blob ... ./scripts/central_node/start_central_services.sh   # any size
-#
-# Every cluster must agree: set flower.transport in the run's TOML to match, or the
-# client refuses the round with the mismatch spelled out.
+# --- Weights ----------------------------------------------------------------
+# Weights move through the blob store, which scripts/central_node/
+# start_central_services.sh starts next to this server. There is no other transport.
 
 # --- DARL -------------------------------------------------------------------
 # Recorded here for provenance; the startup script reads the environment

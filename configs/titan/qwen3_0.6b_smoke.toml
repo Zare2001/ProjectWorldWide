@@ -3,7 +3,7 @@
 # What this proves and what it does not. It exercises the whole local half --
 # tokenizer-driven vocab override, FSDP2 wrapping, the DARL dataloader reading
 # real memmapped shards, checkpoint write, DARL commit ordering -- against a
-# corpus small enough to tokenise in seconds. It does *not* exercise Flower, the
+# corpus small enough to tokenise in seconds. It does *not* exercise the central node, the
 # WAN, or FedMom, because flower.enable is false here: this runs torchtitan's own
 # train() loop. Get this green on a site before pointing that site at the
 # federation.
@@ -99,6 +99,3 @@ space_seed = 42
 
 [flower]
 enable = false
-# Declared even though flower.enable is false, so it is where you expect it if
-# you turn the federation on: must match the central node's --transport.
-transport = "inline"

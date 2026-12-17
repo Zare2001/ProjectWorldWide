@@ -9,7 +9,7 @@ chart:
 
 They only overlay correctly if they agree on what the axes mean, so the agreement lives
 here rather than in each of them. Deliberately importable on the central VM, which has
-`wandb` and `flwr` but no torchtitan -- `pww.titan.wandb_metrics` holds the half that
+`wandb` but no torchtitan -- `pww.titan.wandb_metrics` holds the half that
 needs a Trainer.
 
 The two axes

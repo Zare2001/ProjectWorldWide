@@ -31,7 +31,7 @@
 #     PWW_FRESH_RUN=1 sbatch --export=ALL,PWW_FRESH_RUN scripts/snellius/job_titan_central.sh
 #
 # The coordinator below is always --fresh, because it is new every job. The *checkpoint*
-# is not: torchtitan resumes from the config's dump folder whether or not Flower is
+# is not: torchtitan resumes from the config's dump folder whether or not a central aggregator is
 # involved, so without PWW_FRESH_RUN a resubmitted baseline continues the previous run at
 # its old LR-schedule position while reading a block space that just went back to epoch 0.
 # scripts/reset_run.sh clears it up front; PWW_FRESH_RUN also handles a checkpoint written

@@ -1,6 +1,6 @@
 """pww-plan: which sites to submit, at what shape, for how long, starting when.
 
-THE ONE STRUCTURAL FACT. A Flower round is a barrier. Every live site runs H inner
+THE ONE STRUCTURAL FACT. A round is a barrier. Every live site runs H inner
 AdamW steps and the server merges whoever delivered; the round cannot close until the
 SLOWEST live site is done. So the inner phase is a MAX over the live sites and the
 transport/merge/evaluate overhead is a SUM over them, and three consequences follow

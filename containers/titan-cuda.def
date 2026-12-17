@@ -1,7 +1,7 @@
 Bootstrap: docker
 From: ubuntu:24.04
 
-# CUDA (x86_64 and aarch64) image for ProjectWorldWide's torchtitan + DARL + Flower stack.
+# CUDA (x86_64 and aarch64) image for ProjectWorldWide's torchtitan + DARL stack.
 #
 # Targets both:
 #   - x86_64 NVIDIA GPUs including RTX PRO 6000 Blackwell (sm_120), L40S (sm_89),
@@ -15,7 +15,7 @@ From: ubuntu:24.04
 #
 # NOT installed here, on purpose (mirroring containers/titan-lumi.def):
 #   torchtitan  bind-mounted submodule, reached via PYTHONPATH at runtime.
-#   torchft     unused; Flower + FedMom handles the outer DiLoCo step.
+#   torchft     unused; the central FedMom aggregator handles the outer DiLoCo step.
 
 %environment
     export PATH="/opt/pww-venv/bin:${PATH}"
@@ -83,10 +83,6 @@ From: ubuntu:24.04
         pyyaml \
         pytest
 
-    # Flower client/server half for cross-site DiLoCo outer rounds.
-    pip install --no-cache-dir -c /tmp/base-torch-constraint.txt \
-        "flwr==1.46.0"
-
     rm -f /tmp/base-torch-constraint.txt
 
 %test
@@ -110,17 +106,17 @@ if arch_flags:
 
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
-import torchdata, tyro, datasets, tokenizers, safetensors, transformers, flwr, wandb, yaml, torchvision
+import torchdata, tyro, datasets, tokenizers, safetensors, transformers, wandb, yaml, torchvision
 print('fsdp2 + dtensor + pww/titan deps: ok')
 "
 
 %labels
     Base ubuntu:24.04 (Python 3.12, multi-arch amd64/arm64)
     PyTorch 2.9.1+cu128 (supports sm_75..sm_120 including GH200 sm_90 and RTX PRO 6000 sm_120)
-    Purpose ProjectWorldWide torchtitan + DARL + Flower stack (torchft deliberately absent)
+    Purpose ProjectWorldWide torchtitan + DARL stack (torchft deliberately absent)
 
 %help
-    CUDA Apptainer image for ProjectWorldWide (torchtitan + DARL + Flower).
+    CUDA Apptainer image for ProjectWorldWide (torchtitan + DARL).
     Build natively on x86_64 for RTX PRO 6000 / L40S / H100, or natively on
     aarch64 (e.g. j21n14 via SLURM) for GH200.
 

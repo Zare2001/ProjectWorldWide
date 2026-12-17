@@ -1,35 +1,28 @@
-"""HTTP round protocol: the same DiLoCo round, without gRPC on the wire.
+"""HTTP round protocol: the DiLoCo round as short requests a site polls for.
 
-Why this exists
----------------
+Why it is shaped this way
+-------------------------
 A site whose compute nodes have no route to the internet reaches us only through an
 HTTP forward proxy. OLCF documents this for Frontier -- "by default, the compute nodes
 are closed off from the internet ... you can go through the proxy server" -- and the
 proxy is provisioned for what that sentence describes: short outbound fetches, the
 shape of "download a checkpoint or pre-trained model".
 
-Two of our three components already fit that shape and have never failed from such a
-site: the DARL coordinator (small request/response) and the blob store (discrete PUT
-and GET, gigabytes at a time). The one that does not fit is Flower's transport, which
-holds a single bidirectional HTTP/2 stream open for the entire job. Carried as a
-CONNECT tunnel that stream is reaped mid-round, and a closed stream ends the run --
-observed repeatedly on 2026-08-20, including once *after* a 1.07 GiB delta had already
-uploaded successfully. The gigabytes get through; the small message that follows does
-not.
+The DARL coordinator (small request/response) and the blob store (discrete PUT and
+GET, gigabytes at a time) already fit that shape. A round protocol that holds one
+bidirectional stream open for the entire job does not: carried as a CONNECT tunnel the
+stream is reaped mid-round, and a closed stream ends the run -- observed repeatedly on
+2026-08-20, including once *after* a 1.07 GiB delta had already uploaded successfully.
 
-So this module keeps flwr as a LIBRARY and drops it as a TRANSPORT. `PWWFedMom` is
-untouched and still does every merge; `FitIns`/`FitRes`/`Parameters` are still flwr's
-types. Only `Server.fit()`'s loop and its gRPC channel are replaced -- by a round
-driver and an HTTP endpoint that clients poll, exactly the pattern DARL already proves
-works from behind that proxy.
+So the round is driven here: `run_rounds` asks the strategy who trains, publishes each
+cluster's instruction, and collects the replies that clusters POST back. Clients poll
+(`/join`, `/poll`, `/result`), exactly the pattern DARL already proves works from
+behind that proxy.
 
-Blob transport only
--------------------
-The weights are deliberately NOT carried here. Inline transport would put 1.32 GiB in
-a control message, which is the thing this exists to avoid; `--transport blob` moves
-them out of band through the blob store, and this plane carries only round config and
-result metrics -- a few hundred bytes each way. Inline is refused at startup rather
-than quietly working badly.
+Weights are not carried here
+----------------------------
+This plane carries only round config and result metrics -- a few hundred bytes each
+way. The weights move out of band through the blob store.
 """
 
 from __future__ import annotations
@@ -42,7 +35,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from ..logging_utils import get_logger
-from .. import fedproto as proto
 
 logger = get_logger("pww.central.httpround")
 
@@ -53,7 +45,7 @@ POLL_HOLD_S = 20.0
 
 
 class HttpClientProxy:
-    """Stands in for flwr's ClientProxy. The strategy only ever reads `.cid`."""
+    """A live cluster as the strategy sees it. The strategy only ever reads `.cid`."""
 
     def __init__(self, cluster_id: str):
         self.cid = cluster_id
@@ -63,7 +55,7 @@ class HttpClientProxy:
 
 
 class HttpClientManager:
-    """Stands in for flwr's ClientManager: `sample` and `num_available`, nothing else.
+    """Who is live: `sample` and `num_available`, nothing else.
 
     Membership is whoever has polled inside `liveness_s`. That is deliberately the same
     rule DARL uses for a cluster being live, so a site that vanishes drops out of both
@@ -183,7 +175,7 @@ class RoundState:
 
 
 def _jsonable(config: dict) -> dict:
-    """Flower's Scalar allows bytes; JSON does not. Nothing in `fedproto` sends bytes,
+    """A config value may be bytes; JSON does not allow them. Nothing in `fedproto` sends bytes,
     so this is a guard rather than an encoder -- if it ever trips, the fix is to stop
     putting bytes in the round config, not to base64 it here and hide the growth."""
     out = {}
@@ -308,14 +300,10 @@ def make_handler(token: str, manager: HttpClientManager, state: RoundState,
 
 def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
                num_rounds: int, round_timeout: float, min_clients: int) -> None:
-    """Flower's `Server.fit()` loop, driven over HTTP instead of a gRPC stream.
-
-    Deliberately the same shape and the same calls, so `PWWFedMom` cannot tell the
-    difference: configure_fit -> collect -> aggregate_fit -> configure_evaluate ->
-    collect -> aggregate_evaluate. Anything that behaves differently between the two
-    transports would be a bug in here, not a feature.
+    """The round loop: configure_fit -> collect -> aggregate_fit ->
+    configure_evaluate -> collect -> aggregate_evaluate, once per round.
     """
-    from flwr.common import Code, EvaluateRes, FitRes, Parameters, Status
+    from .roundtypes import EvaluateRes, FitRes
 
     def _collect(kind: str, server_round: int, ins) -> tuple[list, list]:
         clusters = [proxy.cid for proxy, _ in ins]
@@ -331,21 +319,17 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
         for c in missing:
             bad[c] = ("stopped heartbeating mid-round" if c not in live_now
                       else f"no result within {round_timeout:.0f}s")
-        ok = Status(code=Code.OK, message="")
         if kind == "fit":
             results = [
                 (HttpClientProxy(c),
-                 FitRes(status=ok,
-                        parameters=Parameters(tensors=[], tensor_type=proto.BLOB_PARAMETERS_TYPE),
-                        num_examples=int(p.get("num_examples", 0)),
+                 FitRes(num_examples=int(p.get("num_examples", 0)),
                         metrics=p.get("metrics", {})))
                 for c, p in got.items()
             ]
         else:
             results = [
                 (HttpClientProxy(c),
-                 EvaluateRes(status=ok,
-                             loss=float(p.get("loss", 0.0)),
+                 EvaluateRes(loss=float(p.get("loss", 0.0)),
                              num_examples=int(p.get("num_examples", 0)),
                              metrics=p.get("metrics", {})))
                 for c, p in got.items()
@@ -353,7 +337,7 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
         failures = [RuntimeError(f"{c}: {why}") for c, why in bad.items()]
         return results, failures
 
-    parameters = strategy.initialize_parameters(client_manager=manager)
+    strategy.start()
     logger.info("HTTP round protocol ready: %d round(s), timeout %.0fs, min_clients %d",
                 num_rounds, round_timeout, min_clients)
 
@@ -366,17 +350,15 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
             logger.info("target_tokens reached before round %d; stopping HTTP round "
                         "protocol cleanly", server_round)
             break
-        fit_ins = strategy.configure_fit(server_round, parameters, manager)
+        fit_ins = strategy.configure_fit(server_round, manager)
         if not fit_ins:
             continue
         logger.info("[ROUND %d] asking %s to train", server_round,
                     [p.cid for p, _ in fit_ins])
         results, failures = _collect("fit", server_round, fit_ins)
-        merged, _ = strategy.aggregate_fit(server_round, results, failures)
-        if merged is not None:
-            parameters = merged
+        strategy.aggregate_fit(server_round, results, failures)
 
-        eval_ins = strategy.configure_evaluate(server_round, parameters, manager)
+        eval_ins = strategy.configure_evaluate(server_round, manager)
         if eval_ins:
             e_results, e_failures = _collect("evaluate", server_round, eval_ins)
             strategy.aggregate_evaluate(server_round, e_results, e_failures)
@@ -401,7 +383,7 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
 
 def serve(strategy, *, host: str, port: int, token: str, num_rounds: int,
           round_timeout: float, min_clients: int) -> None:
-    """Start the endpoint and drive the rounds. Blocks, like start_server does."""
+    """Start the endpoint and drive the rounds. Blocks until the run ends."""
     manager = HttpClientManager()
     state = RoundState()
     def run_info() -> dict:

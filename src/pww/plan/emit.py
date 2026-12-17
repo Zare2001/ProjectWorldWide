@@ -60,7 +60,7 @@ class EmitConfig:
     # matching output dir is not a second arm: start_central_services.sh finds the
     # default stack's live darl.pid/flower.pid, prints "already running", and exits 0
     # having started nothing on the new ports, while the sites queue for hours against
-    # a Flower server that is not there.
+    # an aggregator that is not there.
     output_dir: str = ""
     dump_base: str = ""  # default: read dump_folder out of the toml
     chain_lead_s: float = 0.0
@@ -260,7 +260,7 @@ def emit(plan: Plan, calibration, emit_cfg: EmitConfig | None = None,
             f"add PWW_FRESH_RUN=1 to the aggregator line and "
             f"PWW_FRESH_RUN=1,PWW_FRESH_DELETE=1 to each site line by hand.")
 
-    # The aggregator first, because a site that connects to nothing gets a Flower
+    # The aggregator first, because a site that connects to nothing gets a
     # connect error, and because NUM_ROUNDS is sized off this plan.
     central = [f"NUM_ROUNDS={plan.recommended_num_rounds}"]
     # NOT optional, and not the same variables the site lines use. Omitting
@@ -288,7 +288,7 @@ def emit(plan: Plan, calibration, emit_cfg: EmitConfig | None = None,
             f"port, so on a machine already running the default stack this line is a "
             f"silent no-op: it prints 'already running' and exits 0 having started "
             f"nothing on {cfg.darl_port}/{cfg.flower_port}, and both site jobs then "
-            f"spend their queue wait connecting to a Flower server that is not there. "
+            f"spend their queue wait connecting to an aggregator that is not there. "
             f"With the default stack DOWN it is worse: this arm writes its lease table "
             f"and snapshot into the SAME runs/darl as the 29510 arm. Re-run with "
             f"--output-dir <dir> (and pass BLOB_PORT too, as RUNBOOK_DCLT.md does).")
@@ -304,7 +304,7 @@ def emit(plan: Plan, calibration, emit_cfg: EmitConfig | None = None,
                  f"including solo ones consumes one. This plan starts "
                  f"{plan.timeline.attempts_used}; {plan.recommended_num_rounds} leaves "
                  f"margin, and too high costs nothing. NUM_ROUNDS is applied only when "
-                 f"the Flower server is actually (re)started -- if one is already "
+                 f"the aggregator is actually (re)started -- if one is already "
                  f"running the script skips it and this value is silently ignored."
                  + port_warning
                  + ("" if fresh else no_fresh_note))))
@@ -334,7 +334,7 @@ def emit(plan: Plan, calibration, emit_cfg: EmitConfig | None = None,
                 exports.append(("PWW_VAL_WINDOWS", str(cfg.val_windows)))
             if multi_lane:
                 # REPLICA is never emitted without a matching PWW_DUMP: --replica
-                # separates the DARL cluster id, the Flower client id and the delta-blob
+                # separates the DARL cluster id, the round client id and the delta-blob
                 # key, but NOT dump_folder, so two lanes would still share one DCP
                 # checkpoint, one blob-staging directory and one tb directory.
                 # The dump carries the LANE ID, not just the index: run_train.sh

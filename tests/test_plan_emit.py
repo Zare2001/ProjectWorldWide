@@ -284,7 +284,7 @@ def _():
 
 @check("REPLICA is never emitted without a matching PWW_DUMP")
 def _():
-    """--replica separates the DARL cluster id, the Flower client id and the delta-blob
+    """--replica separates the DARL cluster id, the round client id and the delta-blob
     key, but NOT dump_folder: two lanes would still share one DCP checkpoint, one
     blob-staging directory and one tb directory.
 
@@ -375,7 +375,7 @@ def _():
     silent no-op: it finds the default stack's live darl.pid/flower.pid, prints
     'already running' and 'successfully launched', and exits 0 having started nothing
     on the new ports -- and both site jobs then spend their whole queue wait (7.7 h
-    for Snellius here) connecting to a Flower server that is not there. With the
+    for Snellius here) connecting to a round server that is not there. With the
     default stack down it is worse: the two arms share one state directory. The
     repo's own second-arm runbook (RUNBOOK_DCLT.md) passes PWW_OUTPUT_DIR alongside
     the ports; the planner emitted two of the four.

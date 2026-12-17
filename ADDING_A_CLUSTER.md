@@ -184,4 +184,4 @@ around it.
 | tokenizer sha256 mismatch | tokenizer directory is not byte-identical |
 | `num_windows` mismatch | corpus was regenerated locally instead of copied |
 | 401 | wrong or stale DARL token |
-| transport mismatch | `flower.transport` differs from the server's |
+| `flower.transport` / `flower.protocol` not supported | the config sets something other than `blob` / `http`; delete both lines (the `[flower]` section name is historical, nothing uses Flower any more) |

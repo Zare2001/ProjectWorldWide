@@ -140,5 +140,4 @@ space_seed = 42
 [flower]
 enable = true
 server_address = ""
-transport = "inline"
 wire_dtype = "bfloat16"

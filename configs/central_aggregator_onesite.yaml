@@ -23,9 +23,7 @@ server-momentum: 0.9
 # The one difference. By default a round with one contributor uses eta = 1.0, and in
 # this run every round has one contributor, so the default would run the whole
 # experiment with a different outer step from the two-site run it is compared with.
-# false keeps eta = 0.7 in every round. The rule exists on the inline transport only,
-# so on blob/HTTP this line changes nothing; it is set so the run stays correct if it
-# is ever restarted inline.
+# false keeps eta = 0.7 in every round.
 solo-full-step: false
 
 # 200 merged rounds are needed (20,000 steps at H=100). Rounds are attempts, not

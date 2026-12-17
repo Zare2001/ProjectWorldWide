@@ -64,7 +64,7 @@
 [job]
 dump_folder = "./outputs/qwen3-0.6b-c4-central"
 description = "Qwen3 0.6B C4 central comparison run (DARL-leased, single-node)"
-# Adds the [darl] and [flower] sections to torchtitan's JobConfig.
+# Adds the [darl] and [flower] (cross-site round) sections to torchtitan's JobConfig.
 custom_config_module = "pww.titan.config"
 
 [experimental]
@@ -135,7 +135,7 @@ enable = true
 dataset = "c4_test"
 dataset_path = "./third_party/torchtitan/tests/assets/c4_test"
 # 100, so the held-out curve has the same resolution as the DiLoCo run's. There, the
-# central node evaluates once per Flower round -- every darl.inner_steps = 100 steps --
+# central node evaluates once per round -- every darl.inner_steps = 100 steps --
 # and it is not a configurable frequency. At the 500 this used to carry, the two eval
 # series had one point of the baseline for every five of the DiLoCo run, which makes the
 # comparison chart read as noise where it is really sampling.
@@ -172,7 +172,6 @@ space_seed = 42
 # Disabled for central comparison run -- continuous training on 1 node.
 enable = false
 server_address = ""
-transport = "inline"
 # Inert here (nothing crosses a wire), and kept equal to the DiLoCo config so the two
 # files diff to exactly one line.
 wire_dtype = "bfloat16"

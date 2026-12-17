@@ -1,4 +1,4 @@
-"""What one Flower round costs, and how many inner steps it runs.
+"""What one round costs, and how many inner steps it runs.
 
 THE ONE STRUCTURAL FACT: a round is a barrier. The inner phase is a MAX over the
 live sites and the non-training overhead is a SUM over them. Everything the planner
@@ -270,7 +270,7 @@ def round_cost(
 ) -> RoundCost:
     """Wall-clock, tokens and DARL blocks of one round.
 
-    `eval_only` is a lane that connected mid-round: Flower's configure_evaluate
+    `eval_only` is a lane that connected mid-round: the strategy's configure_evaluate
     samples it before configure_fit ever does, so it pays the evaluate barrier that
     round and contributes nothing to the merge. Measured at latejoin round 98
     (`configure_fit: sampled 1`, then `configure_evaluate: sampled 2`).

@@ -55,13 +55,6 @@ jensen-hi: 0.06
 # the floor for the whole stable-LR phase.
 jensen-warmup-rounds: 5
 
-# Every 5th merge the evaluate phase scores the PLAIN average (theta_bar)
-# instead of the momentum-stepped global, logged as jensen/pure_* -- the
-# uncontaminated harvest measurement. The gap between jensen/pure_gap and the
-# neighbouring jensen/gap points is the Nesterov outer step's contribution,
-# which late in a QSR run can otherwise mimic basin fracture (pseudo-gradients
-# grow like 1/eta). The published global model is untouched.
-pure-eval-every: 5
 
 # Attempts, not merges. The step budget is the clients' training.steps = 20,000;
 # at H in [100, 500] that is ~40..200 merges, and failed rounds burn numbers too.

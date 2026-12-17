@@ -32,7 +32,7 @@
 #
 # A fresh start needs BOTH halves. The coordinator below is always --fresh (it is new every
 # job); the checkpoint is not, because torchtitan resumes from the config's dump folder
-# whether or not Flower is involved:
+# whether or not a central aggregator is involved:
 #
 #     PWW_FRESH_RUN=1 sbatch --export=ALL,PWW_FRESH_RUN -A $PWW_ACCOUNT \
 #         scripts/lumi/job_titan_central.sh

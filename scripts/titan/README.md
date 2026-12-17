@@ -21,14 +21,14 @@ re-established at the new version rather than assumed: both sites should end up 
 the **same torch minor version** (2.9.x against 2.9.x), even though one is ROCm and
 one is CUDA.
 
-The existing ResNet/CIFAR and HuggingFace LLM paths keep working on 2.7.1,
-untouched. The two environments coexist; nothing is migrated.
+The existing ResNet/CIFAR path keeps working on 2.7.1, untouched. The two
+environments coexist; nothing is migrated.
 
 ## What is *not* needed
 
 torchtitan can drive DiLoCo through **torchft** (`fault_tolerance.semi_sync_method
 = "diloco"`) plus a Lighthouse process for quorum. This repo does not, because
-Flower + FedMom already does the outer step, and running both would be two
+the central aggregator's FedMom already does the outer step, and running both would be two
 implementations of the same thing fighting over the same weights.
 
 That removes real work. torchft ships a compiled Rust extension and PyPI's
@@ -94,8 +94,8 @@ between them:
 | **A site joins at round 400** | No special handling. It receives the current global model before it trains, so it cannot contribute an update derived from a stale or freshly-initialised model. |
 | **A site is killed at walltime** | Its delta is rejected next time by the generation check rather than averaged in stale. DARL separately returns its uncommitted blocks to the pool. |
 
-The trap worth naming: `min-clients` gates whether a round *starts*, and Flower blocks
-in the client manager until that many are connected. `round-timeout` does **not** bound
+The trap worth naming: `min-clients` gates whether a round *starts*, and the round
+driver waits until that many sites are live. `round-timeout` does **not** bound
 that wait — it only bounds waiting for results once a round has begun. So
 `min-clients: 2` means that while Snellius sits in the queue, LUMI connects and idles
 and the run makes no progress at all. That is why the default here is 1.
@@ -126,22 +126,9 @@ which reports the merge round and, per cluster, when it joined, when it was last
 how many rounds it contributed, how many tokens, and how many stale deltas were
 rejected.
 
-## Weight transport, and the >1B ceiling
+## Weight transport
 
-Two transports. `TRANSPORT` on the start script picks it, and every cluster's
-`flower.transport` must match or the client refuses the round with the mismatch spelled
-out.
-
-**`inline`** (default) — weights ride inside the Flower gRPC message. One moving part.
-gRPC caps a single message at 2 GiB, and no setting raises it:
-
-| Model | float16 | Fits inline? |
-|---|---|---|
-| 0.6B | 1.2 GiB | yes |
-| 1.7B | 3.4 GiB | no |
-| 8B+ | 16 GiB+ | no |
-
-**`blob`** — the message carries a name; the bytes go over HTTP to
+One transport. A round message carries a blob name; the bytes go over HTTP to
 `pww.central.blobstore` on port 29512. No size ceiling. Both sides stream one tensor at
 a time, so memory is a small multiple of the **largest single tensor** (the embedding)
 rather than of the model:
@@ -152,10 +139,10 @@ rather than of the model:
 8B   per-tensor stream    ~4 GiB                   ~17 GiB
 ```
 
-That difference is the whole reason blob mode exists — a whole-model all-gather at 70B
+That difference is the whole reason the blob store exists — a whole-model all-gather at 70B
 is 1.1 TB of host RAM across a node, and the naive server-side merge is 840 GB.
 
-Central node **disk** becomes the binding constraint instead of RAM:
+Central node **disk** is the binding constraint instead of RAM:
 
 ```
 resident   global model + momentum buffer   2 x params x 4 bytes (float32)
@@ -177,10 +164,10 @@ exactly that reason. Watch `drift_ratio` in the round logs: it is the local upda
 norm over the weights' own norm, and if it climbs toward 1 the replicas are diverging
 faster than averaging can reconcile and H is too large.
 
-Start the central node with out-of-band transport:
+Start the central node:
 
 ```bash
-AGGREGATOR_CONFIG=configs/central_aggregator_titan.yaml TRANSPORT=blob \
+AGGREGATOR_CONFIG=configs/central_aggregator_titan.yaml \
 NUM_SAMPLES=<windows> BLOCK_SIZE=1024 SEED=42 \
     ./scripts/central_node/start_central_services.sh
 ```
@@ -197,7 +184,6 @@ scripts/titan/tokenize_c4.sh --dataset c4 --seq-len 2048 --max-files 32
 
 # once, on the central VM -- NUM_SAMPLES is the *window* count that
 # tokenize_c4.sh printed, and these are environment variables, not flags.
-# Add TRANSPORT=blob for any model above ~1B.
 AGGREGATOR_CONFIG=configs/central_aggregator_titan.yaml \
 NUM_SAMPLES=<windows> BLOCK_SIZE=1024 SEED=42 \
     ./scripts/central_node/start_central_services.sh
@@ -217,7 +203,8 @@ absorbs the second whenever it appears.
 
 Validate one site on its own first -- `configs/titan/qwen3_0.6b_smoke.toml` runs the
 whole local half (FSDP2, DARL leasing, checkpoint, commit ordering) with
-`flower.enable = false`, so it needs no central node and no WAN.
+`flower.enable = false` (the `[flower]` section name is historical; nothing uses
+Flower any more), so it needs no central node and no WAN.
 
 **Starting over is an action, not the absence of one.** Every one of these resumes by
 default, which is what an HPC job killed at walltime needs -- including the baseline,
@@ -237,7 +224,7 @@ reference; `configs/titan/qwen3_0.6b_c4_central.toml`'s header has the arithmeti
 ```bash
 # no GPUs, no allocation, no torchtitan needed for the second one
 python3 tests/test_titan.py        # shards, DARL leasing exactly-once, wire codec
-python3 tests/test_federation.py   # blob store, elastic membership, both transports
+python3 tests/test_federation.py   # blob store, elastic membership, the round strategy
 ```
 
 `test_federation.py` covers the elasticity claims above directly: zero live replicas

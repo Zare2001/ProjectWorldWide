@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start central node services: DARL Coordinator (port 29510) and Flower Aggregator (port 29511)
+# Start central node services: DARL coordinator (29510), aggregator (29511), blob store (29512)
 # Run on the central Ubuntu cloud VM.
 
 set -euo pipefail
@@ -39,23 +39,22 @@ _remember() {  # $1=file $2=key $3=ERE the value must match entirely
     printf '%s' "${value}"
 }
 
-# TRANSPORT=blob moves weights out of band over HTTP instead of inside the Flower
-# gRPC message, which is required above roughly 1B parameters (gRPC caps a single
-# message at 2 GiB and no setting raises it). It adds a third daemon and needs
-# real disk: the global model and the momentum buffer are resident, plus one
-# delta per site transiently. See scripts/titan/README.md for the arithmetic.
-TRANSPORT="${TRANSPORT:-$(_remember "${LAUNCH_FILE}" TRANSPORT '[a-z]+' || echo inline)}"
-# How the ROUND protocol reaches the sites, as opposed to how the WEIGHTS do.
-#
-#   PROTOCOL=http   the round config and result metrics travel as short HTTP
-#                   request/response calls instead of on one long-lived gRPC stream.
-#
-# For a site whose compute nodes reach us only through an HTTP forward proxy: that
-# proxy carries DARL and the blob store all day without a single failure, and reaps
-# the gRPC stream mid-round every time. Requires TRANSPORT=blob -- the round protocol
-# carries metrics, never weights. Remembered like TRANSPORT so a restart cannot
-# quietly become the other one while the sites still expect this.
-PROTOCOL="${PROTOCOL:-$(_remember "${LAUNCH_FILE}" PROTOCOL '[a-z]+' || echo grpc)}"
+# Weights move out of band through the blob store, and the round protocol is short
+# HTTP calls the sites poll. Those are the only modes: TRANSPORT and PROTOCOL are still
+# read (and remembered in launch.env) so an old launch command keeps working, and a
+# value other than blob/http is refused instead of quietly ignored. The stack needs
+# real disk: the global model and the momentum buffer are resident, plus one delta per
+# site transiently. See scripts/titan/README.md for the arithmetic.
+TRANSPORT="${TRANSPORT:-$(_remember "${LAUNCH_FILE}" TRANSPORT '[a-z]+' || echo blob)}"
+PROTOCOL="${PROTOCOL:-$(_remember "${LAUNCH_FILE}" PROTOCOL '[a-z]+' || echo http)}"
+if [[ "${TRANSPORT}" != "blob" || "${PROTOCOL}" != "http" ]]; then
+    echo "ERROR: TRANSPORT=${TRANSPORT} PROTOCOL=${PROTOCOL} is not supported. The inline" >&2
+    echo "       (gRPC) transport and the gRPC round protocol were removed; only" >&2
+    echo "       TRANSPORT=blob PROTOCOL=http exist. If these came from ${LAUNCH_FILE}," >&2
+    echo "       that stack was started by an older version: pass TRANSPORT=blob" >&2
+    echo "       PROTOCOL=http explicitly, and restart its sites on the same protocol." >&2
+    exit 2
+fi
 # Both under PWW_OUTPUT_DIR by default, and deliberately on the same filesystem:
 # publishing a merged global model into the blob store is then a hard link rather
 # than a copy of up to hundreds of gigabytes.
@@ -72,17 +71,16 @@ DARL_PID_FILE="${STATE_DIR}/darl.pid"
 FLOWER_PID_FILE="${STATE_DIR}/flower.pid"
 BLOB_PID_FILE="${STATE_DIR}/blob.pid"
 # Overridable so parallel stacks (each with its own PWW_OUTPUT_DIR) can share the one
-# venv that is already installed, instead of pip-installing torch+flwr 1.2 GiB per stack:
+# venv that is already installed, instead of pip-installing torch 1.2 GiB per stack:
 #   VENV_DIR=/data/thomasistriplet/zpalanciya/runs/central/.venv
 VENV_DIR="${VENV_DIR:-${STATE_DIR}/.venv}"
-FLOWER_REPO="${FLOWER_REPO:-git+https://github.com/Zare2001/flower.git@fedmom-strategy#subdirectory=framework}"
 
 # The system Python's --user-site packages help bootstrap a from-scratch install (the
 # "lightweight venv" fallback below reuses whatever is already there instead of
 # reinstalling everything), so it is only worth adding when there is no venv here yet.
 # Unconditionally prepending it -- the previous behaviour -- shadowed an ALREADY WORKING
 # venv's own packages with whatever partial/incompatible installs sit in the user site
-# (a stale numpy/wandb built for a different Python minor version broke `import flwr`
+# (a stale numpy/wandb built for a different Python minor version broke the import check
 # behind an opaque "Unknown option: -P" a layer up, because the failure was inside the
 # suppressed `-c "import ..."` check and only the wrong-Python-version symptom surfaced).
 # A working venv's own site-packages must always win for its own interpreter.
@@ -98,7 +96,7 @@ echo " Starting Central Node Aggregator Services"
 echo " Central Node Host: $(hostname -f 2>/dev/null || hostname)"
 echo " Central Node Public IP: 145.38.206.143"
 echo " DARL Port:   ${DARL_PORT}"
-echo " Flower Port: ${FLOWER_PORT}"
+echo " Round Port:  ${FLOWER_PORT}   (aggregator; FLOWER_PORT is its historical name)"
 echo " Transport:   ${TRANSPORT}   (weights)"
 echo " Protocol:    ${PROTOCOL}   (round protocol)"
 if [[ "${TRANSPORT}" == "blob" ]]; then
@@ -121,24 +119,24 @@ echo "========================================================="
 # PYTHONPATH (src/) are unaffected.
 PYTHON_BIN="python3"
 
-if ! "${VENV_DIR}/bin/python3" -P -c "import flwr, torch, wandb" 2>/dev/null; then
-    echo "Installing Flower, PyTorch & WandB into ${VENV_DIR}..."
+if ! "${VENV_DIR}/bin/python3" -P -c "import torch, wandb" 2>/dev/null; then
+    echo "Installing PyTorch & WandB into ${VENV_DIR}..."
     if command -v uv >/dev/null 2>&1; then
         echo "Using uv..."
-        uv pip install --system "${FLOWER_REPO}" torch wandb --extra-index-url https://download.pytorch.org/whl/cpu 2>/dev/null || true
+        uv pip install --system torch wandb --extra-index-url https://download.pytorch.org/whl/cpu 2>/dev/null || true
     elif python3 -m venv "${VENV_DIR}" >/dev/null 2>&1 && [[ -x "${VENV_DIR}/bin/pip" ]]; then
         echo "Using python3 venv..."
-        "${VENV_DIR}/bin/pip" install "${FLOWER_REPO}" torch wandb --extra-index-url https://download.pytorch.org/whl/cpu
+        "${VENV_DIR}/bin/pip" install torch wandb --extra-index-url https://download.pytorch.org/whl/cpu
         PYTHON_BIN="${VENV_DIR}/bin/python3"
     else
-        echo "Creating lightweight venv and installing Flower, PyTorch & WandB into ${VENV_DIR}..."
+        echo "Creating lightweight venv and installing PyTorch & WandB into ${VENV_DIR}..."
         python3 -m venv --without-pip "${VENV_DIR}" >/dev/null 2>&1 || true
         PY_VER=$(python3 -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
         SITE_PKGS="${VENV_DIR}/lib/python${PY_VER}/site-packages"
         mkdir -p "${SITE_PKGS}"
-        python3 -m pip install --target="${SITE_PKGS}" --break-system-packages "${FLOWER_REPO}" torch wandb --extra-index-url https://download.pytorch.org/whl/cpu 2>/dev/null || \
-        python3 -m pip install --target="${SITE_PKGS}" "${FLOWER_REPO}" torch wandb --extra-index-url https://download.pytorch.org/whl/cpu 2>/dev/null || \
-        pip install --target="${SITE_PKGS}" "${FLOWER_REPO}" torch wandb --extra-index-url https://download.pytorch.org/whl/cpu
+        python3 -m pip install --target="${SITE_PKGS}" --break-system-packages torch wandb --extra-index-url https://download.pytorch.org/whl/cpu 2>/dev/null || \
+        python3 -m pip install --target="${SITE_PKGS}" torch wandb --extra-index-url https://download.pytorch.org/whl/cpu 2>/dev/null || \
+        pip install --target="${SITE_PKGS}" torch wandb --extra-index-url https://download.pytorch.org/whl/cpu
         PYTHON_BIN="${VENV_DIR}/bin/python3"
     fi
     PY_VER=$(python3 -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
@@ -205,7 +203,7 @@ DARL_EPOCHS="${DARL_EPOCHS:-1}"
 # --fresh makes the coordinator ignore the snapshot in its state dir and start a new
 # epoch with every block free again. Passing it unconditionally made restarting this
 # script hand out spans that were already trained -- and silently, which is the worst
-# part: the Flower server has no --fresh and DOES resume from its own --state-dir, so
+# part: the aggregator has no --fresh and DOES resume from its own --state-dir, so
 # the merge round picks up where it left off and the restart looks clean while the
 # exactly-once partitioning that is the entire point of the lease table is gone.
 #
@@ -258,7 +256,7 @@ EOF
     exit 2
 fi
 
-# Flower's round budget, overridable without editing the aggregator config.
+# The round budget, overridable without editing the aggregator config.
 #
 # It bounds round *attempts*, not merges: a round in which every site was queued or killed
 # at walltime consumes a round number and advances nothing. So `training.steps /
@@ -345,7 +343,7 @@ else
          "commit and release blocks in this run." >&2
 fi
 
-# 2. Start the blob store (blob transport only)
+# 2. Start the blob store
 SERVER_EXTRA=(--transport "${TRANSPORT}" --protocol "${PROTOCOL}" --run-id "${RUN_ID}"
               ${FRESH_MODEL_EXTRA[@]+"${FRESH_MODEL_EXTRA[@]}"}
               ${NUM_ROUNDS_EXTRA[@]+"${NUM_ROUNDS_EXTRA[@]}"})
@@ -365,37 +363,23 @@ if [[ "${ENABLE_TRACKIO:-0}" == "1" ]] || [[ "${PWW_TRACKER:-}" == "trackio" ]] 
     [[ -n "${TRACKIO_SPACE_ID:-}" ]] && SERVER_EXTRA+=(--trackio-space-id "${TRACKIO_SPACE_ID}")
     [[ -n "${TRACKIO_SERVER_URL:-}" ]] && SERVER_EXTRA+=(--trackio-server-url "${TRACKIO_SERVER_URL}")
 fi
-if [[ "${PROTOCOL}" == "http" && "${TRANSPORT}" != "blob" ]]; then
-    echo "ERROR: PROTOCOL=http requires TRANSPORT=blob. The HTTP round protocol carries" >&2
-    echo "       round config and metrics only; inline would put the whole model in a" >&2
-    echo "       control message, which is the thing it exists to avoid." >&2
-    exit 2
-fi
-
-if [[ "${TRANSPORT}" == "blob" ]]; then
-    mkdir -p "${BLOB_ROOT}" "${GLOBAL_STATE_DIR}"
-    if [[ -f "${BLOB_PID_FILE}" ]] && kill -0 "$(cat "${BLOB_PID_FILE}")" 2>/dev/null; then
-        echo "Blob store already running (PID $(cat "${BLOB_PID_FILE}"))."
-    else
-        echo "Starting blob store on port ${BLOB_PORT} (root ${BLOB_ROOT})..."
-        nohup "${PYTHON_BIN}" -P -m pww.central.blobstore \
-            --port "${BLOB_PORT}" \
-            --root "${BLOB_ROOT}" > "${STATE_DIR}/blob.log" 2>&1 &
-        echo $! > "${BLOB_PID_FILE}"
-        echo "Blob store started (PID $(cat "${BLOB_PID_FILE}"))."
-        sleep 1
-    fi
-    SERVER_EXTRA+=(--state-dir "${GLOBAL_STATE_DIR}" --blob-root "${BLOB_ROOT}" --blob-url "${BLOB_URL}")
+mkdir -p "${BLOB_ROOT}" "${GLOBAL_STATE_DIR}"
+if [[ -f "${BLOB_PID_FILE}" ]] && kill -0 "$(cat "${BLOB_PID_FILE}")" 2>/dev/null; then
+    echo "Blob store already running (PID $(cat "${BLOB_PID_FILE}"))."
 else
-    # Durable state is useful even inline: it is what lets this process restart, and
-    # lets the server start before any cluster is out of the Slurm queue.
-    mkdir -p "${GLOBAL_STATE_DIR}"
-    SERVER_EXTRA+=(--state-dir "${GLOBAL_STATE_DIR}")
+    echo "Starting blob store on port ${BLOB_PORT} (root ${BLOB_ROOT})..."
+    nohup "${PYTHON_BIN}" -P -m pww.central.blobstore \
+        --port "${BLOB_PORT}" \
+        --root "${BLOB_ROOT}" > "${STATE_DIR}/blob.log" 2>&1 &
+    echo $! > "${BLOB_PID_FILE}"
+    echo "Blob store started (PID $(cat "${BLOB_PID_FILE}"))."
+    sleep 1
 fi
+SERVER_EXTRA+=(--state-dir "${GLOBAL_STATE_DIR}" --blob-root "${BLOB_ROOT}" --blob-url "${BLOB_URL}")
 
-# 3. Start Flower Aggregator Server
+# 3. Start the aggregator server
 if [[ -f "${FLOWER_PID_FILE}" ]] && kill -0 "$(cat "${FLOWER_PID_FILE}")" 2>/dev/null; then
-    echo "Flower server already running (PID $(cat "${FLOWER_PID_FILE}"))."
+    echo "Aggregator already running (PID $(cat "${FLOWER_PID_FILE}"))."
 else
     # Overridable so a torchtitan/Qwen3 run can use its own strategy settings --
     # notably server-momentum, which configs/central_aggregator.yaml pins to 0.0
@@ -406,7 +390,7 @@ else
         echo "ERROR: aggregator config not readable: ${AGGREGATOR_CONFIG}" >&2
         exit 1
     fi
-    echo "Starting Flower Aggregator Server on port ${FLOWER_PORT} (${AGGREGATOR_CONFIG})..."
+    echo "Starting the aggregator on port ${FLOWER_PORT} (${AGGREGATOR_CONFIG})..."
     # --darl-port from this script, not from the config file: the server settles DARL
     # commits with the coordinator on that port, and it must be the one started above.
     nohup "${PYTHON_BIN}" -P -m pww.central.server \
@@ -417,11 +401,11 @@ else
     echo $! > "${FLOWER_PID_FILE}"
     sleep 2
     if ! kill -0 "$(cat "${FLOWER_PID_FILE}")" 2>/dev/null; then
-        echo "ERROR: Flower server exited immediately. Last lines of ${STATE_DIR}/flower.log:" >&2
+        echo "ERROR: the aggregator exited immediately. Last lines of ${STATE_DIR}/flower.log:" >&2
         tail -n 20 "${STATE_DIR}/flower.log" >&2
         exit 1
     fi
-    echo "Flower server started (PID $(cat "${FLOWER_PID_FILE}"))."
+    echo "Aggregator started (PID $(cat "${FLOWER_PID_FILE}"))."
     # Same rule as the geometry: only record a launch that survived its liveness check.
     # The ports are recorded so stop_central_services.sh can free THIS stack's
     # ports without being told them again. Its fuser -k fallback otherwise runs

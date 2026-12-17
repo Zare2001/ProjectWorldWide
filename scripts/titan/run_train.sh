@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch a torchtitan + DARL (+ Flower) run. Site- and topology-agnostic.
+# Launch a torchtitan + DARL (+ cross-site rounds) run. Site- and topology-agnostic.
 #
 # Runs INSIDE the site environment -- the container on LUMI, the venv on Snellius
 # -- which env.sh arranges via PWW_LAUNCH. Called either directly on a login node
@@ -150,7 +150,7 @@ echo "rendezvous  : ${RDZV_ENDPOINT}"
 #
 # Applies to the DiLoCo job and the central baseline alike. The baseline resumes from its
 # own dump folder exactly the same way -- torchtitan's checkpointer does not know or care
-# whether a Flower server is involved -- so a baseline resubmitted without this silently
+# whether a central aggregator is involved -- so a baseline resubmitted without this silently
 # continues the previous one at its old LR position, on a coordinator whose block space
 # was just reset to epoch 0. That produces a plausible-looking curve of a run that is
 # neither the old one nor a new one.
@@ -202,7 +202,7 @@ overrides=()
 
 # --- gradient accumulation: let a fast site fill the round instead of idling -----
 #
-# The Flower round is a barrier: DiLoCo's outer step averages every participant's delta,
+# The round is a barrier: DiLoCo's outer step averages every participant's delta,
 # so the round cannot close until the slowest site delivers. That barrier cannot be
 # removed without changing the algorithm. What *can* be removed is the idling at it.
 #
@@ -658,7 +658,7 @@ ranks       : ${NPROC} x ${NNODES} node(s)
 rendezvous  : ${RDZV_ENDPOINT}
 tokenizer   : ${TOKENIZER:-<from config>}
 shards      : ${SHARDS:-<from config>}
-central     : ${CENTRAL} (darl ${DARL_PORT}, flower ${FLOWER_PORT})
+central     : ${CENTRAL} (darl ${DARL_PORT}, round ${FLOWER_PORT})
 overrides   : ${overrides[*]:-<none>} ${EXTRA[*]:-}
 EOF
 echo "=============================================================="

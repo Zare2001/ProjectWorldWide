@@ -72,11 +72,6 @@ python3 -m pip install -c "${CONSTRAINT}" \
     transformers \
     "huggingface_hub[cli]"
 
-# The Flower client half. The FedMom strategy lives on the central node, but the
-# client needs flwr here.
-echo "installing flwr..."
-python3 -m pip install -c "${CONSTRAINT}" "flwr>=1.20"
-
 rm -f "${CONSTRAINT}"
 
 echo

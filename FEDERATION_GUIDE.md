@@ -5,27 +5,30 @@ first-time setup included. This file is the reference behind it: what each knob 
 why the choices are what they are, and how to read the output. Every runbook step links
 back to a section here, so the reasoning lives in one place and the commands in the other.
 
-There are **two client paths** and they share the whole central node:
+There is **one client path**:
 
-| | inner loop | model | config | when |
-|---|---|---|---|---|
-| **torchtitan** | `pww.titan.train` | Qwen3, FSDP2 | `configs/titan/*.toml` | new work; the only path that scales past ~1B |
-| **legacy HF** | `pww.train_llm_flower` | GPT-2 / LLaMA via `AutoModel` | `configs/llm_*.yaml` | existing runs; torch 2.7.1 |
+| | inner loop | model | config |
+|---|---|---|---|
+| **torchtitan** | `pww.titan.train` | Qwen3, FSDP2 | `configs/titan/*.toml` |
 
-The torchtitan path needs its own environment (torch >= 2.9) — see
+It needs its own environment (torch >= 2.9) — see
 [scripts/titan/README.md](scripts/titan/README.md) and set that up first.
 
 ---
 
 ## 1. What runs on the central node
 
-Three daemons. The third only starts when you ask for blob transport.
+Three daemons, always all three.
 
 | service | protocol | port | needed for |
 |---|---|---|---|
-| DARL lease coordinator | HTTP/JSON | `29510` | always |
-| Flower aggregator (`PWWFedMom`) | gRPC | `29511` | always |
-| Blob store | HTTP | `29512` | models above ~1B only |
+| DARL lease coordinator | HTTP/JSON | `29510` | leasing |
+| Aggregator (`PWWFedMom`) | HTTP/JSON | `29511` | the round protocol: sites poll `/join`, `/poll`, `/result` |
+| Blob store | HTTP | `29512` | the weights: every global model down, every delta up |
+
+The aggregator's port is still set through `FLOWER_PORT` (`PWW_FLOWER_PORT` at a site),
+its log is `flower.log`, and the site-side TOML section is `[flower]`. Those names are
+historical; nothing uses Flower or gRPC any more.
 
 Security-group rules must open these to **subnets, not single IPs** — LUMI
 `193.167.209.128/26`, Snellius `145.136.0.0/16` — because login and compute nodes
@@ -33,26 +36,18 @@ have different addresses within them.
 
 ### The aggregation strategy is in this repo
 
-`src/pww/central/strategy.py` implements `PWWFedMom` directly on top of Flower's
-`FedAvg`. It does **not** use the `FedMom` strategy from the
-`Zare2001/flower@fedmom-strategy` fork: that one keeps the global weights and the
-momentum buffer in Python attributes, which rules out surviving a restart, starting
-a run before any site connects, and out-of-band weight transport. If the fork is
-installed, the server logs that it is being ignored and carries on. Plain upstream
-`flwr` is enough.
+`src/pww/central/strategy.py` implements `PWWFedMom` itself, with no framework
+underneath. The global weights and the momentum buffer live on disk in `--state-dir`
+rather than in Python attributes, which is what allows surviving a restart, starting
+a run before any site connects, and out-of-band weight transport. The round loop that
+drives it is `src/pww/central/httpround.py`.
 
 ### Start, check, stop
 
 ```bash
 cd ~/ProjectWorldWide
 
-# inline transport: weights inside the gRPC message. Fine to ~1B parameters.
 NUM_SAMPLES=<windows> BLOCK_SIZE=1024 SEED=42 \
-AGGREGATOR_CONFIG=configs/central_aggregator_titan.yaml \
-  ./scripts/central_node/start_central_services.sh
-
-# blob transport: weights out of band over HTTP. Required above ~1B.
-TRANSPORT=blob NUM_SAMPLES=<windows> BLOCK_SIZE=1024 SEED=42 \
 AGGREGATOR_CONFIG=configs/central_aggregator_titan.yaml \
   ./scripts/central_node/start_central_services.sh
 
@@ -105,41 +100,27 @@ Two notes on getting this wrong, since neither is obvious:
   count. A resume would refuse, which is the good outcome; the bad one is passing the new
   count *and* the flag while a site still holds the old shards.
 
-### Which transport, and why the choice exists
+### How the weights move
 
-Inline transport all-gathers the full parameter set onto every rank and puts it in
-one gRPC message, capped at **2,147,483,647 bytes** (`2**31 - 1`). That is a protocol
-limit; no `flower.max_message_length` setting moves it. Dividing through, the ceiling
-is exactly:
-
-| wire dtype | ceiling |
-|---|---|
-| `float16` | 1,073,741,823 parameters |
-| `float32` | 536,870,911 parameters |
-
-Measured against the flavors this repo ships configs for, built on the meta device
+The sizes of the flavors this repo ships configs for, built on the meta device
 with the 128k tokenizer's vocabulary padded to 131,328:
 
-| flavor | actual parameters | largest tensor | fp16 wire | fp32 wire | inline? |
-|---|---|---|---|---|---|
-| 0.6B | 709,427,200 | (131328, 1024) | 1.3 GiB | 2.6 GiB | **fp16 only** |
-| 1.7B | 1,947,329,536 | (131328, 2048) | 3.6 GiB | 7.3 GiB | no |
-| 4B | 4,305,911,296 | (131328, 2560) | 8.0 GiB | 16.0 GiB | no |
-| 8B | 8,021,914,624 | (131328, 4096) | 14.9 GiB | 29.9 GiB | no |
-| 14B | 14,557,281,280 | (131328, 5120) | 27.1 GiB | 54.2 GiB | no |
-| 32B | 32,551,097,344 | (131328, 5120) | 60.6 GiB | 121.3 GiB | no |
+| flavor | actual parameters | largest tensor | fp16 wire | fp32 wire |
+|---|---|---|---|---|
+| 0.6B | 709,427,200 | (131328, 1024) | 1.3 GiB | 2.6 GiB |
+| 1.7B | 1,947,329,536 | (131328, 2048) | 3.6 GiB | 7.3 GiB |
+| 4B | 4,305,911,296 | (131328, 2560) | 8.0 GiB | 16.0 GiB |
+| 8B | 8,021,914,624 | (131328, 4096) | 14.9 GiB | 29.9 GiB |
+| 14B | 14,557,281,280 | (131328, 5120) | 27.1 GiB | 54.2 GiB |
+| 32B | 32,551,097,344 | (131328, 5120) | 60.6 GiB | 121.3 GiB |
 
-Two things there are worth knowing before you pick a transport:
+**The names understate the sizes.** The flavor called 0.6B is 709M parameters here
+and 1.7B is 1.95B, because a 131,328-row embedding and output projection are much
+larger than Qwen's own defaults intend. At 0.6B the embedding and output projection
+together are ~38% of the model.
 
-- **Only the 0.6B flavor fits inline at all, and only in float16.** Its float32 wire
-  is 2.6 GiB, over the cap — so `flower.wire_dtype = "float32"` is not a
-  precision-for-bandwidth trade at this size, it simply does not fit.
-- **The names understate the sizes.** The flavor called 0.6B is 709M parameters here
-  and 1.7B is 1.95B, because a 131,328-row embedding and output projection are much
-  larger than Qwen's own defaults intend. At 0.6B the embedding and output projection
-  together are ~38% of the model.
-
-Blob transport instead streams **one tensor at a time**: the client writes
+The weights never travel in a round message. The transport streams **one tensor at a
+time** through the blob store: the client writes
 `local - global` per tensor to a file and HTTP-PUTs it; the server merges per key.
 Peak memory then tracks the largest single tensor — the embedding — not the model,
 so it stops growing once the embedding dimension does:
@@ -156,15 +137,14 @@ the property that makes this approach scale at all. The dense column is what hol
 the global model, the momentum buffer, the weighted mean and one delta per site whole
 in float32 would cost; that is the wall this replaces.
 
-Disk, not RAM, becomes the binding constraint. `GlobalState.log_disk_budget` prints
+Disk, not RAM, is the binding constraint. `GlobalState.log_disk_budget` prints
 the requirement at startup and logs an error if the volume cannot hold it, because
 the alternative is a merge that fails partway through a round.
 
-Both sides must agree. Set `flower.transport` in the run's TOML to match the
-server's `--transport`, or the client refuses the round and says so. This is a
-startup error on purpose: the mismatch is unfixable mid-round, because the inline
-path needs a parameter ordering built from exactly the gather that blob transport
-exists to avoid.
+There is nothing to choose. `flower.transport` and `flower.protocol` are still
+accepted in a TOML (and `--transport` / `--protocol` by the server) so old configs and
+command lines keep working, but only with the values `blob` / `http`; anything else
+is a startup error on both sides.
 
 ---
 
@@ -174,8 +154,8 @@ exists to avoid.
 between a run that survives HPC queues and one that does not, and it is worth being
 precise about why.
 
-`min_clients` gates whether a round *starts*, and Flower blocks inside the client
-manager until that many are connected. `round-timeout` does **not** bound that wait
+`min_clients` gates whether a round *starts*, and the round driver waits until that
+many sites are live. `round-timeout` does **not** bound that wait
 — it only bounds waiting for results once a round has begun. So `min-clients: 2`
 means that while Snellius sits in the queue for six hours, LUMI connects and idles
 and the run makes no progress at all.
@@ -430,7 +410,7 @@ Deliberate departures from the paper:
 
 - **Per-site H (inner steps vary across clusters).** Algorithm 1 has every replica run
   the same H. When clusters have very different throughput — e.g. Snellius at 2.73
-  steps/s vs LUMI at 0.58 steps/s — fixing H = 100 on both means the Flower round
+  steps/s vs LUMI at 0.58 steps/s — fixing H = 100 on both means the round
   barrier forces the fast site to idle for ~137 s out of every 194 s round, reducing
   effective throughput to 101k tok/s out of hardware that can sustain 256k tok/s
   instantaneously. Setting a higher H on the fast site (e.g. H = 200 on Snellius,
@@ -472,8 +452,8 @@ Deliberate departures from the paper:
   The trade-off to know: with `max()`, the slow site's LR advances faster than its own step
   count — 200 schedule steps for 100 optimiser steps at H = 200/100. That is the intended
   reading (the schedule tracks the *run*, not one replica), but it means a slow site sees a
-  decayed LR sooner than it would training alone. The global step is persisted in `meta.json` (blob transport) and in
-  the npz checkpoint meta array (inline transport), so it survives aggregator restarts.
+  decayed LR sooner than it would training alone. The global step is persisted in `meta.json` in the
+  state dir, so it survives aggregator restarts.
 
   **Drift caveat.** Drift scales with H. At H = 100 from scratch, `drift_ratio` was
   already ~0.93 on Snellius. A very aggressive H (e.g. H = 473 to fill the full round)
@@ -494,7 +474,7 @@ export DARL_TOKEN="<token>"
 curl -sS -H "X-DARL-Token: $DARL_TOKEN" http://145.38.206.143:29510/health
 # {"ok": true, "epoch": 0}
 nc -zv 145.38.206.143 29511
-nc -zv 145.38.206.143 29512      # blob transport only
+nc -zv 145.38.206.143 29512
 ```
 
 ### torchtitan path
@@ -507,9 +487,9 @@ DARL_TOKEN="<token>" sbatch scripts/snellius/job_titan_diloco.sh
 ```
 
 Both default to `configs/titan/qwen3_0.6b_c4_diloco.toml`. For a scaling run pass a
-different config; `configs/titan/qwen3_8b_c4_diloco.toml` is already set to blob
-transport. Any `[darl]` or `[flower]` field can be overridden on the command line as
-`--darl.<field>` / `--flower.<field>` without editing the TOML.
+different config, e.g. `configs/titan/qwen3_8b_c4_diloco.toml`. Any `[darl]` or
+`[flower]` field can be overridden on the command line as `--darl.<field>` /
+`--flower.<field>` without editing the TOML.
 
 Before the first run, stage the corpus once — the tokenisation pass is offline and
 one-off:
@@ -521,13 +501,6 @@ one-off:
 ```
 
 That window count is the `NUM_SAMPLES` the central node needs.
-
-### Legacy HuggingFace path
-
-```bash
-DARL_TOKEN="<token>" sbatch scripts/snellius/job_flower_diloco_llm.sh
-DARL_TOKEN="<token>" sbatch scripts/lumi/job_flower_diloco_llm.sh
-```
 
 If Snellius compute nodes cannot reach the central VM directly, tunnel from the
 login node:
@@ -561,8 +534,8 @@ merge round 138: 100 steps, 1,048,576 tokens, loss 2.9143 (ppl 18.44),
 round 138 merged from 2 cluster(s) in 41.3s (peak ~2.1 GiB, lr=0.7, momentum=0.9)
 ```
 
-- **`merge round` is not Flower's round number.** It counts *successful merges*. A
-  Flower round in which every site was killed at walltime consumes a round number
+- **`merge round` is not the round driver's round number.** It counts *successful merges*. A
+  round in which every site was killed at walltime consumes a round number
   and changes nothing; conflating the two makes "how much training has actually
   happened" unanswerable from the logs.
 - **`tokens` per round is the honest number.** A round that trained nothing reports
@@ -843,22 +816,22 @@ constructor and rebuilt by `init_weights`. It must never be sent and never be wr
 | symptom | cause | what to do |
 |---|---|---|
 | server waits, no rounds start | `min-clients: 2` in the aggregator config | set it to 1. Only require 2 if you specifically want to force both sites. |
-| client refuses the round citing transport | `flower.transport` in the TOML disagrees with the server's `--transport` | make them match; restart whichever is wrong. |
+| site exits at startup with `flower.transport=... / flower.protocol=... are not supported` | the TOML sets something other than `blob` / `http` | delete both lines from the `[flower]` section. |
 | `every delta for round N was stale` | all participating sites were requeued and computed against an older global model | expected after a walltime kill. The next round is current. |
 | a site hangs at the end of an epoch | was: a prefetched DARL lease nobody consumed, so the pool looked drained while the session held the missing blocks | fixed — `LeaseSession.acquire` now consumes a pending prefetch instead of waiting on it. Covered by `tests/test_darl.py`. |
 | `dropping cluster X -- tensor N contains nan/inf` | that site's weights are non-finite, usually local divergence or float16 overflow on the wire | the round proceeds without it and the global model is untouched. Read that site's own training loss: this is a symptom, not the cause. |
 | `step 1: loss became NON-FINITE`, `0 step(s) before it were finite`, on a site's **first** round | was: `scatter_full_state` overwrote the model's non-persistent buffers with uninitialised memory every time it applied incoming weights | fixed — see [the non-persistent buffer trap](#the-non-persistent-buffer-trap). A nan on the *first* microbatch after a weight application is always the weights, never the data or the learning rate. |
 | training loss far *below* the held-out loss (e.g. 1.97 against 8.35) | was: the per-round loss summed torchtitan's already-rescaled microbatch losses, so it read low by exactly `PWW_GRAD_ACCUM` | fixed — see [§3, gradient accumulation](#3-the-outer-step). A training loss several nats under the held-out loss is a unit error, not a generalisation gap. |
 | `Training loss nan` with `merge complete` | was: one non-finite contribution poisoned the global model, and every later round was arithmetic on nan | fixed — non-finite contributions are dropped before the merge. If it recurs, one site is diverging and the log now names it. |
-| `Round N failure: ...` | a client raised, or the transport rejected its reply | the reason is now logged. Previously only the count was, which is why an 18-round failure loop had no diagnosable cause. |
+| `Round N failure: ...` | a client raised, stopped heartbeating mid-round, or returned no result within the round timeout | the reason is now logged. Previously only the count was, which is why an 18-round failure loop had no diagnosable cause. |
 | `held-out loss spread N nats across clusters` | either a site is not applying the weights it was sent, or the sites are not scoring the same data | check `validation.steps`/`PWW_VAL_WINDOWS` and the eval token counts first; equal counts mean the model is the suspect. |
-| `outgoing parameters are N GiB ... gRPC's 2 GiB cap` | the wire dtype makes the message too large | lower `flower.wire_dtype`, or move to `transport=blob`. Previously this failed the send with no stated cause and wedged the run. |
+
 | `blob store: 507` | the volume behind `--blob-root` is below its reserve | point `--state-dir`/`BLOB_ROOT` at a larger volume. `GlobalState.log_disk_budget` prints the requirement at startup. |
 | lease expiry after a walltime kill | Slurm killed a site mid-epoch | self-healing: uncommitted blocks return to the pool on TTL expiry, and the surviving site finishes the epoch. Releasing on SIGTERM makes it milliseconds instead of a full TTL. |
 | `Watchdog caught collective operation timeout: ... BROADCAST, NumelIn=1 ... 300000ms`, stack through `run_worker_loop`, whole site dies by SIGABRT mid-run | was: the worker ranks waited out the round barrier inside a NCCL broadcast on the **default** process group, whose CUDA watchdog runs at `comm.init_timeout_seconds` (300s). A fast site legitimately idles at the barrier for the slow site's remaining phase plus the merge — Snellius's ~4.5–5 min wait cleared 300s on round 26 of the first 20k run and its own watchdog killed it. An earlier fix raised the timeout for exactly this symptom, but `set_pg_timeouts` touches the mesh groups and the command broadcast rode the default group | fixed — control-plane broadcasts now ride a dedicated **gloo** group (no CUDA watchdog, no GPU involvement, own timeout at 4× the round timeout). Mitigation on a build without the fix: `-- --comm.init_timeout_seconds 1800` at submit time, which sets the default group's timeout directly. |
 | `Connection refused` on 29511 | daemons not running | `./scripts/central_node/start_central_services.sh` |
 | `503 cluster_busy` at startup | another live process holds this cluster id — a second concurrent job at the same site, or a requeue whose predecessor died hard and whose leases have not expired yet | pass `--replica a` / `--replica b` to give each job its own id. If it is a requeue, it clears itself within one TTL. See above. |
-| `N clients reported as cluster X` in the aggregator log | two Flower clients using one cluster id, on a run with no DARL coordinator to refuse it | same fix. That round's contributions under that id were dropped rather than merged wrongly. |
+| `N clients reported as cluster X` in the aggregator log | two round clients using one cluster id, on a run with no DARL coordinator to refuse it | same fix. That round's contributions under that id were dropped rather than merged wrongly. |
 
 ---
 
@@ -920,8 +893,8 @@ Three things that are **not** per-site, and where the time actually goes:
   Copy them rather than regenerating: `tokenizer.sha256` feeds the manifest
   digest, so a file regenerated under a different `transformers` version is
   refused at registration. See [RUNBOOK.md](RUNBOOK.md) Part 1.
-- **Reachability.** The compute nodes must reach the central VM on 29510 and
-  29511. Test it from a login node before spending a queue slot.
+- **Reachability.** The compute nodes must reach the central VM on 29510,
+  29511 and 29512. Test it from a login node before spending a queue slot.
 
 Nothing on the central node changes. `min-clients: 1` means a third site is
 sampled as soon as it connects, `configure_fit` hands it the current global model
@@ -940,7 +913,7 @@ pww_run python3 tests/test_darl.py
 pww_run python3 tests/test_titan.py        # needs third_party/torchtitan on the path
 ```
 
-`test_federation.py` needs neither torchtitan nor GPUs — only `torch` and `flwr` —
+`test_federation.py` needs neither torchtitan nor GPUs — only `torch` —
 so it runs on the central node directly:
 
 ```bash
@@ -950,7 +923,7 @@ python3 tests/test_federation.py
 | suite | checks | covers |
 |---|---|---|
 | `test_darl.py` | 47 | lease state machine with an injected clock; a real coordinator over a socket; exactly-once coverage under concurrent clusters; the prefetch/acquire race; incarnation, requeue and release scoping |
-| `test_titan.py` | 22 | the token shard format, the DARL dataloader's exactly-once coverage across ranks, the inline wire codec including the bfloat16 bit-pattern hop, the scatter key set that must not include non-persistent buffers, config feasibility |
+| `test_titan.py` | 22 | the token shard format, the DARL dataloader's exactly-once coverage across ranks, the parameter wire codec including the bfloat16 bit-pattern hop, the scatter key set that must not include non-persistent buffers, config feasibility |
 | `test_federation.py` | 48 | blob store over real HTTP; 0/1/N live replicas; restart durability; stale-delta rejection; mismatched-model refusal; duplicated cluster ids; metric pooling; the outer step against `SGD(nesterov=True)`; the QSR per-round H schedule and Jensen-gauge controller (see DCLT_ARM.md) |
 | `test_local.py` | 28 | config parsing, checkpointing, the single-site pieces |
 | `test_diloco_gloo.py` | 14 | the DiLoCo collectives over multi-process gloo, two replica layouts |

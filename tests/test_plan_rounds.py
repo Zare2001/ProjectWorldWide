@@ -6,7 +6,7 @@ No network, no cluster, no scanner, no torch. Everything here is pure arithmetic
 frozen dataclasses, so every expected number is written as a literal with its
 derivation in a comment beside it.
 
-THE ONE THING THIS FILE EXISTS TO PIN: a Flower round is a barrier, so the inner
+THE ONE THING THIS FILE EXISTS TO PIN: a round is a barrier, so the inner
 phase is a MAX over the live sites and the non-training overhead is a SUM over them.
 
     period(S) = H * max_i(a_i * step_i)  +  o_merge  +  sum_i o_i(g_i)
@@ -302,7 +302,7 @@ def _():
 
 @check("a lane that joined mid-round pays the evaluate barrier and nothing else")
 def _():
-    """Flower's configure_evaluate samples a newcomer before configure_fit ever does,
+    """The strategy's configure_evaluate samples a newcomer before configure_fit ever does,
     so its first act is an EVALUATE and it contributes nothing to that merge. Billing
     it for a fit transport it never did would overstate the cost of a late join."""
     base = round_cost([snellius()], inner_steps=100, calibration=CAL, balance=False)

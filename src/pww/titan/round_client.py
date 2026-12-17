@@ -1,30 +1,24 @@
-"""The Flower half of the cross-site outer step, over either transport.
+"""The site half of the cross-site outer step.
 
-One DiLoCo inner phase is one Flower `fit` call: take the global weights, run H local
-steps, hand back what changed. `trainer.FederatedTrainer` runs the phase and knows
-nothing about Flower; this module moves the weights.
+One DiLoCo inner phase is one `fit` call: take the global weights, run H local steps,
+hand back what changed. `trainer.FederatedTrainer` runs the phase and knows nothing
+about the round protocol; this module moves the weights.
 
-Two transports, and the server picks per round
-----------------------------------------------
-``inline``  weights ride inside the gRPC message as numpy arrays. Simple, and hard
-            capped by gRPC's 2 GiB per-message limit -- roughly 1B parameters in
-            float16, and no setting raises it. `_check_transport_ceiling` runs that
-            arithmetic at startup so an oversized model fails immediately with the
-            numbers rather than as a truncated message mid-round.
-``blob``    the message carries a blob *name*; the bytes go over HTTP to the central
-            blob store, and both sides stream one tensor at a time. No size ceiling,
-            and peak host memory is a small multiple of the largest single tensor
-            instead of the whole model -- which is the difference between 7B working
-            and not.
+Weights move out of band
+------------------------
+A round's `config` carries a blob *name*; the bytes go over HTTP to the central blob
+store, and both sides stream one tensor at a time. There is no size ceiling, and peak
+host memory is a small multiple of the largest single tensor instead of the whole
+model -- which is the difference between 7B working and not.
 
-The client obeys whatever the round's `config` says, so switching transport is a
-central-node decision and no cluster config has to agree with another.
+`http_round_client.run_http_client` polls the central node and calls `fit` and
+`evaluate` here with whatever config the round carries.
 
 Rank topology
 -------------
-Only global rank 0 speaks gRPC and HTTP. Every other rank waits on a broadcast that
+Only global rank 0 speaks HTTP. Every other rank waits on a broadcast that
 says which collectives to enter next, and with which file paths. The weights themselves
-never cross the process group: in blob mode every rank reads the same file from shared
+never cross the process group: every rank reads the same file from shared
 scratch, which is cheaper than broadcasting a model that is already on local disk.
 
 Staging files therefore have to live somewhere every rank of the job can read -- the
@@ -43,43 +37,32 @@ import math
 from pathlib import Path
 from typing import Any
 
-import flwr as fl
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor
 
 from .. import fedproto as proto
 from ..delta import BlobClient, stream_apply_global, stream_gather_delta, stream_write_full
 from ..logging_utils import get_logger
 from ..tensorio import apply_delta_file
-from .params import (
-    ParameterCodec,
-    as_plain_tensor,
-    gather_full_state,
-    outer_agreement,
-    scatter_full_state,
-)
 from .trainer import FederatedTrainer
 
-logger = get_logger("pww.titan.flower_client")
+logger = get_logger("pww.titan.round_client")
 
 CMD_FIT = "fit"
 CMD_EVAL = "evaluate"
 CMD_STOP = "stop"
 
 
-class DiLoCoFlowerClient(fl.client.NumPyClient):
-    """Flower client whose one `fit` call is one DiLoCo inner phase.
+class DiLoCoRoundClient:
+    """The site's round client: one `fit` call is one DiLoCo inner phase.
 
-    `initial_state` is passed in rather than gathered here because gathering is a
-    collective: every rank has to take part, but only rank 0 constructs this object.
-    `train.py` does the gather on all ranks and hands the result down.
+    Only rank 0 constructs this object; the other ranks mirror its collectives in
+    `run_worker_loop`.
     """
 
     def __init__(
         self,
         federated: FederatedTrainer,
-        initial_state: dict[str, torch.Tensor] | None = None,
         control_group: Any | None = None,
     ) -> None:
         self.federated = federated
@@ -89,21 +72,9 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
         self._control_group = control_group
         cfg = federated.job_config.flower
         self.wire_dtype = cfg.wire_dtype
-        self.declared_transport = cfg.transport
         self.cluster_id = (
             federated.job_config.darl.cluster_id or federated.job_config.darl.site or "pww"
         )
-
-        # None under blob transport: the codec exists to fix a parameter *ordering* for
-        # the inline wire format, and building it needs a full gather of the model --
-        # the very operation blob transport exists to avoid.
-        self.codec = (
-            ParameterCodec.from_state_dict(initial_state, wire_dtype=self.wire_dtype)
-            if initial_state is not None
-            else None
-        )
-        self._inline_checked = False
-        self._reference = initial_state
 
         self._blob: BlobClient | None = None
         self._blob_url = ""
@@ -111,32 +82,9 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
         self._cached_round = -1
         self._marks_pending = False
         self.done = False
-        if self.codec is not None:
-            logger.info(
-                "model: %s tensors, %s parameters | cluster %r | transport %s",
-                f"{len(self.codec.keys):,}", f"{self.codec.numel:,}",
-                self.cluster_id, self.declared_transport,
-            )
-        else:
-            logger.info(
-                "cluster %r | transport %s (weights move out of band; the model is "
-                "never gathered whole)", self.cluster_id, self.declared_transport,
-            )
-
-    def _require_transport(self, requested: str) -> None:
-        """Fail loudly on a client/server transport mismatch.
-
-        Not recoverable at this point: under blob transport the client deliberately
-        never built the parameter ordering the inline path needs, and building it
-        mid-round would be a surprise all-gather of the whole model.
-        """
-        if requested == self.declared_transport:
-            return
-        raise RuntimeError(
-            f"transport mismatch: the central node selected {requested!r} but this "
-            f"cluster was configured for {self.declared_transport!r}. Set "
-            f"flower.transport to {requested!r} on every cluster, or restart the "
-            f"server with --transport {self.declared_transport}."
+        logger.info(
+            "cluster %r (weights move out of band; the model is never gathered whole)",
+            self.cluster_id,
         )
 
     # --- staging ----------------------------------------------------------
@@ -157,7 +105,7 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
         url = str(config.get(proto.BLOB_URL, "") or self._blob_url)
         if not url:
             raise RuntimeError(
-                "the central node selected blob transport but sent no blob store URL; "
+                "the central node sent no blob store URL; "
                 "start the server with --blob-url"
             )
         if self._blob is None or url != self._blob_url:
@@ -169,63 +117,17 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
             self._blob_url = url
         return self._blob
 
-    def _check_transport_ceiling(self) -> None:
-        """Only for inline transport, and only once."""
-        if self._inline_checked:
-            return
-        self._inline_checked = True
-        if self.codec is None:
-            # Should be unreachable: _require_transport rejects the mismatch first.
-            raise RuntimeError(
-                "inline transport was requested but no parameter ordering was built. "
-                "Set flower.transport = 'inline' so the client gathers the model at "
-                "startup, or run the server with --transport blob."
-            )
-        limit = self.federated.job_config.flower.max_message_length
-        needed = self.codec.wire_bytes
-        logger.info(
-            "inline transport: %.2f GiB per message (%s)", needed / 2**30, self.wire_dtype
-        )
-        if needed >= limit:
-            raise RuntimeError(
-                f"a full parameter set is {needed / 2**30:.2f} GiB in {self.wire_dtype}, "
-                f"at or above the {limit / 2**30:.2f} GiB gRPC message cap. gRPC cannot "
-                f"carry more than 2 GiB in one message no matter how "
-                f"flower.max_message_length is set. Start the central node with "
-                f"--transport blob to move weights out of band instead."
-            )
-        if needed > 0.8 * limit:
-            logger.warning(
-                "inline messages are at %.0f%% of the gRPC cap; a slightly larger model "
-                "will not fit -- consider --transport blob", 100 * needed / limit,
-            )
+    # --- the two calls a round makes ----------------------------------------
 
-    # --- Flower NumPyClient interface -------------------------------------
-
-    def get_parameters(self, config: dict) -> list:
-        """Only reached under inline transport; blob mode seeds via the init blob."""
-        self._broadcast(CMD_FIT, gather_only=True)
-        self._check_transport_ceiling()
-        return self.codec.encode(gather_full_state(self.trainer.model_parts))
-
-    def set_parameters(self, parameters: list) -> dict[str, torch.Tensor]:
-        state = self.codec.decode(parameters)
-        scatter_full_state(self.trainer.model_parts, state)
-        self._reference = state
-        return state
-
-    def fit(self, parameters: list, config: dict) -> tuple:
-        transport = str(config.get(proto.TRANSPORT, proto.TRANSPORT_INLINE))
-        self._require_transport(transport)
+    def fit(self, config: dict) -> tuple[int, dict]:
+        """Run one inner phase. Returns (tokens trained, metrics)."""
         # A central node that settles DARL commits sends a tag with every round. This
         # round's blocks are then marked pending, and the central node commits them
         # when it merges the update. Without the tag the commit is final, as before.
         tag = config.get(proto.DARL_TAG)
         self._marks_pending = tag is not None
         self.federated.set_pending_tag(None if tag is None else int(tag))
-        if transport == proto.TRANSPORT_BLOB:
-            return self._fit_blob(config)
-        return self._fit_inline(parameters, config)
+        return self._fit_blob(config)
 
     def _apply_round_length(self, config: dict) -> int:
         """Adopt the server's per-round H, if it sent one. Returns what was applied.
@@ -285,31 +187,19 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
     def _wants_local_eval(config: dict) -> bool:
         return str(config.get(proto.LOCAL_EVAL, "")) == "1"
 
-    def evaluate(self, parameters: list, config: dict) -> tuple:
-        transport = str(config.get(proto.TRANSPORT, proto.TRANSPORT_INLINE))
-        self._require_transport(transport)
-        if transport == proto.TRANSPORT_BLOB:
-            reference = self._fetch_global(config)
-            self._broadcast(CMD_EVAL, reference=str(reference))
-            stream_apply_global(self.trainer.model_parts, reference)
-        else:
-            self._broadcast(CMD_EVAL, has_parameters=bool(parameters))
-            if parameters:
-                self.set_parameters(parameters)
+    def evaluate(self, config: dict) -> tuple[float, int, dict]:
+        """Score the global model. Returns (loss, tokens scored, metrics)."""
+        reference = self._fetch_global(config)
+        self._broadcast(CMD_EVAL, reference=str(reference))
+        stream_apply_global(self.trainer.model_parts, reference)
 
         loss, tokens = self.federated.validate()
         if not math.isfinite(loss):
             # Report the real value, not 0.0.
             #
-            # This used to return 0.0 as the loss while putting nan in the metrics, on the
-            # grounds of avoiding a server-side ZeroDivisionError. Two things wrong with
-            # that. The division in Flower's aggregate_evaluate is by sum(num_examples),
-            # which is zero only when *every* client reports zero -- and that case is
-            # guarded on the server -- so a fake loss was never needed to prevent it. And
-            # this strategy does not override aggregate_evaluate, so Flower averages the
-            # returned loss: 0.0 from a diverged cluster is reported as a *perfect* score.
-            # nan is loud; 0.0 looks like success, which is the one thing a broken run must
-            # not look like.
+            # A fake 0.0 from a diverged cluster would be pooled as a *perfect* score.
+            # nan is loud; 0.0 looks like success, which is the one thing a broken run
+            # must not look like.
             #
             # isfinite rather than isnan, because inf is not nan: an infinite loss passed
             # the old check untouched and reached the pooled figure as a real number.
@@ -346,7 +236,7 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
             "perplexity": float(math.exp(min(20.0, loss))),
         }
 
-    # --- blob transport ----------------------------------------------------
+    # --- weights ------------------------------------------------------------
 
     def _blob_delta_dtype(self) -> torch.dtype | str:
         name = (self.wire_dtype or "bfloat16").lower()
@@ -413,7 +303,7 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
         self._cached_round = target_round
         return target
 
-    def _fit_blob(self, config: dict) -> tuple:
+    def _fit_blob(self, config: dict) -> tuple[int, dict]:
         base_round = int(config.get(proto.ROUND, 0))
         run_id = str(config.get(proto.RUN_ID, "pww"))
         staging = self._staging_dir()
@@ -484,7 +374,7 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
                 "uploading a delta", result["steps"], result["exhausted"], result.get("loss"),
             )
             delta_path.unlink(missing_ok=True)
-            return [], 0, metrics
+            return 0, metrics
 
         self._client_for(config).put(delta_name, delta_path)
         metrics[proto.DELTA_BLOB] = delta_name
@@ -493,75 +383,12 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
         delta_path.unlink(missing_ok=True)
 
         self._log_round(result, drift["drift_ratio"], base_round)
-        return [], int(result["tokens"]), metrics
-
-    # --- inline transport --------------------------------------------------
-
-    def _fit_inline(self, parameters: list, config: dict) -> tuple:
-        self._check_transport_ceiling()
-        inner_steps = self._apply_round_length(config)
-        grad_accum = self._apply_grad_accum(config)
-        lr_mult, lr_mult_end = self._apply_lr_mult(config)
-        local_eval = self._wants_local_eval(config)
-        self._broadcast(CMD_FIT, has_parameters=bool(parameters),
-                        global_step=self._global_step_for(config),
-                        inner_steps=inner_steps, local_eval=local_eval,
-                        grad_accum=grad_accum, lr_mult=lr_mult,
-                        lr_mult_end=lr_mult_end)
-        if parameters:
-            self.set_parameters(parameters)
-            self.federated.decay_inner_momentum()
-
-        result = self.federated.run_inner_phase()
-        local = gather_full_state(self.trainer.model_parts)
-
-        # Both sides are normalised, not just the gather. `local` comes from
-        # gather_full_state, which unwraps already; `_reference` is either that same
-        # gather (cold start) or a wire decode (every later round), and on torch 2.9
-        # one of them can still arrive as a DTensor. Subtracting a DTensor from a
-        # plain tensor raises rather than promoting, so a single stray entry fails the
-        # whole outer round -- and the round-1 failure wedges the server, because its
-        # no-results path puts float32 on the wire. Log which keys were wrapped so the
-        # provenance is recorded rather than inferred.
-        stray = [k for k in local if isinstance(self._reference.get(k), DTensor)]
-        if stray:
-            logger.warning(
-                "reference held %d DTensor entries (e.g. %s); unwrapping before the "
-                "delta. Expected plain tensors from gather_full_state/codec.decode",
-                len(stray), ", ".join(stray[:3]),
-            )
-        delta = {
-            key: as_plain_tensor(local[key]).to(torch.float32)
-            - as_plain_tensor(self._reference[key]).to(torch.float32)
-            for key in local
-        }
-        drift = outer_agreement(delta, self._reference)
-
-        metrics = self._round_metrics(result, drift, int(config.get(proto.ROUND, 0)))
-        # Unconditionally when asked -- even on a 0-step round -- because the workers
-        # only see the broadcast flag and will enter the validation collectives.
-        if local_eval:
-            self._local_endpoint_eval(config, metrics)
-        if result["exhausted"]:
-            self.done = True
-        if result["steps"] == 0:
-            logger.warning(
-                "round trained 0 steps (exhausted=%s); reporting 0 tokens so this "
-                "cluster carries no weight in the aggregate", result["exhausted"],
-            )
-            return self.codec.encode(local), 0, metrics
-
-        self._log_round(result, drift["drift_ratio"], metrics[proto.BASE_ROUND])
-        return self.codec.encode(local), int(result["tokens"]), metrics
+        return int(result["tokens"]), metrics
 
     def _round_metrics(
         self, result: dict[str, Any], drift: dict[str, float], base_round: int
     ) -> dict[str, Any]:
         """What this cluster reports for one round, built in exactly one place.
-
-        The two transports used to assemble this dict independently, character for
-        character, which is how the blob path ended up without a metric the inline
-        path had. There is nothing transport-specific in it.
 
         `seq_len` and `dp_degree` are here because the central node cannot derive
         them and was guessing. It divided token counts by a literal 2048 to report a
@@ -633,8 +460,6 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
         self,
         command: str,
         *,
-        has_parameters: bool = False,
-        gather_only: bool = False,
         reference: str = "",
         write_full: bool = False,
         global_step: int = -1,
@@ -646,8 +471,8 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
     ) -> None:
         """Tell the other ranks which collectives to enter, and over which file.
 
-        Every flag here guards a collective. If rank 0 skipped a scatter on an empty
-        parameter list, or read a file the workers did not know about, the job would
+        Every flag here guards a collective. If rank 0 read a file the workers did
+        not know about, the job would
         hang in a mismatched collective rather than fail. Only this small tuple crosses
         the process group -- never the weights.
 
@@ -669,7 +494,7 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
         """
         if dist.is_initialized() and dist.get_world_size() > 1:
             dist.broadcast_object_list(
-                [(command, has_parameters, gather_only, reference, write_full,
+                [(command, reference, write_full,
                   global_step, inner_steps, local_eval, grad_accum, lr_mult, lr_mult_end)],
                 src=0, group=self._control_group,
             )
@@ -681,7 +506,7 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
 def broadcast_stop(control_group: Any | None = None) -> None:
     """Release the workers when rank 0 failed before it had a client to do it.
 
-    `DiLoCoFlowerClient.__init__` and the transport ceiling check can both raise, and by
+    `DiLoCoRoundClient.__init__` can raise, and by
     then every other rank is already blocked in `run_worker_loop`'s broadcast. Without
     this they wait until Slurm kills the job, which buries the real error under a
     walltime timeout.
@@ -693,11 +518,11 @@ def broadcast_stop(control_group: Any | None = None) -> None:
     unpack error burying the real cause.
 
     `control_group` must be the same group the workers are blocked on -- see
-    `DiLoCoFlowerClient._broadcast` for why that is the gloo group, not the default.
+    `DiLoCoRoundClient._broadcast` for why that is the gloo group, not the default.
     """
     if dist.is_initialized() and dist.get_world_size() > 1:
         dist.broadcast_object_list(
-            [(CMD_STOP, False, False, "", False, -1, -1, False, -1, -1.0, -1.0)],
+            [(CMD_STOP, "", False, -1, -1, False, -1, -1.0, -1.0)],
             src=0, group=control_group,
         )
 
@@ -707,11 +532,9 @@ def run_worker_loop(
 ) -> None:
     """What every rank but 0 does: mirror the leader's collectives, in the same order.
 
-    The empty dict handed to `scatter_full_state` is the documented shape for a
-    non-source rank under `broadcast_from_rank0`: rank 0 holds the full state, everyone
-    else receives only their shard. In blob mode there is no such asymmetry -- every
-    rank reads the same file and shards it locally -- so the workers call exactly the
-    same functions rank 0 does, with `is_writer=False` where bytes would be produced.
+    Every rank reads the same file and shards it locally, so the workers call exactly
+    the same functions rank 0 does, with `is_writer=False` where bytes would be
+    produced.
     """
     while True:
         box: list[Any] = [None]
@@ -719,7 +542,7 @@ def run_worker_loop(
         # site's remaining phase plus the merge -- and under NCCL the default group's
         # 300s watchdog SIGABRTed the fast site mid-run. See _broadcast.
         dist.broadcast_object_list(box, src=0, group=control_group)
-        (command, has_parameters, gather_only, reference, write_full,
+        (command, reference, write_full,
          global_step, inner_steps, local_eval, grad_accum, lr_mult, lr_mult_end) = box[0]
 
         # Every rank owns an LR scheduler, so every rank has to be moved -- aligning only
@@ -742,38 +565,25 @@ def run_worker_loop(
             return
 
         if command == CMD_FIT:
-            if gather_only:
-                gather_full_state(federated.trainer.model_parts)
-                continue
-            if reference:
-                if write_full:
-                    stream_write_full(
-                        federated.trainer.model_parts, reference, is_writer=False
-                    )
-                else:
-                    stream_apply_global(federated.trainer.model_parts, reference)
-                    federated.decay_inner_momentum()
-                federated.run_inner_phase()
-                stream_gather_delta(
-                    federated.trainer.model_parts, reference, "",
-                    base_round=0, cluster="", tokens=0, is_writer=False,
+            if write_full:
+                stream_write_full(
+                    federated.trainer.model_parts, reference, is_writer=False
                 )
             else:
-                if has_parameters:
-                    scatter_full_state(federated.trainer.model_parts, {})
-                    federated.decay_inner_momentum()
-                federated.run_inner_phase()
-                gather_full_state(federated.trainer.model_parts)
+                stream_apply_global(federated.trainer.model_parts, reference)
+                federated.decay_inner_momentum()
+            federated.run_inner_phase()
+            stream_gather_delta(
+                federated.trainer.model_parts, reference, "",
+                base_round=0, cluster="", tokens=0, is_writer=False,
+            )
             # The Jensen-gauge endpoint validation, mirroring rank 0's
             # `_local_endpoint_eval` -- same collectives, same position after the
             # gather/delta, unconditional on how many steps the phase managed.
             if local_eval:
                 federated.validate()
         elif command == CMD_EVAL:
-            if reference:
-                stream_apply_global(federated.trainer.model_parts, reference)
-            elif has_parameters:
-                scatter_full_state(federated.trainer.model_parts, {})
+            stream_apply_global(federated.trainer.model_parts, reference)
             federated.validate()
         else:
             logger.error("unknown command %r from rank 0", command)

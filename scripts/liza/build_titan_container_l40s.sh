@@ -14,7 +14,7 @@
 #
 #   sbatch scripts/liza/build_titan_container_l40s.sh
 #
-# Same containers/titan-cuda.def as the GH200 image (flwr pinned to match it), written
+# Same containers/titan-cuda.def as the GH200 image (same pinned dependencies), written
 # to shared VAST so it is visible from the login node, j20n3 and j21n14.
 set -euo pipefail
 
@@ -48,4 +48,4 @@ ls -lh "${OUT}"
 
 echo "Quick GPU check:"
 apptainer exec --nv "${OUT}" python3 -c \
-    "import torch, flwr; print(torch.__version__, flwr.__version__, torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))"
+    "import torch; print(torch.__version__, torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))"

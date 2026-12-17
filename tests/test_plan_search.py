@@ -1534,7 +1534,7 @@ def _():
 def _():
     """The failure mode is specifically '--darl-url points at a live HTTP service that
     is not the coordinator', which is the operator error the module's own docstring
-    warns about: 29510/29520/29530/29540 are four DARL epochs, 29511 is Flower and
+    warns about: 29510/29520/29530/29540 are four DARL epochs, 29511 is the round server and
     29513 is the scanner, all on one VM. A refused connection and a 404 were handled;
     a 200 with an unexpected body escaped as KeyError/ValueError."""
     from pww.plan import adapter

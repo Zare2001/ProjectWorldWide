@@ -4,9 +4,8 @@ Two problems this solves that the in-memory strategy could not.
 
 **Durability, which is what makes membership elastic.** `LocalFedMom` kept the
 global weights and the momentum buffer in Python attributes, so the central node
-could not survive a restart and could not start a run before a cluster connected --
-`initialize_parameters` returning None makes Flower block asking a random client for
-the architecture. With the state on disk, the server holds the run: every cluster
+could not survive a restart and could not start a run before a cluster connected:
+it had to ask a client for the architecture. With the state on disk, the server holds the run: every cluster
 can be sitting in a Slurm queue, the server waits, and whoever arrives first
 receives the current global model. Zero live replicas becomes a normal state rather
 than a failure.
@@ -111,8 +110,8 @@ class _BadContributorsError(Exception):
 class GlobalState:
     """Durable global weights, momentum buffer, round counter and membership.
 
-    `round` is the number of *successful merges*, deliberately not Flower's round
-    counter. A Flower round in which every cluster was killed at walltime consumes a
+    `round` is the number of *successful merges*, deliberately not the round driver's attempt
+    counter. A round in which every cluster was killed at walltime consumes a
     round number but changes nothing, and conflating the two makes "how much training
     has actually happened" unanswerable from the logs.
     """

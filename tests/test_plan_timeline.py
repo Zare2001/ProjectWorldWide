@@ -15,7 +15,7 @@ conventions used throughout:
   * a LANE is a durable identity (replica id, its own PWW_DUMP, its own DCP
     checkpoint, its own DARL cluster record); a LINK is one job inside it.
   * a round is FEDERATED when two distinct SITES contributed. Two lanes at one site
-    are two Flower clients and the server does merge them, but that is not the
+    are two round clients and the server does merge them, but that is not the
     measurement this campaign exists to make.
 """
 
@@ -344,7 +344,7 @@ def _():
 
 @check("two lanes at one site are not a federation")
 def _():
-    """They are two Flower clients and the server does merge them, but they share the
+    """They are two round clients and the server does merge them, but they share the
     hardware, the queue, the WAN link and the failure. Counting that as federated would
     let the planner 'federate' by submitting the same site twice."""
     timeline = run((snellius(hours=8.0, lanes=2),), cfg=config(horizon_s=12 * HOUR))
@@ -365,7 +365,7 @@ def _():
 def _():
     """Measured at latejoin round 98: `configure_fit: sampled 1`, then
     `configure_evaluate: sampled 2`. The joiner forfeits one fit round and still
-    consumes a Flower attempt."""
+    consumes a round attempt."""
     plan = (snellius(hours=8.0, wait_h=0.0, startup_s=0.0),
             lumi(hours=8.0, wait_h=1.0, startup_s=0.0))
     timeline = run(plan, cfg=config(horizon_s=8 * HOUR), record_rounds=True)
@@ -537,7 +537,7 @@ def _():
     assert held.blocks_available == 0.0 and held.federated_merges == 0
 
 
-@check("queued time burns no Flower attempt, but every started round does")
+@check("queued time burns no round attempt, but every started round does")
 def _():
     """sample() blocks in wait_for on min_available_clients = 1, so a round is not
     ATTEMPTED while nobody is connected. It is consumed by every round that starts,
@@ -724,8 +724,8 @@ def _():
 @check("GPU-hours count the allocation, which can outlast the corpus")
 def _():
     """REGRESSION. gpu_s was clipped at run_end on the premise that the jobs exit when
-    DARL is exhausted. They do not: FlowerClient sets self.done (flower_client.py:383,
-    447) and nothing reads it, so the client keeps answering rounds with zero tokens
+    DARL is exhausted. They do not: DiLoCoRoundClient sets self.done (titan/round_client.py)
+    and nothing reads it, so the client keeps answering rounds with zero tokens
     until Slurm kills it at walltime. A scientist sizing an allocation off the clipped
     number under-budgets, and the plan is warned about it in so many words."""
     # 822 blocks at 3.125 blocks/round is 263 solo rounds of 111.635 s = 8.16 h, well

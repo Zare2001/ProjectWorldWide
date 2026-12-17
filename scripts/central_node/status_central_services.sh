@@ -1,5 +1,5 @@
 #!/bin/bash
-# Status and health check for central node services (DARL on 29510, Flower on 29511)
+# Status and health check for central node services (DARL on 29510, aggregator on 29511)
 
 set -euo pipefail
 
@@ -25,12 +25,12 @@ else
 fi
 
 echo ""
-echo "=== Flower Aggregator Server Status (Port ${FLOWER_PORT}) ==="
+echo "=== Aggregator Status (Port ${FLOWER_PORT}) ==="
 FLOWER_PID_FILE="${STATE_DIR}/flower.pid"
 if [[ -f "${FLOWER_PID_FILE}" ]] && kill -0 "$(cat "${FLOWER_PID_FILE}")" 2>/dev/null; then
-    echo "Flower server is RUNNING (PID $(cat "${FLOWER_PID_FILE}"))."
+    echo "Aggregator is RUNNING (PID $(cat "${FLOWER_PID_FILE}"))."
 else
-    echo "Flower server is STOPPED."
+    echo "Aggregator is STOPPED."
 fi
 
 echo ""
@@ -58,14 +58,14 @@ print(f"  blobs {blobs} | {used:.2f} GiB used | {free:.2f} GiB free")
 print(f"  transferred: {bin_:.2f} GiB in, {bout:.2f} GiB out")
 ' || true
 else
-    echo "Blob store is STOPPED (only needed for TRANSPORT=blob)."
+    echo "Blob store is STOPPED."
 fi
 
 echo ""
 echo "=== Global Model State ==="
 GLOBAL_STATE_DIR="${GLOBAL_STATE_DIR:-${STATE_DIR}/global}"
 if [[ -s "${GLOBAL_STATE_DIR}/meta.json" ]]; then
-    # The merge counter, not Flower's round counter: this is how many times the
+    # The merge counter, not the round-attempt counter: this is how many times the
     # global model actually changed, and it is what deltas are validated against.
     python3 -c '
 import json, sys

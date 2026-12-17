@@ -8,8 +8,6 @@
 darl-port: 29540
 flower-port: 29541
 
-transport: blob
-protocol: http
 storage-dtype: float32
 global-wire-dtype: int8_delta
 
@@ -33,7 +31,6 @@ qsr-warmup-steps: 300
 jensen-lo: 0.015
 jensen-hi: 0.06
 jensen-warmup-rounds: 5
-pure-eval-every: 0
 
 num-rounds: 300
 min-clients: 1

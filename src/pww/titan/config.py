@@ -1,4 +1,4 @@
-"""The `[darl]` and `[flower]` sections added to torchtitan's JobConfig.
+"""The `[darl]` and `[flower]` (cross-site round) sections added to torchtitan's JobConfig.
 
 torchtitan merges this module's `JobConfig` with its own when a run sets
 ``job.custom_config_module = "pww.titan.config"`` (see
@@ -114,78 +114,47 @@ class DARL:
 
 @dataclass
 class Flower:
-    """Cross-site outer step: Flower gRPC + the FedMom strategy on the central node."""
+    """Cross-site outer step: the round protocol with the central node, where the
+    FedMom strategy merges the sites' updates.
+
+    The section is still called `[flower]` because every site config and launch script
+    names it; nothing in it uses Flower any more."""
 
     enable: bool = False
     """False runs plain single-cluster torchtitan, DARL still leasing. Useful for
     validating a site before involving the WAN."""
 
     server_address: str = ""
-    """host:port of the Flower server, e.g. 145.38.206.143:29511."""
+    """host:port of the central aggregator's round endpoint, e.g. 145.38.206.143:29511."""
 
-    protocol: str = "grpc"
-    """How the ROUND protocol reaches the central node: 'grpc' or 'http'.
+    protocol: str = "http"
+    """Accepted for existing configs. 'http' is the only round protocol: short
+    request/response calls that a site polls, which is what survives an HTTP forward
+    proxy. Any other value is a startup error."""
 
-    Orthogonal to `transport`, which is about the WEIGHTS. 'http' exists for a site
-    whose compute nodes have no route out except an HTTP forward proxy: Flower's gRPC
-    stream has to stay open for the whole job and such a proxy reaps it mid-round,
-    while short request/response calls -- the same shape as the DARL client and the
-    blob store, both of which work from those sites -- do not. Must match the central
-    node's --protocol, and requires transport = "blob"."""
-
-    transport: str = "inline"
-    """Which weight transport this cluster expects: 'inline' or 'blob'.
-
-    Must match what the central node was started with (`--transport`), and a mismatch
-    is a startup error rather than something to paper over. It exists because the
-    inline path needs a parameter ordering built from a full gather of the model, and
-    that gather is precisely the operation blob transport avoids -- all-gathering a
-    70B model onto every rank is 1.1 TB of host RAM across a node. Declaring the
-    transport lets the client skip it entirely when the weights are going out of band."""
+    transport: str = "blob"
+    """Accepted for existing configs. 'blob' is the only weight transport: a round
+    message names a blob, and the bytes move through the central blob store, one tensor
+    at a time. Any other value is a startup error."""
 
     rounds: int = 0
     """Outer rounds this client will participate in before disconnecting. 0 means
     follow the server, which is the normal case."""
 
     max_message_length: int = 2_147_483_647
-    """gRPC message cap in bytes, and a protocol limit rather than a tunable -- raising
-    this number does not raise the ceiling.
-
-    A full parameter set crosses the wire each round, so it is the real ceiling on
-    model size for the inline transport: 1,073,741,823 parameters at float16,
-    536,870,911 at float32. Measured against the flavors this repo ships configs for
-    (meta device, vocabulary padded to 131328), only 0.6B fits, and only at float16:
-
-        0.6B     709,427,200 params    1.3 GiB fp16    2.6 GiB fp32
-        1.7B   1,947,329,536 params    3.6 GiB fp16
-        8B     8,021,914,624 params   14.9 GiB fp16
-
-    Anything else needs `transport = "blob"`."""
+    """Unused. Accepted so existing configs that set it still load."""
 
     wire_dtype: str = "float16"
-    """Dtype parameters are serialised in, for the inline transport only.
+    """Dtype a cluster's delta is uploaded in: 'int8', 'sparseloco', 'bfloat16',
+    'float16' or 'float32'. See `round_client._blob_delta_dtype`; an unrecognised
+    value means bfloat16.
 
-    Both 16-bit options halve WAN traffic against float32 and are exact for weights of
-    normal magnitude. They differ in range, not precision, and the shipped configs all
-    set **bfloat16** -- it is what `training.dtype` already is, so the round trip
-    introduces no dtype the model was not already living in, and it cannot flush a small
-    weight to zero. float16's smallest subnormal is 5.96e-08, so 3e-08 rounds up to it
-    and anything at or below 2e-08 goes to zero: about 1 element in 819,200 of a randn
-    tensor moves. That is harmless in practice and is pinned by a test, which is why this
-    default is still float16 -- but prefer bfloat16 in a config, and note that the
-    aggregator also falls back to bfloat16 when it has not yet seen what a client sent
-    (`strategy._on_wire`).
-
-    bfloat16 crosses the wire as uint16 bit patterns, because numpy has no bfloat16, so
-    the decode is a reinterpretation rather than a cast -- see `strategy._from_wire` for
-    what happens when that is got wrong.
-
-    float32 is *not* simply the same thing at twice the bytes: it halves the parameter
-    ceiling above, and at 2.6 GiB even the 0.6B flavor no longer fits in a gRPC
-    message. Use blob transport instead of reaching for float32 here.
+    The shipped configs set int8 or bfloat16. bfloat16 is what `training.dtype`
+    already is, so the round trip introduces no dtype the model was not already living
+    in, and it cannot flush a small weight to zero the way float16 can.
 
     Either way the central node holds its momentum state and the authoritative global
-    model in float32 (see central/strategy.py)."""
+    model in its own storage dtype (see central/globalstate.py)."""
 
     inner_momentum_decay: float = 1.0
     """Factor in [0.0, 1.0] multiplying AdamW's first moment (`exp_avg`) after

@@ -1,6 +1,6 @@
 """Out-of-band weight exchange: the cluster side.
 
-The Flower connection carries the control plane; the weights travel beside it as a
+The round protocol carries the control plane; the weights travel beside it as a
 file. This module is the client half -- streaming HTTP to the central blob store,
 and a per-tensor gather/scatter that never materialises a whole model.
 

@@ -1,4 +1,4 @@
-"""Entrypoint for torchtitan + DARL + Flower runs.
+"""Entrypoint for torchtitan + DARL + cross-site rounds.
 
 Launched under torchrun, exactly like stock torchtitan:
 
@@ -14,21 +14,20 @@ drivers:
     flower.enable = false   torchtitan's own `train()`, unchanged. DARL still
                             leases the data, so this validates a site end to end
                             without involving the WAN or the central node.
-    flower.enable = true    `FederatedTrainer` driven one inner phase per Flower
-                            round, with FedMom doing the outer step centrally.
+    flower.enable = true    `FederatedTrainer` driven one inner phase per round
+                            of the central node, with FedMom doing the outer step
+                            there. (The section keeps its old name; see config.py.)
 
 Collective ordering
 -------------------
-The three setup steps below run on **every** rank, in this order, before the ranks
+The setup steps below run on **every** rank, in this order, before the ranks
 diverge into client and workers:
 
-    build trainer  ->  federated.start()  ->  gather initial full state
+    build trainer  ->  federated.start()
 
-`start()` loads the checkpoint and `gather_full_state` all-gathers, and both are
-collectives -- doing either on rank 0 only (which is where it would naturally
-belong, being the only rank that talks gRPC) hangs the job. This is also why
-`DiLoCoFlowerClient` takes the gathered state as an argument instead of fetching it
-in its own constructor.
+`start()` loads the checkpoint, which is a collective -- doing it on rank 0 only
+(which is where it would naturally belong, being the only rank that talks HTTP)
+hangs the job.
 """
 
 from __future__ import annotations
@@ -275,6 +274,14 @@ def main(argv: list[str] | None = None) -> int:
         bool(flower_cfg.server_address),
         "--flower.enable needs --flower.server_address host:port",
     )
+    _require(
+        str(getattr(flower_cfg, "transport", "blob") or "blob") == "blob"
+        and str(getattr(flower_cfg, "protocol", "http") or "http") == "http",
+        f"flower.transport={flower_cfg.transport!r} / flower.protocol="
+        f"{flower_cfg.protocol!r} are not supported: the weights move through the blob "
+        "store and the round protocol is HTTP. Set transport = \"blob\" and protocol = "
+        "\"http\", or delete both lines.",
+    )
 
     federated = FederatedTrainer(trainer, inner_steps=darl_cfg.inner_steps)
     rank = dist.get_rank() if dist.is_initialized() else 0
@@ -311,68 +318,38 @@ def main(argv: list[str] | None = None) -> int:
         # A collective; every rank, before anyone diverges.
         federated.start()
 
-        from .flower_client import DiLoCoFlowerClient, run_worker_loop
-        from .params import gather_full_state
-
-        # Only the inline transport needs this, and it is a collective, so every rank
-        # takes the same branch. Under blob transport it is skipped entirely: an
-        # all-gather of the full model onto every rank is 14 GiB per rank at 7B and
-        # 140 GiB at 70B, which is the cost blob transport exists to avoid paying.
-        if flower_cfg.transport == "inline":
-            initial_state = gather_full_state(trainer.model_parts)
-        else:
-            initial_state = None
-            logger.info(
-                "transport=%s: skipping the initial full-model gather",
-                flower_cfg.transport,
-            )
+        from .round_client import DiLoCoRoundClient, run_worker_loop
 
         if rank == 0:
-            import flwr as fl
-
-            # The try covers construction as well as the connection. Client
-            # construction can legitimately fail -- `_check_transport_ceiling`
-            # refuses a model too large for a gRPC message -- and every other rank
-            # is already blocked in `run_worker_loop`'s broadcast by this point, so
-            # an exception that escapes without a STOP leaves them waiting until
-            # walltime instead of reporting the error.
+            # The try covers construction as well as the connection: every other rank
+            # is already blocked in `run_worker_loop`'s broadcast by this point, so an
+            # exception that escapes without a STOP leaves them waiting until walltime
+            # instead of reporting the error.
             client = None
             try:
-                client = DiLoCoFlowerClient(federated, initial_state,
-                                            control_group=control_pg)
-                if getattr(flower_cfg, "protocol", "grpc") == "http":
-                    from ..http_round_client import run_http_client
+                client = DiLoCoRoundClient(federated, control_group=control_pg)
+                from ..http_round_client import run_http_client
 
-                    logger.info(
-                        "connecting to the HTTP round endpoint at %s "
-                        "(H=%d inner steps per round)",
-                        flower_cfg.server_address, darl_cfg.inner_steps,
-                    )
-                    run_http_client(
-                        client,
-                        url=f"http://{flower_cfg.server_address}",
-                        cluster_id=client.cluster_id,
-                        ranks=dist.get_world_size() if dist.is_initialized() else 1,
-                        token=darl_cfg.token,
-                        # A site that needs the proxy for DARL needs it here too: both
-                        # are plain HTTP to the same host.
-                        use_proxy=darl_cfg.use_proxy,
-                    )
-                else:
-                    logger.info(
-                        "connecting to Flower server at %s (H=%d inner steps per round)",
-                        flower_cfg.server_address, darl_cfg.inner_steps,
-                    )
-                    fl.client.start_client(
-                        server_address=flower_cfg.server_address,
-                        client=client.to_client(),
-                        grpc_max_message_length=flower_cfg.max_message_length,
-                    )
+                logger.info(
+                    "connecting to the HTTP round endpoint at %s "
+                    "(H=%d inner steps per round)",
+                    flower_cfg.server_address, darl_cfg.inner_steps,
+                )
+                run_http_client(
+                    client,
+                    url=f"http://{flower_cfg.server_address}",
+                    cluster_id=client.cluster_id,
+                    ranks=dist.get_world_size() if dist.is_initialized() else 1,
+                    token=darl_cfg.token,
+                    # A site that needs the proxy for DARL needs it here too: both
+                    # are plain HTTP to the same host.
+                    use_proxy=darl_cfg.use_proxy,
+                )
             finally:
                 if client is not None:
                     client.stop_workers()
                 else:
-                    from .flower_client import broadcast_stop
+                    from .round_client import broadcast_stop
 
                     broadcast_stop(control_pg)
         else:

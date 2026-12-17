@@ -1,9 +1,8 @@
 # Central aggregator config for the two-site run with Frontier and ETP.
 #
 # A copy of central_aggregator_twosite_v2.yaml with the default ports (29510 DARL,
-# 29511 Flower, 29512 blob) that the site job scripts assume, and its own run name.
-# Both sites sit behind an HTTP forward proxy, hence blob transport and the HTTP
-# round protocol.
+# 29511 aggregator, 29512 blob) that the site job scripts assume, and its own run name.
+# Both sites sit behind an HTTP forward proxy.
 #
 # Incorporates all convergence & wire-efficiency fixes from the 48-run W&B audit:
 #   - solo-momentum: 0.0            (eliminates 1.9x round-1 overshoot & 10x solo amplification)
@@ -21,8 +20,6 @@
 darl-port: 29510
 flower-port: 29511
 
-transport: blob
-protocol: http
 storage-dtype: float32
 global-wire-dtype: int8_delta
 

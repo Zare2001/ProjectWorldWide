@@ -10,7 +10,7 @@ Stack identity, fixed for the whole arm:
 | what | value |
 |---|---|
 | output dir (VM) | `$S/runs-dclt` (`S=/data/thomasistriplet/zpalanciya`) |
-| ports | DARL **29540**, Flower **29541**, blob 29542 |
+| ports | DARL **29540**, aggregator **29541** (`FLOWER_PORT` / `PWW_FLOWER_PORT`, a historical name: nothing uses Flower any more), blob 29542 |
 | aggregator config | `configs/central_aggregator_dclt.yaml` |
 | site config | `configs/titan/qwen3_0.6b_c4_dclt.toml` |
 | wandb | project `pww-diloco-20k-elastic`; runs `central-aggregator-dclt`, `dclt-snellius`, `dclt-lumi` |
@@ -114,8 +114,8 @@ WANDB_RUN_NAME=central-aggregator-dclt \
 
 ```bash
 TOK_DCLT=$(cat $S/runs-dclt/darl/token); echo "TOK_DCLT=$TOK_DCLT"        # 1. token exists
-PWW_OUTPUT_DIR=$S/runs-dclt ./scripts/central_node/status_central_services.sh  # 2. both pids live
-ss -tlnp 2>/dev/null | grep -E '29540|29541'                              # 3. both ports listening
+PWW_OUTPUT_DIR=$S/runs-dclt ./scripts/central_node/status_central_services.sh  # 2. all three pids live
+ss -tlnp 2>/dev/null | grep -E '29540|29541|29542'                        # 3. all three ports listening
 grep "QSR is ON" $S/runs-dclt/central/flower.log                          # 4. THE dclt-specific one
 curl -sS -o /dev/null -w 'darl %{http_code}\n' \
   -H "X-DARL-Token: $TOK_DCLT" http://145.38.206.143:29540/health         # 5. 200
@@ -229,7 +229,7 @@ queued). Gap should be **negative** from early on; its magnitude will be small
 
 | event | action |
 |---|---|
-| aggregator dies / VM reboot | rerun §3's start block unchanged. Weights, momentum, merge round, global step AND controller state (η_max, multiplier, Ĵ EMA) resume from the npz checkpoint. Do not pass FRESH_MODEL. |
+| aggregator dies / VM reboot | rerun §3's start block unchanged. Weights, momentum, merge round and global step resume from the state dir. The controller state (η_max, multiplier, Ĵ EMA) is not stored and is re-learned from the next rounds. Do not pass FRESH_MODEL. |
 | site hits walltime / requeued | just resubmit §4's block with the same token. Stale deltas are rejected by the generation check; the LR schedule realigns via `pww_global_step`. |
 | one site queued for hours | nothing to do — solo rounds are DiLoCo k=1 with QSR's H; the controller freezes until both are back. |
 | site diverges at the hot LR | once: the guards drop the round, DARL blocks are released, run continues. Twice: `optimizer.lr = 3.75e-4` in the toml, full reset (§2). |

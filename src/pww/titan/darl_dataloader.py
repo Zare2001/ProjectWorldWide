@@ -39,7 +39,7 @@ Epoch exhaustion is a stop, not a no-op
 When the coordinator says the epoch is complete and no further epoch is
 configured, this raises `StopIteration`, which torchtitan turns into
 `DataloaderExhaustedError` and a clean end of training. It deliberately does *not*
-keep returning empty work: `train_llm_flower.py` did that and a run silently
+keep returning empty work: an earlier trainer did that and a run silently
 continued for 23 outer rounds reporting loss 0.0 while the global model sat
 frozen.
 
@@ -168,7 +168,7 @@ class DARLWindowDataset(IterableDataset, Stateful):
         self.source = source
         self.commit_policy = commit_policy
         self.max_epochs = max(1, int(max_epochs))
-        # Counters for the Flower client's honest reporting: a round that trained
+        # Counters for the round client's honest reporting: a round that trained
         # nothing has to be distinguishable from a round that trained badly.
         self.windows_yielded = 0
         self.phases_started = 0
@@ -570,7 +570,7 @@ def build_darl_dataloader(
     )
 
     # One lease per inner phase, sized from H and the batch geometry rather than a
-    # constant. `train_llm_flower.py` hardcoded 5 blocks per phase and committed
+    # constant. An earlier trainer hardcoded 5 blocks per phase and committed
     # whole phases after consuming a fraction of them, which is how ~90% of the
     # WikiText run's blocks got marked trained without ever being read.
     blocks = darl_cfg.blocks_per_phase or blocks_for_phase(

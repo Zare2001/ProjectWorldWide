@@ -6,7 +6,7 @@
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.out
 
-# torchtitan (Qwen3) + DARL + Flower/FedMom on Frontier (AMD MI250X, 8 GCDs).
+# torchtitan (Qwen3) + DARL + central FedMom on Frontier (AMD MI250X, 8 GCDs).
 #
 #   mkdir -p logs
 #   DARL_TOKEN=... sbatch -A <project> --time=16:00:00 scripts/frontier/job_titan_diloco.sh

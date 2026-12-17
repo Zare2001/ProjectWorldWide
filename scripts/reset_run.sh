@@ -34,7 +34,7 @@
 # THE CENTRAL BASELINE NEEDS THIS TOO
 # -----------------------------------
 # It is easy to assume only the DiLoCo run has resumable state, because it is the one with
-# a server. It is not: torchtitan's checkpointer does not know whether Flower is involved,
+# a server. It is not: torchtitan's checkpointer does not know whether a central aggregator is involved,
 # so configs/titan/qwen3_0.6b_c4_central*.toml resume from ./outputs/qwen3-0.6b-c4-central*
 # in exactly the same way. A baseline resubmitted without a reset continues the previous
 # one while its throwaway coordinator hands out a block space that was just reset to epoch
