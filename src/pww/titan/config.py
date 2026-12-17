@@ -198,6 +198,16 @@ class Flower:
     `global_step > 0` with empty optimizer state (`exp_avg_sq` not yet warmed),
     preventing a cold-AdamW sign-SGD shock on late joiners. 0 disables."""
 
+    consensus: str = ""
+    """Experimental outer step: "admm" or "pdmm" instead of the default averaged delta
+    with outer momentum. The site trains on its loss plus rho/2 ||x - (z - w)||^2 with a
+    per-site dual w, and uploads a modified delta. Every site of a run must use the
+    same value, and the central node must run plain averaging
+    (configs/central_aggregator_consensus.yaml). See titan/consensus.py."""
+
+    consensus_rho: float = 0.0
+    """Penalty strength for `consensus`. Required (> 0) when it is set."""
+
 
 @dataclass
 class Titan:

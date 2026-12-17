@@ -67,6 +67,11 @@ class FederatedTrainer:
         # one reported to the server (QSR's H scaling and outer WD both read it).
         self._applied_lr: float | None = None
         self._base_lrs: list[float] | None = None
+        # ADMM/PDMM outer step (experimental); None for the default outer step.
+        from .consensus import build_consensus
+
+        self.consensus = build_consensus(
+            trainer.model_parts, getattr(self.job_config, "flower", None))
 
         # Patched in so loss survives train_step, which logs and returns None.
         self._loss_sum = 0.0
@@ -79,6 +84,9 @@ class FederatedTrainer:
 
         def counting_forward_backward(input_dict, labels):
             loss = original_fbs(input_dict, labels)
+            if self.consensus is not None:
+                # After backward, before torchtitan clips and steps.
+                self.consensus.add_prox_grad(1.0 / self._accum_steps())
             # float() forces a device sync once per microbatch. torchtitan's own
             # metrics path already syncs at log_freq; this is the price of having a
             # per-round loss to report to the aggregator, and it is amortised over
@@ -426,6 +434,21 @@ class FederatedTrainer:
             "tokens_per_s": tokens / elapsed,
             **self._hardware_metrics(tokens, elapsed),
         }
+
+    # --- consensus outer step (titan/consensus.py); all no-ops when it is off --------
+
+    def consensus_begin(self, reference: str) -> None:
+        if self.consensus is not None:
+            self.consensus.begin_round(reference)
+
+    def consensus_to_message(self, steps: int) -> dict[str, float]:
+        if self.consensus is None:
+            return {}
+        return self.consensus.to_message(steps)
+
+    def consensus_restore(self) -> None:
+        if self.consensus is not None:
+            self.consensus.restore()
 
     def align_to_global_step(self, global_step: int) -> int:
         """Put this cluster's step counter and LR schedule where the *run* is.

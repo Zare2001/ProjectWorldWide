@@ -438,6 +438,7 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
                 meta={"cluster": self.cluster_id, "round": base_round},
             )
             self._client_for(config).put(init_name, reference)
+            self.federated.consensus_begin(str(reference))
             self._cached_global = init_name
             self._cached_round = base_round
             seeded = True
@@ -451,9 +452,13 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
                             lr_mult_end=lr_mult_end)
             stream_apply_global(self.trainer.model_parts, reference)
             self.federated.decay_inner_momentum()
+            self.federated.consensus_begin(str(reference))
             seeded = False
 
         result = self.federated.run_inner_phase()
+        # ADMM/PDMM: the gather below uploads z + m_i instead of the trained weights,
+        # which are put back straight after it. No-ops with the default outer step.
+        consensus_stats = self.federated.consensus_to_message(int(result["steps"]))
 
         delta_name = proto.delta_blob(run_id, base_round, self.cluster_id)
         delta_path = staging / delta_name
@@ -466,6 +471,14 @@ class DiLoCoFlowerClient(fl.client.NumPyClient):
             dtype=delta_dtype,
             ef_path=ef_path,
         )
+        self.federated.consensus_restore()
+        if consensus_stats:
+            logger.info(
+                "consensus (%s, rank-0 shard): local drift %.4f, dual %.4f, uploaded "
+                "message %.4f (all relative to the global model's norm)",
+                self.federated.consensus.method, consensus_stats["consensus_drift"],
+                consensus_stats["consensus_dual"], drift["drift_ratio"],
+            )
 
         metrics = self._round_metrics(result, drift, base_round)
         if local_eval:
@@ -753,11 +766,16 @@ def run_worker_loop(
                 else:
                     stream_apply_global(federated.trainer.model_parts, reference)
                     federated.decay_inner_momentum()
-                federated.run_inner_phase()
+                # Same three consensus calls, at the same points, as the leader's
+                # _fit_blob. Rank-local arithmetic; no-ops with the default outer step.
+                federated.consensus_begin(reference)
+                phase = federated.run_inner_phase()
+                federated.consensus_to_message(int(phase["steps"]))
                 stream_gather_delta(
                     federated.trainer.model_parts, reference, "",
                     base_round=0, cluster="", tokens=0, is_writer=False,
                 )
+                federated.consensus_restore()
             else:
                 if has_parameters:
                     scatter_full_state(federated.trainer.model_parts, {})
