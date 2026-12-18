@@ -51,6 +51,10 @@ from ..tensorio import TensorFile, TensorWriter, dtype_name, DTYPES
 
 logger = get_logger("pww.central.globalstate")
 
+COMMIT_NAME = "meta.json.commit"
+# The smallest magnitude a tensor's largest weight is taken to have when a delta is
+# checked against it, so a tensor that is still all zeros cannot reject every update.
+WEIGHT_FLOOR = 1.0e-2
 META_NAME = "meta.json"
 GLOBAL_NAME = "global.pww"
 GLOBAL_WIRE_NAME = "global-wire.pww"
@@ -142,6 +146,7 @@ class GlobalState:
         # last trained in, so "same run, resumed" and "a new run on the same
         # --run-id" are told apart (production leaves --run-id at "pww").
         self.instance_id = uuid.uuid4().hex[:12]
+        self._recover()
         self._load_meta()
 
     # --- paths ------------------------------------------------------------
@@ -184,10 +189,46 @@ class GlobalState:
 
     # --- metadata ---------------------------------------------------------
 
+    def _read_meta(self) -> dict | None:
+        """The run's counters from meta.json, or from the copy kept of the one before.
+
+        None only when this is a new state directory. A directory that holds a
+        global model but no readable record of which round it is must not be taken
+        for a new run: the server would wait for a site to seed it and the run
+        would start again from round 0 with nobody having decided that.
+        """
+        previous = self.meta_path.with_name(self.meta_path.name + ".prev")
+        problems = []
+        for path in (self.meta_path, previous):
+            if not path.is_file():
+                continue
+            try:
+                raw = json.loads(path.read_text())
+                if not isinstance(raw, dict) or "round" not in raw:
+                    raise ValueError("not a global-state record")
+            except (OSError, ValueError) as exc:
+                problems.append(f"{path.name}: {type(exc).__name__}: {exc}")
+                continue
+            if path is previous:
+                logger.error(
+                    "%s cannot be used (%s); resuming from %s, the record of the "
+                    "merge before. The weights on disk are one merge newer than "
+                    "these counters: round, step and token totals restart one round "
+                    "behind, and the sites' next results are refused once as stale.",
+                    self.meta_path, "; ".join(problems) or "missing", previous.name)
+            return raw
+        if problems or self.global_path.is_file():
+            raise RuntimeError(
+                f"{self.dir} holds a global model but no readable record of its round "
+                f"({'; '.join(problems) or 'meta.json is missing'}). Restore meta.json "
+                f"from a backup, or start with --fresh-model to begin a new run "
+                f"knowingly.")
+        return None
+
     def _load_meta(self) -> None:
-        if not self.meta_path.is_file():
+        raw = self._read_meta()
+        if raw is None:
             return
-        raw = json.loads(self.meta_path.read_text())
         self.round = int(raw.get("round", 0))
         self.global_step = int(raw.get("global_step", 0))
         self.keys = tuple(raw.get("keys", ()))
@@ -210,8 +251,8 @@ class GlobalState:
             sorted(self.clusters) or "none yet",
         )
 
-    def _save_meta(self) -> None:
-        payload = {
+    def _meta_payload(self) -> dict:
+        return {
             "round": self.round,
             "global_step": self.global_step,
             "storage_dtype": dtype_name(self.storage_dtype),
@@ -222,12 +263,87 @@ class GlobalState:
             "updated_at": time.time(),
             "clusters": {name: rec.to_dict() for name, rec in self.clusters.items()},
         }
-        staging = self.meta_path.with_suffix(".json.tmp")
+
+    @staticmethod
+    def _write_json(path: Path, payload: dict) -> None:
+        staging = path.with_name(path.name + ".tmp")
         with open(staging, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(payload, indent=2) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(staging, self.meta_path)
+        os.replace(staging, path)
+
+    def _save_meta(self) -> None:
+        self._keep_previous_meta()
+        self._write_json(self.meta_path, self._meta_payload())
+
+    def _keep_previous_meta(self) -> None:
+        """Keep the outgoing meta.json as meta.json.prev. See `_read_meta`."""
+        try:
+            if self.meta_path.is_file():
+                json.loads(self.meta_path.read_text())       # only a readable one
+                staging = self.meta_path.with_name(self.meta_path.name + ".prev.tmp")
+                staging.write_bytes(self.meta_path.read_bytes())
+                os.replace(staging, self.meta_path.with_name(self.meta_path.name + ".prev"))
+        except (OSError, ValueError):
+            pass
+
+    # --- crash recovery ---------------------------------------------------
+
+    @property
+    def commit_path(self) -> Path:
+        """The commit record of a merge: the metadata of the round being promoted.
+
+        A merge replaces up to four tensor files and then the metadata. Those are
+        separate renames, so a process killed between them used to leave a round N+1
+        model beside round N metadata -- resumed as "round N", handed to sites that
+        still hold the real round N, and merged against deltas computed from it.
+        The record is written (and fsynced) once every `.next` file is complete and
+        before the first rename, so from that instant the merge can always be
+        finished, and before it nothing has been touched.
+        """
+        return self.dir / COMMIT_NAME
+
+    def _promote(self) -> None:
+        """Move every finished `.next` file into place, then the metadata. Idempotent."""
+        for path in (self.global_path, self.global_wire_path, self.global_delta_path,
+                     self.momentum_path):
+            staged = path.with_name(path.name + ".next")
+            if staged.is_file():
+                os.replace(staged, path)
+        self._keep_previous_meta()
+        os.replace(self.commit_path, self.meta_path)
+
+    def _recover(self) -> None:
+        """Finish or discard a merge that a previous process did not complete."""
+        if self.commit_path.is_file():
+            try:
+                target = int(json.loads(self.commit_path.read_text()).get("round", -1))
+            except (OSError, ValueError):
+                target = -1
+            if target >= 0:
+                logger.warning(
+                    "a previous server stopped while promoting merge round %d; "
+                    "finishing that merge from its commit record", target)
+                self._promote()
+            else:
+                # Unreadable means it was never fully written (it is renamed into
+                # place only after fsync), so no file had been promoted yet.
+                self.commit_path.unlink(missing_ok=True)
+        leftovers = [p for pattern in ("*.next", "*.next.tmp", "*.tmp")
+                     for p in self.dir.glob(pattern)]
+        freed = 0
+        for path in leftovers:
+            try:
+                freed += path.stat().st_size
+                path.unlink()
+            except OSError:
+                pass
+        if leftovers:
+            logger.warning(
+                "removed %d partial file(s) (%s) left by a merge that did not finish; "
+                "the global model is unchanged by it",
+                len(leftovers), _human(freed))
 
     # --- lifecycle --------------------------------------------------------
 
@@ -310,6 +426,8 @@ class GlobalState:
         strict_generation: bool = True,
         max_outer_rel: float = 0.0,
         outer_wd_factor: float = 0.0,
+        max_weight_growth: float = 0.0,
+        step_policy: Any = None,
     ) -> int:
         """Apply FedMom to the deltas in `contributions`; returns the new round.
 
@@ -347,7 +465,6 @@ class GlobalState:
         # overflow float16 to inf.
         shares = [item.weight / total for item in fresh]
 
-        has_momentum = self.momentum_path.is_file() and server_momentum != 0.0
         write_wire = self.wire_dtype != self.storage_dtype
         write_gdelta = self.global_delta_wire
         new_global = self.dir / f"{GLOBAL_NAME}.next"
@@ -369,6 +486,16 @@ class GlobalState:
                 if total <= 0:
                     raise ValueError("contribution weights sum to zero")
                 shares = [item.weight / total for item in cur_items]
+
+                # The outer step depends on who is actually merged, and a contributor
+                # can be dropped by the checks below -- so it is chosen per attempt,
+                # from the contributors still in. Deciding it once from the incoming
+                # list gave a round of one good and one rejected site the two-site
+                # step (eta<1, momentum, outer weight decay) on a single site's delta.
+                if step_policy is not None:
+                    server_learning_rate, server_momentum, outer_wd_factor = (
+                        step_policy(cur_items))
+                has_momentum = self.momentum_path.is_file() and server_momentum != 0.0
 
                 bad_indices: set[int] = set()
                 clipped_tensors = 0
@@ -410,6 +537,23 @@ class GlobalState:
                                             "tensor %r; global model and momentum left "
                                             "untouched for this contributor",
                                             cur_items[idx].cluster, key,
+                                        )
+                                    elif max_weight_growth > 0.0 and float(
+                                            d_t.abs().max()) > max_weight_growth * max(
+                                            float(w_t.abs().max()), WEIGHT_FLOOR):
+                                        # Finite, and far outside anything training
+                                        # produces: a diverged site, a corrupted upload
+                                        # or a wrong model. Averaged in, it replaces
+                                        # the global model with garbage for good.
+                                        bad_indices.add(idx)
+                                        logger.error(
+                                            "rejecting delta from %r: tensor %r changes "
+                                            "by up to %.3g, more than %gx the global "
+                                            "model's largest weight there (%.3g); the "
+                                            "site diverged or its upload is corrupt",
+                                            cur_items[idx].cluster, key,
+                                            float(d_t.abs().max()), max_weight_growth,
+                                            float(w_t.abs().max()),
                                         )
                                     elif not bad_indices:
                                         accumulator.add_(d_t, alpha=share)
@@ -480,19 +624,13 @@ class GlobalState:
                     ]
                     if not active_pairs:
                         raise NonFiniteContribution(
-                            f"every fresh delta for round {self.round} contained non-finite "
-                            f"values; global model unchanged"
+                            f"every fresh delta for round {self.round} was non-finite "
+                            f"or diverged; global model unchanged"
                         ) from None
         finally:
             for handle in deltas:
                 handle.close()
 
-        os.replace(new_global, self.global_path)
-        if write_wire:
-            os.replace(new_wire, self.global_wire_path)
-        if write_gdelta:
-            os.replace(new_gdelta, self.global_delta_path)
-        os.replace(new_momentum, self.momentum_path)
         self.last_merged_clusters = [item.cluster for item in fresh]
         self.last_clipped_tensors = clipped_tensors
         if clipped_tensors:
@@ -535,7 +673,10 @@ class GlobalState:
             self.global_step += step_increment
 
         self.round += 1
-        self._save_meta()
+        # Commit point. Everything above only changed this object; the record makes
+        # the new round durable before any file is renamed (see `commit_path`).
+        self._write_json(self.commit_path, self._meta_payload())
+        self._promote()
 
         logger.info(
             "round %d merged from %d cluster(s) in %.1fs (peak ~%s, lr=%g, momentum=%g, "

@@ -69,18 +69,28 @@ from ..logging_utils import get_logger
 
 logger = get_logger("pww.central.strategy")
 
-# How much larger than the incumbent global model a cluster's largest weight may be
-# before its contribution should be refused.
-#
-# NOT ENFORCED at present. The check lived in the in-message weight transport, which
-# is gone; `globalstate.merge` rejects only non-finite deltas. Kept because the planner
-# documents the threshold, and as the value to use when the check is added to the merge.
+# How much larger than the global model's largest weight (per tensor) a cluster's
+# delta may be before its contribution is refused. Enforced in `globalstate.merge`.
 #
 # Deliberately loose. A DiLoCo phase from a random initialisation legitimately moves the
 # weights by more than their own norm -- drift of 1.69 was measured on a real opening
 # round -- so this must not fire on high drift. 1000x is far outside anything training
 # produces and far inside the 3.4e38 that bfloat16 will happily carry.
 MAX_WEIGHT_GROWTH = 1.0e3
+# Token claims (see FedMom._bound_token_claims): blocks of slack on top of what a
+# cluster has leased, and a ceiling on the sequence length it may quote.
+TOKEN_CLAIM_SLACK_BLOCKS = 2
+MAX_SEQ_LEN = 1 << 16
+# Trend alarms (see FedMom._watch_weights and _watch_eval). Weights: a fall of this
+# fraction over this many merges. Held-out loss: a rise of this much over this many
+# evaluations, measured between the means of the older and the newer half.
+# The fall is set between two measured rates: 0.43% per round on a healthy five-site
+# run still settling toward its decay equilibrium (loss falling throughout), and 0.9%
+# per round on the solo rounds of v2-28b-b that degraded the model.
+WEIGHT_TREND_ROUNDS = 8
+WEIGHT_TREND_FALL = 0.05
+EVAL_TREND_EVALS = 6
+EVAL_TREND_RISE = 0.015
 
 from .globalstate import (
     Contribution,
@@ -174,6 +184,7 @@ class PWWFedMom:
         eval_single_site: bool = True,
         num_rounds: int = 0,
         darl_settle: Any = None,
+        darl_pending: Any = None,
         control: dict[str, Any] | None = None,
     ) -> None:
         # Cohort selection. A fraction of the live clusters, never fewer than the
@@ -295,6 +306,14 @@ class PWWFedMom:
         # returns them to the pool for a cluster that was not merged. None: the
         # clusters commit by themselves, before their update is merged.
         self._darl_settle = darl_settle
+        # darl_pending(tag) -> ({cluster: blocks ever leased}, samples_per_block),
+        # from the coordinator. Used to bound the tokens a cluster can claim. See
+        # `_bound_token_claims`.
+        self._darl_pending = darl_pending if darl_settle is not None else None
+        # Trend alarms: (merge round, mean ||w|| of the merged sites, contributors)
+        # per merge, and (merge round, held-out loss) per evaluation.
+        self._weight_trend: list[tuple[int, float, int]] = []
+        self._eval_trend: list[tuple[int, float]] = []
         self._merged_clusters: list[str] = []
         # Shared with server.py's metric closures, which log these to wandb; the
         # strategy is the single writer of everything derived here.
@@ -592,6 +611,20 @@ class PWWFedMom:
         wanted = int(num_available * self.fraction_evaluate)
         return max(wanted, self.min_evaluate_clients), self.min_available_clients
 
+    def returning_clusters(self) -> list[str]:
+        """Clusters that contributed to the most recent merge of a resumed state.
+
+        Empty on a cold start. The round driver waits briefly for these after a
+        restart instead of starting the first round with whoever polls first.
+        """
+        last = self.state.round - 1
+        if last < 0:
+            return []
+        # Contributors only: a cluster known just from a rejected stale delta never
+        # merged anything, and waiting for it would cost the grace period for nothing.
+        return sorted(name for name, record in self.state.clusters.items()
+                      if record.last_seen_round >= last and record.rounds_contributed > 0)
+
     def configure_fit(
         self, server_round: int, client_manager: ClientManager
     ) -> list[tuple[Client, FitIns]]:
@@ -721,6 +754,73 @@ class PWWFedMom:
                 "of this round stay pending and return to the pool on their "
                 "deadline.", server_round, exc)
 
+    def _bound_token_claims(self, server_round, results) -> None:
+        """Cap each cluster's claimed tokens by the data it has ever leased.
+
+        A cluster's token count is its weight in the merge and its share of the
+        run's token axis, and it was taken on trust. A result claiming 1000x its
+        real tokens would own the merge (the round becomes that one delta), and its
+        count alone could carry `total_tokens` past the target and end the run. The
+        coordinator holds an independent record: the blocks it has leased to the
+        cluster. Nothing can have trained on more windows than it was ever handed,
+        so the tokens counted for a cluster over the whole run, this round
+        included, may not exceed that.
+
+        Over the whole run and not per round, on purpose. The first version compared
+        a round's tokens with the blocks marked under that round's tag, and cut an
+        honest site to a sixth on its first live day: the data loader reads ahead,
+        so a phase is marked in the round that fetched it and may be trained in the
+        next, and a round with 200 real steps had marked nothing. The books only
+        balance cumulatively. Leases that were lost or never merged make the bound
+        loose by that much; it is a limit on fabrication, not an audit.
+
+        Skipped with a warning when the coordinator cannot be asked or its books do
+        not cover this run (restarted fresh under a resumed server): a missing
+        check must not stop a round or punish a site.
+        """
+        if self._darl_pending is None:
+            return
+        try:
+            granted, block_size = self._darl_pending(int(server_round))
+        except (OSError, ValueError) as exc:
+            logger.log(WARNING, "Round %s: could not ask the DARL coordinator what the "
+                       "clusters leased (%s); token counts are taken as reported",
+                       server_round, exc)
+            return
+        if block_size <= 0:
+            return
+        for _, res in results:
+            cluster = str(res.metrics.get(proto.CLUSTER, "unknown"))
+            claimed = int(res.num_examples or 0)
+            seq_len = int(res.metrics.get(proto.SEQ_LEN, 0) or 0)
+            if claimed <= 0 or seq_len <= 0:
+                continue
+            seq_len = min(seq_len, MAX_SEQ_LEN)
+            record = self.state.clusters.get(cluster)
+            counted = int(record.tokens_total) if record is not None else 0
+            leased = int(granted.get(cluster, 0))
+            ceiling = (leased + TOKEN_CLAIM_SLACK_BLOCKS) * block_size * seq_len
+            if counted > ceiling:
+                # More is already on the books than the coordinator ever leased:
+                # its records are not those of this run. Nothing to check against.
+                logger.log(WARNING,
+                    "Round %s: the coordinator has leased %r %d block(s) in all, fewer "
+                    "than the %s tokens already counted for it; its records do not "
+                    "cover this run, so the token count is taken as reported",
+                    server_round, cluster, leased, f"{counted:,}")
+                continue
+            bound = ceiling - counted
+            if claimed <= bound:
+                continue
+            logger.log(WARNING,
+                "Round %s: %r claims %s tokens, but with %s already counted that is "
+                "more than the %d block(s) it has ever leased can hold; counting %s",
+                server_round, cluster, f"{claimed:,}", f"{counted:,}", leased,
+                f"{bound:,}")
+            res.num_examples = bound
+            if proto.TOKENS in res.metrics:
+                res.metrics[proto.TOKENS] = bound
+
     def _aggregate_fit(self, server_round, results, failures):
         self.all_exhausted = False
         if failures:
@@ -734,16 +834,48 @@ class PWWFedMom:
         if not self.accept_failures and failures:
             return False, {}
 
+        # Observed as reported, bounded afterwards. The observation feeds the batch
+        # planner (tokens per step -> the site's batch -> its grad_accum). Bounded
+        # first, a count that had been cut made the site look as if it ran a sixth
+        # of its batch, and the next round told it to accumulate 7 micro-batches
+        # per step: one solo round took 40 minutes instead of 6.
         self._observe_fit_results(results)
+        self._bound_token_claims(server_round, results)
         self.all_exhausted = (
             not failures
             and all(bool(res.metrics.get(proto.EXHAUSTED, False)) for _, res in results)
         )
-        metrics = self._aggregate_metrics(results)
         tokens_before = self.total_tokens
         round_before = self.merge_round
-        metrics = self._aggregate_blob(server_round, results, metrics)
-        out = (self.merge_round > round_before, metrics)
+        metrics = self._aggregate_blob(server_round, results, {})
+        merged = self.merge_round > round_before
+        # The round's reported loss, tokens and step are those of the clusters that
+        # were MERGED, so they are aggregated after the merge has decided who that is.
+        # Done before it, a refused contribution still counted: a site whose diverged
+        # delta was rejected pulled the round's training loss toward its own number
+        # and added its tokens to the aggregator's token axis, and a round lost whole
+        # (server killed mid-merge) advanced that axis for work that was thrown away.
+        if merged:
+            kept = set(self._merged_clusters)
+            counted = [(client, res) for client, res in results
+                       if str(res.metrics.get(proto.CLUSTER, "unknown")) in kept]
+            dropped = sorted(
+                str(res.metrics.get(proto.CLUSTER, "unknown")) for _, res in results
+                if str(res.metrics.get(proto.CLUSTER, "unknown")) not in kept)
+            if dropped:
+                logger.log(WARNING,
+                    "Round %s: %s reported a result that was not merged; left out of "
+                    "this round's loss and token counts", server_round, dropped)
+            metrics = {**self._aggregate_metrics(counted), **metrics}
+            self._watch_weights(server_round, counted)
+        else:
+            logger.log(WARNING,
+                "Round %s: nothing was merged, so no training metrics are recorded "
+                "for it (reported losses: %s)", server_round,
+                ", ".join(f"{res.metrics.get(proto.CLUSTER, '?')}="
+                          f"{float(res.metrics.get(proto.LOSS, float('nan'))):.4f}"
+                          for _, res in results))
+        out = (merged, metrics)
         if self.total_tokens > tokens_before:
             self._last_round_tokens = int(self.total_tokens - tokens_before)
         if self.target_tokens_reached:
@@ -833,7 +965,77 @@ class PWWFedMom:
         # weighted average, which would carry a diverged site's nan into the gauge.
         pooled = metrics.get("eval_loss", loss) if metrics else loss
         self._update_jensen(pooled, server_round)
+        self._watch_eval(pooled)
         return loss, metrics
+
+    def _watch_weights(self, server_round, counted) -> None:
+        """Warn when the model's weight norm is being worn down round after round.
+
+        Run v2-28b-b, rounds 194-279: one site alone, the outer weight decay still
+        applied to its unamplified delta, ||w|| down 0.9% per round, held-out loss
+        2.97 -> 3.07 over eleven hours before anyone looked. The cause is fixed
+        (no outer decay on a solo round), but the signature is general -- any
+        mismatch between how hard the outer step decays and how far it moves shows
+        up as a steady fall of the norm long before the loss makes it obvious. The
+        sites report their end-of-round norm, so the check costs nothing. It only
+        warns: what to do about it is a decision about hyperparameters.
+        """
+        norms = []
+        for _, res in counted:
+            try:
+                value = float(res.metrics.get("param_norm", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value) and value > 0.0:
+                norms.append(value)
+        if not norms:
+            return
+        trend = self._weight_trend
+        trend.append((int(self.merge_round), sum(norms) / len(norms), len(counted)))
+        del trend[:-(WEIGHT_TREND_ROUNDS + 1)]
+        if len(trend) <= WEIGHT_TREND_ROUNDS:
+            return
+        (first_round, first, _), (_, last, _) = trend[0], trend[-1]
+        falling = all(b[1] < a[1] for a, b in zip(trend, trend[1:]))
+        fall = 1.0 - last / first
+        if not falling or fall < WEIGHT_TREND_FALL:
+            return
+        sites = sorted({n for _, _, n in trend})
+        logger.log(ERROR,
+            "Round %s: the weight norm has fallen every round since merge %d, by %.1f%% "
+            "in all (%.1f -> %.1f), in rounds merged from %s site(s). Weights worn "
+            "down this steadily mean the outer weight decay outweighs the outer step; "
+            "on run v2-28b-b the same signature preceded a slow rise of the loss. "
+            "Check outer-weight-decay against the step actually applied.",
+            server_round, first_round, 100.0 * fall, first, last,
+            "/".join(str(n) for n in sites))
+        del trend[:-1]                        # one alarm per window, not one per round
+
+    def _watch_eval(self, pooled) -> None:
+        """Say so, loudly, when the held-out loss has been rising for a while.
+
+        Compares the mean of the newer half of the last evaluations with the mean
+        of the older half, so one noisy evaluation neither raises nor hides it.
+        """
+        if pooled is None or not math.isfinite(float(pooled)):
+            return
+        trend = self._eval_trend
+        trend.append((int(self.merge_round), float(pooled)))
+        del trend[:-EVAL_TREND_EVALS]
+        if len(trend) < EVAL_TREND_EVALS:
+            return
+        half = EVAL_TREND_EVALS // 2
+        older = sum(loss for _, loss in trend[:half]) / half
+        newer = sum(loss for _, loss in trend[half:]) / (len(trend) - half)
+        if newer - older < EVAL_TREND_RISE:
+            return
+        logger.log(ERROR,
+            "held-out loss is RISING: %.4f on average over merges %d-%d, %.4f over "
+            "merges %d-%d. Training is making the model worse; the last merge came "
+            "from %d site(s) (%s).",
+            older, trend[0][0], trend[half - 1][0], newer, trend[half][0], trend[-1][0],
+            len(self._merged_clusters), ", ".join(self._merged_clusters) or "none")
+        del trend[:half]                      # re-arm on fresh evaluations
 
     def _update_jensen(self, pooled: float | None, server_round: int) -> None:
         """One controller step on the Jensen gauge. See __init__ for the law.
@@ -1013,52 +1215,60 @@ class PWWFedMom:
                 server_round, self.state.round)
             return metrics
 
-        # Determine solo status from FRESH contributions only (matching base_round),
-        # so 1 fresh + 1 stale contributor is treated as a solo step.
+        # Solo status comes from the contributions that are actually merged: FRESH
+        # (matching base_round) and not rejected as non-finite or diverged. So one
+        # fresh + one stale, or one good + one rejected, is a solo step.
         fresh_candidates = [
             item for item in contributions if item.base_round == self.state.round
         ]
-        solo = len(fresh_candidates) == 1 and self.solo_full_step
-        eta = 1.0 if solo else self.server_learning_rate
-        beta = self.server_momentum
-        if solo and self.solo_momentum is not None:
-            beta = self.solo_momentum
-        if self.merge_round < self.momentum_warmup_rounds:
-            beta = 0.0
-        if solo:
-            logger.log(INFO,
-                "Round %s: single fresh contributor (%s), applying outer step at "
-                "eta=1.0, beta=%.2f, no outer weight decay (configured eta=%.2f, "
-                "beta=%.2f)",
-                server_round, fresh_candidates[0].cluster, beta,
-                self.server_learning_rate, self.server_momentum)
-        elif self.merge_round < self.momentum_warmup_rounds:
-            logger.log(INFO,
-                "Round %s: outer momentum warmup (%d/%d), applying beta=0.0 instead "
-                "of %.2f",
-                server_round, self.merge_round + 1, self.momentum_warmup_rounds,
-                self.server_momentum)
+        warming = self.merge_round < self.momentum_warmup_rounds
+        announced: list[tuple[str, ...]] = []
 
-        step_inc = max((item.steps for item in fresh_candidates), default=0)
-        outer_wd_factor = 0.0
-        # Not on a solo round. With one contributor the outer step is that site's own
-        # delta at eta=1, beta=0 -- plain single-site training, whose inner AdamW has
-        # already applied weight decay over the same steps. Decaying again here
-        # doubles it, and without momentum amplifying the update nothing outweighs
-        # it: run v2-28b-b, LUMI alone for rounds 194-279 on 15 Dec, drift rose
-        # 0.034 -> 0.097 (||w|| shrinking ~0.9% per round) and training loss 2.97 ->
-        # 3.07. Multi-contributor rounds keep the decay as configured.
-        if self.outer_weight_decay > 0.0 and step_inc > 0 and self._lr_last > 0.0 \
-                and not solo:
-            outer_wd_factor = min(0.25, self.outer_weight_decay * step_inc * self._lr_last)
+        def step_policy(merged: list) -> tuple[float, float, float]:
+            solo = len(merged) == 1 and self.solo_full_step
+            eta = 1.0 if solo else self.server_learning_rate
+            beta = self.server_momentum
+            if solo and self.solo_momentum is not None:
+                beta = self.solo_momentum
+            if warming:
+                beta = 0.0
+            names = tuple(item.cluster for item in merged)
+            if names not in announced:
+                announced.append(names)
+                if solo:
+                    logger.log(INFO,
+                        "Round %s: single fresh contributor (%s), applying outer step "
+                        "at eta=1.0, beta=%.2f, no outer weight decay (configured "
+                        "eta=%.2f, beta=%.2f)",
+                        server_round, merged[0].cluster, beta,
+                        self.server_learning_rate, self.server_momentum)
+                elif warming:
+                    logger.log(INFO,
+                        "Round %s: outer momentum warmup (%d/%d), applying beta=0.0 "
+                        "instead of %.2f",
+                        server_round, self.merge_round + 1,
+                        self.momentum_warmup_rounds, self.server_momentum)
+            # Not on a solo round. With one contributor the outer step is that site's
+            # own delta at eta=1, beta=0 -- plain single-site training, whose inner
+            # AdamW has already applied weight decay over the same steps. Decaying
+            # again here doubles it, and without momentum amplifying the update
+            # nothing outweighs it: run v2-28b-b, LUMI alone for rounds 194-279 on
+            # 15 Dec, drift rose 0.034 -> 0.097 (||w|| shrinking ~0.9% per round) and
+            # training loss 2.97 -> 3.07. Multi-contributor rounds keep the decay as
+            # configured.
+            step_inc = max((item.steps for item in merged), default=0)
+            outer_wd = 0.0
+            if self.outer_weight_decay > 0.0 and step_inc > 0 and self._lr_last > 0.0 \
+                    and not solo:
+                outer_wd = min(0.25, self.outer_weight_decay * step_inc * self._lr_last)
+            return eta, beta, outer_wd
 
         try:
             new_round = self.state.merge(
                 contributions,
-                server_learning_rate=eta,
-                server_momentum=beta,
                 max_outer_rel=self.max_outer_rel,
-                outer_wd_factor=outer_wd_factor,
+                max_weight_growth=MAX_WEIGHT_GROWTH,
+                step_policy=step_policy,
             )
         except (StaleContribution, NonFiniteContribution) as exc:
             logger.log(WARNING, "Round %s: %s", server_round, exc)
@@ -1127,7 +1337,12 @@ class PWWFedMom:
         globals so a cluster that was mid-download when the round advanced can
         still finish it.
         """
-        keep: set[str] = {proto.init_blob(self.run_id)}
+        # The seed blob is the full model in the storage dtype (2.1 GiB at 0.6B) and
+        # is read exactly once, to initialise the global state. It used to be kept for
+        # the whole run.
+        keep: set[str] = set()
+        if current_round <= self.keep_rounds:
+            keep.add(proto.init_blob(self.run_id))
         for offset in range(self.keep_rounds + 1):
             r = current_round - offset
             if r >= 0:

@@ -112,8 +112,14 @@ def init_tracker(
     config: dict[str, Any] | None = None,
     space_id: str | None = None,
     server_url: str | None = None,
+    wandb_id_file: str | os.PathLike[str] | None = None,
 ) -> TrackerRun | None:
-    """Initialize W&B, Trackio, or both. Returns None if disabled or unavailable."""
+    """Initialize W&B, Trackio, or both. Returns None if disabled or unavailable.
+
+    `wandb_id_file` makes the W&B run survive a restart of the process: the run id is
+    kept in that file and the run is resumed under it, so a restarted aggregator
+    continues its charts instead of opening a second run with the same name.
+    """
     choice = backend.strip().lower()
     if choice == "none":
         return None
@@ -130,11 +136,27 @@ def init_tracker(
             wb_project = project or os.getenv("WANDB_PROJECT", "pww-diloco")
             wb_entity = entity or os.getenv("WANDB_ENTITY") or os.getenv("WANDB_TEAM") or None
             wb_name = name or os.getenv("WANDB_RUN_NAME", "central-aggregator")
+            resume_kwargs: dict[str, Any] = {}
+            if wandb_id_file is not None:
+                id_path = os.fspath(wandb_id_file)
+                try:
+                    with open(id_path, encoding="utf-8") as fh:
+                        wb_id = fh.read().strip()
+                except OSError:
+                    wb_id = ""
+                if not wb_id:
+                    wb_id = wandb.util.generate_id()
+                    with open(id_path, "w", encoding="utf-8") as fh:
+                        fh.write(wb_id + "\n")
+                else:
+                    logger.info("resuming WandB run %s (%s)", wb_id, id_path)
+                resume_kwargs = {"id": wb_id, "resume": "allow"}
             wb_run = wandb.init(
                 project=wb_project,
                 entity=wb_entity,
                 name=wb_name,
                 config=cfg,
+                **resume_kwargs,
             )
             bind_axes(wandb)
             handles.append(("wandb", wandb, wb_run))

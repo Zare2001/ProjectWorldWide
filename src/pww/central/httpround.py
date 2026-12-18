@@ -29,11 +29,14 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
+from .. import fedproto as proto
 from ..logging_utils import get_logger
 
 logger = get_logger("pww.central.httpround")
@@ -62,25 +65,57 @@ class HttpClientManager:
     at roughly the same time instead of the two disagreeing about who is in the round.
     """
 
-    def __init__(self, liveness_s: float = 120.0):
+    def __init__(self, liveness_s: float = 120.0,
+                 hold_file: str | os.PathLike[str] | None = None):
         self._seen: dict[str, float] = {}
         self._lock = threading.Lock()
         self.liveness_s = liveness_s
+        # Operator control: cluster ids listed in this file (one per line, # for
+        # comments) are not given new rounds. They stay connected and are told to
+        # wait, a round they are already in is finished and merged, and removing the
+        # line brings them back at the next round. For taking a site out without
+        # touching its job -- maintenance, a suspect site, or a membership test.
+        self.hold_file = Path(hold_file) if hold_file else None
+        self._held_logged: tuple[str, ...] = ()
 
-    def touch(self, cluster_id: str) -> None:
+    def touch(self, cluster_id: str) -> bool:
+        """Record a sign of life; True when the cluster was not live before it."""
+        now = time.monotonic()
         with self._lock:
-            self._seen[cluster_id] = time.monotonic()
+            last = self._seen.get(cluster_id)
+            self._seen[cluster_id] = now
+        return last is None or now - last >= self.liveness_s
 
     def live(self) -> list[str]:
         now = time.monotonic()
         with self._lock:
             return sorted(c for c, t in self._seen.items() if now - t < self.liveness_s)
 
+    def held(self) -> set[str]:
+        if self.hold_file is None:
+            return set()
+        try:
+            lines = self.hold_file.read_text().splitlines()
+        except OSError:
+            return set()
+        return {line.split("#")[0].strip() for line in lines} - {""}
+
+    def available(self) -> list[str]:
+        """Live and not on hold: who a new round may be given to."""
+        held = self.held()
+        names = tuple(sorted(held))
+        if names != self._held_logged:
+            self._held_logged = names
+            logger.info("on hold by %s, not given new rounds: %s",
+                        self.hold_file.name if self.hold_file else "?",
+                        list(names) or "nobody")
+        return [c for c in self.live() if c not in held]
+
     def num_available(self) -> int:
-        return len(self.live())
+        return len(self.available())
 
     def sample(self, num_clients: int, min_num_clients: int | None = None) -> list[HttpClientProxy]:
-        chosen = self.live()[:num_clients]
+        chosen = self.available()[:num_clients]
         return [HttpClientProxy(c) for c in chosen]
 
 
@@ -92,7 +127,10 @@ class RoundState:
     views have to agree.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, journal: str | os.PathLike[str] | None = None) -> None:
+        # Where the training results of the open round are kept on disk, so a server
+        # that is restarted mid-round does not lose them. See `_restore`.
+        self.journal = Path(journal) if journal else None
         self.lock = threading.Condition()
         self.server_round = 0
         self.kind = ""                      # "fit" | "evaluate" | ""
@@ -101,6 +139,9 @@ class RoundState:
         self.expected: set[str] = set()
         self.results: dict[str, dict] = {}
         self.failures: dict[str, str] = {}
+        self.opened_at = time.monotonic()
+        self.opened_wall = time.time()
+        self.arrived: dict[str, float] = {}
         # Set once the driver has run its last round. Without it a client polls a
         # finished server forever and the job burns its remaining walltime idle.
         self.finished = False
@@ -127,7 +168,81 @@ class RoundState:
             self.expected = set(clusters)
             self.results = {}
             self.failures = {}
+            self.opened_at = time.monotonic()
+            self.opened_wall = time.time()
+            self.arrived = {}
+            if kind == "fit":
+                self._restore(server_round, config)
+                # Written at once, so the journal names this round and when it
+                # opened even if the server dies before any site reports.
+                self._save()
             self.lock.notify_all()
+
+    def _restore(self, server_round: int, config: dict) -> None:
+        """Take back the results a previous server process had already received.
+
+        A site reports once. If the server that took the report is killed before it
+        merges, the result exists nowhere, the restarted server asks the site to train
+        the round again, and the delta it had uploaded -- plus the data blocks it had
+        marked pending for it -- is thrown away. With the journal the restarted server
+        reopens the round with those results in hand and merges them: nothing is
+        retrained, and every pending block belongs to a delta that is really merged.
+
+        Only results for this same round and this same base model are taken; anything
+        else in the file is from a round that is over.
+        """
+        if self.journal is None:
+            return
+        try:
+            saved = json.loads(self.journal.read_text())
+        except (OSError, ValueError):
+            return
+        if int(saved.get("round", -1)) != int(server_round):
+            return
+        # The round is the one the old process opened, so its clock is kept. Timed
+        # from the reopening instead, the straggler limit misfired on a restart late
+        # in a round: four sites reported within 24 s of the restart, the limit
+        # became 1.5 x 24 + 90 s, and the fifth, two minutes from done after six
+        # minutes of training, was closed out and its round thrown away.
+        try:
+            age = max(0.0, time.time() - float(saved["opened"]))
+        except (KeyError, TypeError, ValueError):
+            age = 0.0
+        self.opened_at -= age
+        self.opened_wall -= age
+        offsets = saved.get("arrived") or {}
+        base = config.get(proto.ROUND)
+        restored = []
+        for cluster, payload in (saved.get("results") or {}).items():
+            got = (payload.get("metrics") or {}).get(proto.BASE_ROUND)
+            if base is None or got is None or int(got) != int(base):
+                continue
+            self.results[cluster] = payload
+            self.expected.add(cluster)
+            try:
+                self.arrived[cluster] = self.opened_at + float(offsets[cluster])
+            except (KeyError, TypeError, ValueError):
+                self.arrived[cluster] = self.opened_at
+            restored.append(cluster)
+        if restored:
+            logger.info(
+                "round %d: restored the result(s) of %s received before the restart; "
+                "they will be merged without retraining", server_round, sorted(restored))
+
+    def _save(self) -> None:
+        if self.journal is None:
+            return
+        try:
+            staging = self.journal.with_name(self.journal.name + ".tmp")
+            staging.write_text(json.dumps(
+                {"round": self.server_round, "opened": self.opened_wall,
+                 "arrived": {c: round(t - self.opened_at, 3)
+                             for c, t in self.arrived.items() if c in self.results},
+                 "results": self.results}))
+            os.replace(staging, self.journal)
+        except (OSError, TypeError, ValueError) as exc:
+            logger.warning("could not journal the round's results (%s); a restart "
+                           "mid-round would ask the sites to train it again", exc)
 
     def close(self) -> None:
         with self.lock:
@@ -148,28 +263,75 @@ class RoundState:
                 # fit and evaluate share the same server_round integer; reject a late
                 # fit reply arriving during evaluate (or vice versa).
                 return False
+            self.arrived[cluster] = time.monotonic()
             if payload.get("status") == "ok":
                 self.results[cluster] = payload
+                if self.kind == "fit":
+                    self._save()
             else:
                 self.failures[cluster] = str(payload.get("error", "client reported failure"))
             self.lock.notify_all()
             return True
 
-    def wait_for_all(self, deadline: float, still_live=None) -> None:
+    def sit_out(self, cluster: str, grace_s: float = 30.0) -> bool:
+        """A cluster's process has just started: drop it from the round that is open.
+
+        A site that restarts mid-round and is back inside the liveness window never
+        looked dead, so it used to be handed the whole round again -- and every other
+        site, done long before, waited at the barrier for it to train from the start
+        (measured: about six minutes of four idle sites per restart). Its part of this
+        round died with the old process; the round goes on without it and it gets the
+        next one. Within `grace_s` of the round opening nothing is lost by letting it
+        train, and a round it is the only member of is left alone.
+        """
+        with self.lock:
+            if (self.kind != "fit" or cluster not in self.expected
+                    or cluster in self.results or cluster in self.failures
+                    or len(self.expected) < 2
+                    or time.monotonic() - self.opened_at < grace_s):
+                return False
+            self.failures[cluster] = "restarted mid-round; joins the next round"
+            self.lock.notify_all()
+            return True
+
+    def wait_for_all(self, deadline: float, still_live=None, *,
+                     straggler_factor: float = 0.0, straggler_slack: float = 90.0) -> None:
         """Wait for every expected cluster, the deadline, or the last one going silent.
 
         `still_live` is what stops a dead site costing a full round_timeout: clients
         heartbeat while they train, so a cluster that has stopped heartbeating is gone
         rather than busy, and there is nothing left to wait for.
+
+        `straggler_factor` bounds the case liveness cannot see: a cluster that is
+        heartbeating but will not report in useful time -- a hung process whose
+        heartbeat thread lives on, or a site that was restarted mid-round, came back
+        under the same id within the liveness window, and was handed the whole round
+        again. Measured: four sites idle for 20 minutes behind one such site, with
+        round_timeout (30 minutes) the only limit. Once at least half the cohort has
+        reported, the rest get until `factor` times the round's duration so far for
+        the slowest reporter, plus `slack` seconds; then the round closes without
+        them, and their late result is refused like any other.
         """
+        opened = self.opened_at
         with self.lock:
             while time.monotonic() < deadline:
                 answered = set(self.results) | set(self.failures)
                 if answered >= self.expected:
                     return
+                outstanding = self.expected - answered
                 if still_live is not None:
-                    outstanding = self.expected - answered
                     if outstanding and not (outstanding & set(still_live())):
+                        return
+                if straggler_factor > 0 and len(answered) * 2 >= len(self.expected):
+                    slowest = max((self.arrived.get(c, opened) for c in answered),
+                                  default=opened) - opened
+                    limit = opened + straggler_factor * slowest + straggler_slack
+                    if time.monotonic() >= limit:
+                        for cluster in sorted(outstanding):
+                            self.failures[cluster] = (
+                                f"no result {time.monotonic() - opened:.0f}s into the "
+                                f"round, while the other {len(answered)} cluster(s) "
+                                f"had reported by {slowest:.0f}s; closing without it")
                         return
                 self.lock.wait(timeout=1.0)
 
@@ -250,9 +412,15 @@ def make_handler(token: str, manager: HttpClientManager, state: RoundState,
                 return
 
             if self.path.startswith("/join"):
-                manager.touch(cluster)
-                logger.info("cluster %r joined the HTTP round protocol (%d rank(s))",
-                            cluster, int(payload.get("ranks", 0)))
+                # /join doubles as the heartbeat (every ~10 s), so only a cluster
+                # that was not live is news.
+                if manager.touch(cluster):
+                    logger.info("cluster %r joined the HTTP round protocol (%d rank(s))",
+                                cluster, int(payload.get("ranks", 0)))
+                if payload.get("fresh") and state.sit_out(cluster):
+                    logger.warning(
+                        "cluster %r restarted in the middle of round %d; it sits this "
+                        "round out and joins the next one", cluster, state.server_round)
                 self._send(200, {"ok": True, "round": state.server_round})
                 return
 
@@ -298,8 +466,59 @@ def make_handler(token: str, manager: HttpClientManager, state: RoundState,
     return Handler
 
 
+RESULTS_JOURNAL = "round-results.json"
+HOLD_FILE = "hold-clusters"
+"""In the state directory: cluster ids, one per line, that get no new rounds."""
+EVAL_TIMEOUT_S = 600.0
+
+REJOIN_GRACE_S = 45.0
+"""How long a resumed server waits for the clusters of the last merge to reappear.
+
+Clusters heartbeat every ~10 s and retry a dead server with up to 10 s between
+attempts, so they come back spread over that long. Without the wait the first one back
+was given a round alone -- a solo outer step and a full round of idle GPUs at every
+other site -- after every restart."""
+
+
+MERGE_FAILURE_PAUSE_S = 20.0
+"""Wait after a failed merge, so a persistent cause (a full disk) does not spin."""
+
+
+def _resync(strategy) -> None:
+    """After a failed merge: finish or discard it on disk, then reload the counters."""
+    state = getattr(strategy, "state", None)
+    if state is None:
+        return
+    try:
+        state._recover()
+        state._load_meta()
+    except Exception:                                      # noqa: BLE001
+        logger.exception("could not put the global state back after a failed merge; "
+                         "a restart of this server will")
+
+
+def _await_returning(strategy, manager, grace_s: float | None = None) -> None:
+    expected = set(getattr(strategy, "returning_clusters", lambda: [])())
+    if not expected:
+        return
+    grace_s = REJOIN_GRACE_S if grace_s is None else grace_s
+    deadline = time.monotonic() + grace_s
+    logger.info("resumed: waiting up to %.0fs for %s to rejoin before the first round",
+                grace_s, sorted(expected))
+    while time.monotonic() < deadline:
+        missing = expected - set(manager.live())
+        if not missing:
+            logger.info("all %d cluster(s) of the last merge are back", len(expected))
+            return
+        time.sleep(1.0)
+    logger.warning("%s did not rejoin within %.0fs; continuing with %s",
+                   sorted(expected - set(manager.live())), grace_s,
+                   manager.live() or "nobody yet")
+
+
 def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
-               num_rounds: int, round_timeout: float, min_clients: int) -> None:
+               num_rounds: int, round_timeout: float, min_clients: int,
+               straggler_factor: float = 1.5) -> None:
     """The round loop: configure_fit -> collect -> aggregate_fit ->
     configure_evaluate -> collect -> aggregate_evaluate, once per round.
     """
@@ -310,7 +529,11 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
         configs = {proxy.cid: one.config for proxy, one in ins}
         first = configs[clusters[0]]
         state.open(server_round, kind, first, clusters, per_cluster_configs=configs)
-        state.wait_for_all(time.monotonic() + round_timeout, still_live=manager.live)
+        # An evaluation is seconds of work on one or a few sites with every other
+        # site idle behind it, so it does not get the training round's timeout.
+        limit = round_timeout if kind == "fit" else min(round_timeout, EVAL_TIMEOUT_S)
+        state.wait_for_all(time.monotonic() + limit, still_live=manager.live,
+                           straggler_factor=straggler_factor)
         with state.lock:
             got, bad = dict(state.results), dict(state.failures)
             missing = [c for c in clusters if c not in got and c not in bad]
@@ -318,7 +541,7 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
         live_now = set(manager.live())
         for c in missing:
             bad[c] = ("stopped heartbeating mid-round" if c not in live_now
-                      else f"no result within {round_timeout:.0f}s")
+                      else f"no result within {limit:.0f}s")
         if kind == "fit":
             results = [
                 (HttpClientProxy(c),
@@ -341,7 +564,12 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
     logger.info("HTTP round protocol ready: %d round(s), timeout %.0fs, min_clients %d",
                 num_rounds, round_timeout, min_clients)
 
-    for server_round in range(1, num_rounds + 1):
+    # A resumed server continues the numbering where the durable state is, so the
+    # log, the DARL tags and the evaluation cadence do not restart at 1.
+    first_round = int(getattr(strategy, "merge_round", 0)) + 1
+    _await_returning(strategy, manager)
+
+    for server_round in range(first_round, max(first_round, num_rounds) + 1):
         while manager.num_available() < min_clients:
             time.sleep(2.0)
 
@@ -356,7 +584,21 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
         logger.info("[ROUND %d] asking %s to train", server_round,
                     [p.cid for p, _ in fit_ins])
         results, failures = _collect("fit", server_round, fit_ins)
-        strategy.aggregate_fit(server_round, results, failures)
+        try:
+            strategy.aggregate_fit(server_round, results, failures)
+        except Exception:                                  # noqa: BLE001
+            # A merge that raises (a full disk, an I/O error, a bug) used to end
+            # this thread, and with it the run: the endpoint kept answering, every
+            # site polled "wait" for ever, and nothing said why. The merge is
+            # atomic on disk, so the damage is one round: put the state back to
+            # what the files say and go on to the next one.
+            logger.exception(
+                "Round %d: the merge failed; the round is lost and the run continues "
+                "from merge round %s", server_round,
+                getattr(strategy, "merge_round", "?"))
+            _resync(strategy)
+            time.sleep(MERGE_FAILURE_PAUSE_S)
+            continue
 
         eval_ins = strategy.configure_evaluate(server_round, manager)
         if eval_ins:
@@ -382,10 +624,13 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
 
 
 def serve(strategy, *, host: str, port: int, token: str, num_rounds: int,
-          round_timeout: float, min_clients: int) -> None:
+          round_timeout: float, min_clients: int,
+          straggler_factor: float = 1.5) -> None:
     """Start the endpoint and drive the rounds. Blocks until the run ends."""
-    manager = HttpClientManager()
-    state = RoundState()
+    directory = getattr(getattr(strategy, "state", None), "dir", None)
+    manager = HttpClientManager(
+        hold_file=Path(directory) / HOLD_FILE if directory else None)
+    state = RoundState(journal=Path(directory) / RESULTS_JOURNAL if directory else None)
     def run_info() -> dict:
         gs = getattr(strategy, "state", None)
         instance = str(getattr(gs, "instance_id", "") or "") if gs is not None else ""
@@ -405,7 +650,8 @@ def serve(strategy, *, host: str, port: int, token: str, num_rounds: int,
                 host, port, "enforced" if token else "DISABLED")
     try:
         run_rounds(strategy, manager, state, num_rounds=num_rounds,
-                   round_timeout=round_timeout, min_clients=min_clients)
+                   round_timeout=round_timeout, min_clients=min_clients,
+                   straggler_factor=straggler_factor)
         # Bounded: a site that has already died must not hold the node open, but one
         # that is mid-round deserves the chance to be told the run is over.
         grace = time.monotonic() + 3 * POLL_HOLD_S

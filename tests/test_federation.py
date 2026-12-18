@@ -24,10 +24,12 @@ tests/test_titan.py's sibling checks), and any actual training.
 from __future__ import annotations
 
 import json
+import os
 import math
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -1234,6 +1236,155 @@ def _():
     assert state.total_tokens == 4_000_000
 
 
+@check("a token count above what the cluster has ever leased is cut to that")
+def _():
+    """A cluster's token count is its weight in the merge, and was taken on trust.
+
+    'honest' has leased 13 blocks of 1024 windows and reports the 200 steps it
+    trained. 'greedy' reports 1000x that with a zero delta, and has leased nothing.
+    Taken as reported it owns 99.9% of the merge, so the round is thrown away, and
+    its count alone moves the token axis by 26 billion: past the target, ending the
+    run. Held to what the coordinator leased it (plus two blocks of slack), it gets
+    a 13% share and the axis moves by what was trained.
+
+    The books are cumulative. A second honest round that leased nothing new, because
+    its data was fetched during the first (the loader reads ahead), is still within
+    what the site has leased in all, and is counted in full; the first, per-round
+    version of this check cut exactly that round on the live run. A coordinator that
+    cannot be asked, or whose records are not this run's, leaves the counts alone.
+    """
+    leased = {"honest": 26}
+
+    def pending(tag):
+        return dict(leased), 1024
+
+    strategy = _seeded_strategy(server_learning_rate=1.0, server_momentum=0.0,
+                                darl_settle=lambda tag, merged: {},
+                                darl_pending=pending)
+    state = strategy.state
+    before = state.open_global().get("norm.scale", torch.float32).clone()
+    honest = 200 * 64 * 2048
+    seq = {proto.SEQ_LEN: 2048}
+    merged, _ = strategy.aggregate_fit(
+        1,
+        [_site(strategy, "honest", 0.1, honest, **seq),
+         _site(strategy, "greedy", 0.0, honest * 1000, **seq)],
+        [],
+    )
+    assert merged is True
+    cap = 2 * 1024 * 2048
+    assert state.clusters["greedy"].tokens_total == cap, state.clusters["greedy"]
+    assert state.clusters["honest"].tokens_total == honest
+    assert state.total_tokens == honest + cap, state.total_tokens
+    moved = state.open_global().get("norm.scale", torch.float32) - before
+    share = honest / (honest + cap)
+    assert torch.allclose(moved, torch.full_like(moved, 0.1 * share), atol=2e-3), moved[0]
+
+    # Round two: nothing newly leased, the full round is still counted.
+    merged, _ = strategy.aggregate_fit(2, [_site(strategy, "honest", 0.1, honest, **seq)], [])
+    assert merged is True and state.clusters["honest"].tokens_total == 2 * honest
+    # Round three would exceed everything it ever leased: 26 + 2 blocks in all.
+    merged, _ = strategy.aggregate_fit(3, [_site(strategy, "honest", 0.1, honest, **seq)], [])
+    assert state.clusters["honest"].tokens_total == 28 * 1024 * 2048
+
+    # A coordinator whose records are not this run's: nothing is cut.
+    leased["honest"] = 1
+    merged, _ = strategy.aggregate_fit(4, [_site(strategy, "honest", 0.1, honest, **seq)], [])
+    assert state.clusters["honest"].tokens_total == 28 * 1024 * 2048 + honest
+
+    def down(tag):
+        raise OSError("connection refused")
+
+    strategy = _seeded_strategy(server_learning_rate=1.0, server_momentum=0.0,
+                                darl_settle=lambda tag, merged: {}, darl_pending=down)
+    merged, _ = strategy.aggregate_fit(
+        1, [_site(strategy, "honest", 0.1, honest, **seq)], [])
+    assert merged is True and strategy.state.total_tokens == honest
+
+
+@check("a solo round applies no outer weight decay; a shared round does")
+def _():
+    """REGRESSION: run v2-28b-b, rounds 194-279, held-out loss 2.97 -> 3.07.
+
+    The sites train with weight decay 0 and the server decays instead, by
+    outer_weight_decay x steps x lr per round: 0.9% with that run's settings. Sized
+    for a shared round, where eta 0.7 and momentum 0.9 amplify the averaged delta
+    about sevenfold. A solo round applies the delta once, at eta 1 and beta 0, and
+    the same decay then outweighs it: with LUMI alone the weights shrank 0.9% a
+    round for 85 rounds. A zero delta isolates the decay: solo leaves the weights
+    exactly where they were, a two-site round shrinks them by the configured amount.
+    """
+    lr, steps, wd = 4.5e-4, 200, 0.1
+    extra = {proto.STEPS: steps, "lr": lr}
+
+    strategy = _seeded_strategy(server_learning_rate=0.7, server_momentum=0.9,
+                                outer_weight_decay=wd, momentum_warmup_rounds=0)
+    before = strategy.state.open_global().get("norm.scale", torch.float32).clone()
+    merged, _ = strategy.aggregate_fit(1, [_site(strategy, "lumi", 0.0, 1000, **extra)], [])
+    assert merged is True
+    after = strategy.state.open_global().get("norm.scale", torch.float32)
+    assert torch.equal(after, before), "a solo round decayed the weights"
+
+    strategy = _seeded_strategy(server_learning_rate=0.7, server_momentum=0.9,
+                                outer_weight_decay=wd, momentum_warmup_rounds=0)
+    state = strategy.state
+    names = list(state.open_global().keys)
+    decayed = next(k for k in names if state.open_global().get(k, torch.float32).ndim >= 2)
+    before = state.open_global().get(decayed, torch.float32).clone()
+    merged, _ = strategy.aggregate_fit(
+        1, [_site(strategy, "lumi", 0.0, 1000, **extra),
+            _site(strategy, "snellius", 0.0, 1000, **extra)], [])
+    assert merged is True
+    after = state.open_global().get(decayed, torch.float32)
+    ratio = float(after.norm() / before.norm())
+    assert abs(ratio - (1.0 - wd * steps * lr)) < 1e-3, ratio
+
+
+@check("a steady fall of the weight norm, or a rising held-out loss, is reported")
+def _():
+    """What nobody was told for eleven hours on run v2-28b-b.
+
+    The sites report their weight norm each round and the server evaluates every
+    few rounds. A norm that falls every round by 0.9% trips the alarm within the
+    window; a norm that wanders, or falls too little, does not. A held-out loss
+    whose recent evaluations average higher than the ones before trips the other.
+    """
+    from pww.central import strategy as module
+
+    seen = []
+
+    class Tap:
+        def log(self, level, message, *args):
+            if level >= module.ERROR:
+                seen.append(message % args)
+
+    strategy = _seeded_strategy()
+    real, module.logger = module.logger, Tap()
+    try:
+        def rounds(norms):
+            strategy._weight_trend.clear()
+            for index, norm in enumerate(norms, 1):
+                strategy.state.round = index
+                strategy._watch_weights(index, [(None, _fit_res({"param_norm": norm}, 1))])
+
+        rounds([2000.0 * 0.991 ** i for i in range(module.WEIGHT_TREND_ROUNDS + 1)])
+        assert len(seen) == 1 and "weight norm has fallen" in seen[0], seen
+        seen.clear()
+        rounds([2000.0 * 0.9957 ** i for i in range(30)])   # a healthy run settling
+        rounds([2000.0 + (5.0 if i % 2 else -5.0) for i in range(30)])   # not steady
+        rounds([2000.0 * 1.01 ** i for i in range(30)])              # growing
+        assert not seen, seen
+
+        for loss in (2.99, 2.98, 2.97, 2.975, 2.97, 2.972):           # flat with noise
+            strategy._watch_eval(loss)
+        assert not seen, seen
+        for loss in (2.99, 3.00, 3.01, 3.02):
+            strategy._watch_eval(loss)
+        assert seen and "RISING" in seen[0], seen
+    finally:
+        module.logger = real
+
+
 @check("the strategy refuses to start without the pieces it needs")
 def _():
     from pww.central.strategy import FedMom
@@ -1742,6 +1893,640 @@ def _():
     assert [step(s) for s in (100, 150, 200)] == [201, 202, 203]
     # And it resumes tracking the truth as soon as the run overtakes the bumps.
     assert step(400) == 400
+
+
+@check("a server killed at any point of a merge resumes on one consistent round")
+def _():
+    """The model, the momentum and the metadata are promoted by separate renames.
+
+    Found by SIGKILLing a live aggregator mid-merge: killed between two of those
+    renames it used to come back as "round N" metadata beside a round N+1 model, and
+    killed before them it left gigabytes of partial files behind for good. Now the
+    merge is either finished from its commit record or discarded as a whole.
+    """
+    import os as _os
+    from pww.central import globalstate as gs
+
+    def _run(crash_after: int | None, crash_in_write: bool = False):
+        """Merge once, dying after `crash_after` renames (None = no crash)."""
+        tmp = tempfile.TemporaryDirectory()
+        root = Path(tmp.name)
+        write_state_dict(root / "init.pww", _model())
+        state = GlobalState(root / "state")
+        state.initialise_from_file(root / "init.pww")
+        before = state.open_global().get("norm.scale", torch.float32).clone()
+        real_replace, calls = _os.replace, [0]
+
+        def dying_replace(src, dst):
+            if str(src).endswith(".next") or str(src).endswith(gs.COMMIT_NAME):
+                if calls[0] == crash_after:
+                    raise KeyboardInterrupt("killed")
+                calls[0] += 1
+            return real_replace(src, dst)
+
+        if crash_in_write:
+            (root / "state" / "global.pww.next.tmp").write_bytes(b"x" * 64)
+            (root / "state" / "momentum.pww.next").write_bytes(b"x" * 64)
+        else:
+            gs.os.replace = dying_replace
+            try:
+                state.merge(
+                    [Contribution("lumi", _delta(root / "d.pww", 0.1, 0), weight=1.0,
+                                  tokens=1000, steps=100, base_round=0)],
+                    server_learning_rate=1.0, server_momentum=0.0,
+                )
+            except KeyboardInterrupt:
+                pass
+            finally:
+                gs.os.replace = real_replace
+        again = GlobalState(root / "state")
+        value = again.open_global().get("norm.scale", torch.float32)
+        left = sorted(p.name for p in (root / "state").iterdir()
+                      if p.name.endswith((".next", ".tmp", ".commit")))
+        return tmp, again, before, value, left
+
+    # Killed while still writing: nothing was promoted, so the round is unchanged.
+    tmp, again, before, value, left = _run(None, crash_in_write=True)
+    assert again.round == 0 and torch.equal(value, before), again.round
+    assert not left, left
+    tmp.cleanup()
+
+    # Killed after 0, 1 or 2 renames (model, momentum, metadata): the commit record
+    # exists, so every case must come back as the finished round 1.
+    for crash_after in (0, 1, 2):
+        tmp, again, before, value, left = _run(crash_after)
+        assert again.round == 1, (crash_after, again.round)
+        assert again.global_step == 100 and again.total_tokens == 1000, crash_after
+        assert torch.allclose(value, before + 0.1, atol=1e-6), crash_after
+        with TensorFile(again.momentum_path) as momentum:
+            assert momentum.meta.get("round") == 1, (crash_after, momentum.meta)
+        assert not left, (crash_after, left)
+        tmp.cleanup()
+
+    # And an undisturbed merge leaves nothing behind either.
+    tmp, again, before, value, left = _run(None)
+    assert again.round == 1 and not left, (again.round, left)
+    tmp.cleanup()
+
+
+@check("a resumed server waits for the last round's clusters and keeps its numbering")
+def _():
+    """A restart used to hand the first cluster back a round of its own.
+
+    Clusters return over ~10 s (their heartbeat interval), the driver started as soon
+    as one was live, and with min_clients=1 that meant a solo outer step and an idle
+    round for everyone else after every server restart.
+    """
+    from pww.central import httpround
+
+    class Strategy:
+        merge_round = 10
+        def returning_clusters(self):
+            return ["a", "b"]
+
+    manager = httpround.HttpClientManager()
+    assert manager.touch("a") is True, "first sight of a cluster is a join"
+    assert manager.touch("a") is False, "a heartbeat is not"
+
+    import threading
+    threading.Timer(0.3, lambda: manager.touch("b")).start()
+    started = time.monotonic()
+    httpround._await_returning(Strategy(), manager, grace_s=5.0)
+    waited = time.monotonic() - started
+    assert 0.2 < waited < 3.0, waited
+    assert set(manager.live()) == {"a", "b"}
+
+    # A cluster that never returns costs the grace period and no more.
+    class Gone(Strategy):
+        def returning_clusters(self):
+            return ["a", "dead"]
+    started = time.monotonic()
+    httpround._await_returning(Gone(), manager, grace_s=1.0)
+    assert 0.9 < time.monotonic() - started < 3.0
+
+
+@check("a finite but diverged delta is refused, and the rest merge as the round they are")
+def _():
+    """The guard against an exploded update existed only in the removed transport.
+
+    One site at +0.1 and one at 1e30 used to merge into a global model of 6.65e29.
+    Now the diverged site is dropped, and because one site is left the outer step is
+    the solo one (eta 1, no momentum, no outer decay) -- not the two-site step the
+    round was configured with before the rejection.
+    """
+    from pww.central.globalstate import NonFiniteContribution
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write_state_dict(root / "init.pww", _model())
+        state = GlobalState(root / "state")
+        state.initialise_from_file(root / "init.pww")
+        before = state.open_global().get("norm.scale", torch.float32).clone()
+        seen = []
+
+        def policy(merged):
+            seen.append([item.cluster for item in merged])
+            return (1.0, 0.0, 0.0) if len(merged) == 1 else (0.5, 0.9, 0.1)
+
+        state.merge(
+            [Contribution("good", _delta(root / "g.pww", 0.1, 0), weight=1.0,
+                          tokens=1000, steps=100, base_round=0),
+             Contribution("evil", _delta(root / "e.pww", 1e30, 0), weight=1.0,
+                          tokens=1000, steps=100, base_round=0)],
+            max_weight_growth=1.0e3, step_policy=policy,
+        )
+        after = state.open_global().get("norm.scale", torch.float32)
+        assert torch.allclose(after, before + 0.1, atol=1e-6), after
+        assert seen == [["good", "evil"], ["good"]], seen
+        assert state.last_merged_clusters == ["good"] and state.total_tokens == 1000
+        assert "evil" not in state.clusters or state.clusters["evil"].rounds_contributed == 0
+
+        # Large but legitimate movement is not refused: 50x the largest weight.
+        state.merge(
+            [Contribution("good", _delta(root / "g2.pww", 50.0, 1), weight=1.0,
+                          tokens=1000, steps=100, base_round=1)],
+            server_learning_rate=1.0, server_momentum=0.0, max_weight_growth=1.0e3,
+        )
+        assert state.round == 2
+
+        # Every site diverged: nothing is merged and the model does not move.
+        held = state.open_global().get("norm.scale", torch.float32).clone()
+        try:
+            state.merge(
+                [Contribution("evil", _delta(root / "e2.pww", 1e30, 2), weight=1.0,
+                              tokens=1000, base_round=2)],
+                server_learning_rate=1.0, server_momentum=0.0, max_weight_growth=1.0e3,
+            )
+            raise AssertionError("a diverged-only round was merged")
+        except NonFiniteContribution:
+            pass
+        assert state.round == 2
+        assert torch.equal(state.open_global().get("norm.scale", torch.float32), held)
+
+
+@check("a blob store that is down for a while does not end the transfer")
+def _():
+    """Found by killing a live blob store for 90 s during an upload.
+
+    The client gave up after about half a minute of refused connections, which ended
+    the site. An unreachable store is now waited out against a time budget, while a
+    store that answers with an error still gets only `retries` attempts.
+    """
+    import socket as _socket
+    from pww.delta import BlobClient, BlobTransportError
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source = root / "delta.pww"
+        source.write_bytes(b"d" * 4096)
+        with _socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        started = {}
+
+        def bring_up():
+            httpd = make_server(BlobStore(root / "blobs"), host="127.0.0.1", port=port)
+            started["httpd"] = httpd
+            httpd.serve_forever()
+
+        threading.Timer(2.5, lambda: threading.Thread(target=bring_up, daemon=True).start()).start()
+        client = BlobClient(f"http://127.0.0.1:{port}", retries=1, timeout=10, budget=30)
+        client.backoff = 1.0                      # ~1 s between attempts
+        begun = time.monotonic()
+        assert client.put("delta.pww", source) == 4096
+        waited = time.monotonic() - begun
+        assert 2.0 < waited < 20.0, waited
+        assert (root / "blobs" / "delta.pww").read_bytes() == b"d" * 4096
+        started["httpd"].shutdown()
+        started["httpd"].server_close()
+
+        # Past the budget it does give up, and says how long it tried.
+        gone = BlobClient(f"http://127.0.0.1:{port}", retries=1, timeout=5, budget=1.5)
+        gone.backoff = 1.0
+        begun = time.monotonic()
+        try:
+            gone.put("delta.pww", source)
+            raise AssertionError("upload to a dead store succeeded")
+        except BlobTransportError as exc:
+            assert "attempts over" in str(exc), exc
+        waited = time.monotonic() - begun
+        assert 1.0 < waited < 15.0, waited
+
+
+@check("a restarted blob store clears the partial uploads of the one before it")
+def _():
+    with tempfile.TemporaryDirectory() as tmp:
+        store = BlobStore(Path(tmp) / "blobs")
+        (store.root / "kept.pww").write_bytes(b"k" * 10)
+        (store.tmp / "delta.pww.1234.5678").write_bytes(b"p" * 300)
+        again = BlobStore(Path(tmp) / "blobs")
+        assert (again.tmp / "delta.pww.1234.5678").exists(), "constructing must not delete"
+        assert again.clear_incoming() == (1, 300)
+        assert not list(again.tmp.iterdir()) and (again.root / "kept.pww").exists()
+        assert again.clear_incoming() == (0, 0)
+
+
+@check("a download is split over several connections, and a slow one is resumed")
+def _():
+    """One flow from the central node repeatedly ran at 3-8 MiB/s beside others at 100.
+
+    The store now serves byte ranges and the client fetches a blob over several
+    connections, dropping one that falls under a rate floor and resuming it where it
+    stopped. An older store without ranges still gets the plain download.
+    """
+    from pww import delta as delta_mod
+    from pww.delta import BlobClient
+
+    saved = (delta_mod.RANGED_MIN_BYTES, delta_mod.RANGED_MIN_PART,
+             delta_mod.RANGED_READ, delta_mod.SLOW_WINDOW_S)
+    delta_mod.RANGED_MIN_BYTES, delta_mod.RANGED_MIN_PART = 1 << 16, 1 << 14
+    delta_mod.RANGED_READ = 1 << 12
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = bytes(range(256)) * 4096 + b"tail-not-a-multiple"      # ~1 MiB
+            (root / "blobs").mkdir()
+            (root / "blobs" / "g.pww").write_bytes(payload)
+            httpd = make_server(BlobStore(root / "blobs"), host="127.0.0.1", port=0)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            url = f"http://127.0.0.1:{httpd.server_address[1]}"
+            try:
+                # The store answers a range with exactly that range.
+                request = urllib.request.Request(
+                    f"{url}/blob/g.pww", headers={"Range": "bytes=1000-1999"})
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    assert response.status == 206
+                    assert response.read() == payload[1000:2000]
+                request = urllib.request.Request(
+                    f"{url}/blob/g.pww", headers={"Range": f"bytes={len(payload) - 5}-"})
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    assert response.read() == payload[-5:]
+
+                client = BlobClient(url, retries=1, timeout=20, streams=4)
+                assert client.get("g.pww", root / "four.pww") == len(payload)
+                assert (root / "four.pww").read_bytes() == payload
+
+                # Every window counts as slow: each part is dropped and resumed up to
+                # the limit and the file still arrives intact.
+                delta_mod.SLOW_WINDOW_S = 0.0
+                slow = BlobClient(url, retries=1, timeout=20, streams=3, slow_rate=1e18)
+                assert slow.get("g.pww", root / "slow.pww") == len(payload)
+                assert (root / "slow.pww").read_bytes() == payload
+
+                single = BlobClient(url, retries=1, timeout=20, streams=1)
+                assert single.get("g.pww", root / "one.pww") == len(payload)
+                assert (root / "one.pww").read_bytes() == payload
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+    finally:
+        (delta_mod.RANGED_MIN_BYTES, delta_mod.RANGED_MIN_PART,
+         delta_mod.RANGED_READ, delta_mod.SLOW_WINDOW_S) = saved
+
+
+@check("a server restarted mid-round takes back the results it had already received")
+def _():
+    """Found on a full central restart: results reported before the kill were lost.
+
+    The sites were then asked to train the round again, and the data blocks pending
+    for their first, discarded delta were returned to the pool or committed without
+    ever being merged. The open round's results are now journalled and restored.
+    """
+    from pww.central.httpround import RoundState
+
+    def result(base: int) -> dict:
+        return {"kind": "fit", "status": "ok", "num_examples": 100,
+                "metrics": {proto.BASE_ROUND: base, proto.CLUSTER: "a"}}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        journal = Path(tmp) / "round-results.json"
+        first = RoundState(journal=journal)
+        first.open(7, "fit", {proto.ROUND: 6}, ["a", "b"])
+        assert first.submit("a", 7, result(6)) is True
+        assert journal.is_file()
+
+        # The restarted server reopens round 7 on base round 6: "a" is not asked again.
+        second = RoundState(journal=journal)
+        second.open(7, "fit", {proto.ROUND: 6}, ["a", "b"])
+        assert set(second.results) == {"a"} and second.expected == {"a", "b"}
+        assert second.results["a"]["num_examples"] == 100
+        # A cluster that reported and then died is still merged.
+        third = RoundState(journal=journal)
+        third.open(7, "fit", {proto.ROUND: 6}, ["b"])
+        assert set(third.results) == {"a"} and third.expected == {"a", "b"}
+
+        # Another round, another base model, or an evaluation: nothing is restored.
+        for round_no, kind, base in ((8, "fit", 7), (7, "fit", 5), (7, "evaluate", 6)):
+            other = RoundState(journal=journal)
+            other.open(round_no, kind, {proto.ROUND: base}, ["a", "b"])
+            assert not other.results, (round_no, kind, base, other.results)
+
+        # Without a journal nothing changes, and a damaged file is ignored.
+        plain = RoundState()
+        plain.open(7, "fit", {proto.ROUND: 6}, ["a"])
+        assert plain.submit("a", 7, result(6)) and not plain.journal
+        journal.write_text("{ not json")
+        broken = RoundState(journal=journal)
+        broken.open(7, "fit", {proto.ROUND: 6}, ["a"])
+        assert not broken.results
+
+
+@check("a cluster that is alive but not reporting cannot stall the round for the timeout")
+def _():
+    """Found with a site restarted mid-round: four sites idled 20 minutes behind it.
+
+    It came back under the same id inside the liveness window, so it never looked
+    dead, and was handed the whole round again; round_timeout (30 minutes) was the
+    only bound. Once half the cohort has reported, the rest now get a multiple of the
+    slowest reporter's time plus slack.
+    """
+    from pww.central.httpround import RoundState
+
+    state = RoundState()
+    state.open(3, "fit", {proto.ROUND: 2}, ["a", "b", "hung"])
+    ok = {"kind": "fit", "status": "ok", "num_examples": 1, "metrics": {}}
+    threading.Timer(0.2, lambda: state.submit("a", 3, ok)).start()
+    threading.Timer(0.4, lambda: state.submit("b", 3, ok)).start()
+    started = time.monotonic()
+    state.wait_for_all(time.monotonic() + 30, still_live=lambda: ["a", "b", "hung"],
+                       straggler_factor=1.5, straggler_slack=0.5)
+    waited = time.monotonic() - started
+    # slowest reporter at ~0.4 s -> limit ~0.4 * 1.5 + 0.5 = 1.1 s
+    assert 0.9 < waited < 4.0, waited
+    assert set(state.results) == {"a", "b"} and "hung" in state.failures
+    assert "closing without it" in state.failures["hung"]
+
+    # With fewer than half reported it keeps waiting (until liveness or the deadline).
+    state = RoundState()
+    state.open(4, "fit", {proto.ROUND: 3}, ["a", "b", "c"])
+    state.submit("a", 4, ok)
+    started = time.monotonic()
+    state.wait_for_all(time.monotonic() + 1.5, still_live=lambda: ["a", "b", "c"],
+                       straggler_factor=1.5, straggler_slack=0.1)
+    assert time.monotonic() - started >= 1.4 and not state.failures
+
+    # Factor 0 is the old behaviour.
+    state = RoundState()
+    state.open(5, "fit", {proto.ROUND: 4}, ["a", "hung"])
+    state.submit("a", 5, ok)
+    started = time.monotonic()
+    state.wait_for_all(time.monotonic() + 1.2, still_live=lambda: ["a", "hung"])
+    assert time.monotonic() - started >= 1.1 and not state.failures
+
+
+@check("a server restarted late in a round keeps the round's clock for the straggler limit")
+def _():
+    """Found by restarting the aggregator six minutes into a seven-minute round.
+
+    The reopened round was timed from the restart. Four sites reported within 24 s of
+    it, so the limit for the fifth became 1.5 x 24 + 90 s, and it was closed out two
+    minutes before it would have finished: a round of its training and 13 blocks
+    discarded. The journal now carries when the round opened, so "the slowest
+    reporter took 300 s" stays true across the restart.
+    """
+    from pww.central.httpround import RoundState
+
+    ok = {"kind": "fit", "status": "ok", "num_examples": 1,
+          "metrics": {proto.BASE_ROUND: 2}}
+    with tempfile.TemporaryDirectory() as tmp:
+        journal = Path(tmp) / "round-results.json"
+        first = RoundState(journal=journal)
+        first.open(3, "fit", {proto.ROUND: 2}, ["a", "b", "slow"])
+        saved = json.loads(journal.read_text())
+        assert saved["round"] == 3 and saved["results"] == {}, saved
+        saved["opened"] -= 300.0                       # the round opened 5 minutes ago
+        journal.write_text(json.dumps(saved))
+
+        second = RoundState(journal=journal)
+        second.open(3, "fit", {proto.ROUND: 2}, ["a", "b", "slow"])
+        threading.Timer(0.1, lambda: second.submit("a", 3, ok)).start()
+        threading.Timer(0.2, lambda: second.submit("b", 3, ok)).start()
+        started = time.monotonic()
+        second.wait_for_all(time.monotonic() + 2.0, still_live=lambda: ["a", "b", "slow"],
+                            straggler_factor=1.5, straggler_slack=0.5)
+        assert time.monotonic() - started >= 1.9, "closed on the restart's clock"
+        assert not second.failures, second.failures
+
+        # The arrival times of results taken before the restart survive it as well.
+        arrived = json.loads(journal.read_text())["arrived"]
+        assert 299.0 < arrived["a"] < 303.0, arrived
+        third = RoundState(journal=journal)
+        third.open(3, "fit", {proto.ROUND: 2}, ["a", "b", "slow"])
+        assert set(third.results) == {"a", "b"}
+        assert 299.0 < third.arrived["a"] - third.opened_at < 303.0
+
+
+@check("a blob damaged in transit is refused on upload and on download")
+def _():
+    """Nothing checked the payload of a blob.
+
+    The tensor format validates its header, not its data, and the transfer only
+    counted bytes. One flipped bit in a delta was merged into the global model; one
+    in a global model was trained on by a site, whose delta is then measured against
+    a base nobody else has. The uploader now sends the content hash and the store
+    refuses a body that does not match; the store returns the hash and the client
+    checks what it assembled, on the single-stream and the ranged path alike.
+    """
+    from pww import delta as delta_mod
+    from pww.central.blobstore import DIGEST_HEADER, BlobStore, content_hash, make_server
+    from pww.delta import BlobClient, BlobTransportError
+
+    saved = (delta_mod.RANGED_MIN_BYTES, delta_mod.RANGED_MIN_PART)
+    delta_mod.RANGED_MIN_BYTES, delta_mod.RANGED_MIN_PART = 1 << 16, 1 << 16
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = bytes(range(256)) * 4096                           # 1 MiB
+            source = root / "delta.pww"
+            source.write_bytes(payload)
+            store = BlobStore(root / "blobs")
+            httpd = make_server(store, host="127.0.0.1", port=0)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            url = f"http://127.0.0.1:{httpd.server_address[1]}"
+            try:
+                # Upload: a body that does not hash to what the sender announced.
+                damaged = bytearray(payload)
+                damaged[70_000] ^= 0x10
+                request = urllib.request.Request(
+                    f"{url}/blob/d.pww", data=bytes(damaged), method="PUT",
+                    headers={DIGEST_HEADER: content_hash(source)})
+                try:
+                    urllib.request.urlopen(request, timeout=10)
+                    raise AssertionError("a damaged upload was accepted")
+                except urllib.error.HTTPError as exc:
+                    assert exc.code == 500 and "damaged" in exc.read().decode(), exc
+                assert not store.exists("d.pww"), "the damaged blob was stored"
+
+                client = BlobClient(url, retries=2, timeout=20, streams=1)
+                client.put("d.pww", source)
+                assert store.digest("d.pww") == content_hash(source)
+                assert client.get("d.pww", root / "ok.pww") == len(payload)
+
+                # Download: the bytes on the way out differ from what the store
+                # hashed. Same size and mtime, so the store still vouches for the
+                # original; every attempt is refused and nothing is left behind.
+                blob = store.path("d.pww")
+                stat = blob.stat()
+                blob.write_bytes(bytes(damaged))
+                os.utime(blob, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                for streams in (1, 4):
+                    reader = BlobClient(url, retries=2, timeout=20, streams=streams)
+                    target = root / f"bad{streams}.pww"
+                    try:
+                        reader.get("d.pww", target)
+                        raise AssertionError(f"damaged download accepted ({streams})")
+                    except BlobTransportError as exc:
+                        assert "damaged" in str(exc), exc
+                    assert not target.exists(), "a damaged file was left in place"
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+    finally:
+        delta_mod.RANGED_MIN_BYTES, delta_mod.RANGED_MIN_PART = saved
+
+
+@check("an unreadable state record resumes from the one before, never as a new run")
+def _():
+    """meta.json is the only record of which round the global model is at.
+
+    Emptied or damaged, the server died at start with a JSON traceback. Missing, it
+    was worse: the directory looked new, the server waited for a site to seed it,
+    and the run would have begun again at round 0 without anyone deciding so. The
+    record of the merge before is kept and used, loudly; with nothing readable and
+    a model on disk the server refuses and says what to do.
+    """
+    strategy = _seeded_strategy(server_learning_rate=1.0, server_momentum=0.0)
+    state = strategy.state
+    for index in (1, 2):
+        merged, _ = strategy.aggregate_fit(index, [_site(strategy, "lumi", 0.1, 1000)], [])
+        assert merged is True
+    assert state.round == 2
+    directory = state.dir
+
+    for damage in (b"", b"{ \"round\": 2, \"glob", b"\xff\xfe"):
+        state.meta_path.write_bytes(damage)
+        again = GlobalState(directory)
+        assert again.round == 1 and again.initialised, again.round
+    state.meta_path.unlink()
+    assert GlobalState(directory).round == 1
+
+    state.meta_path.with_name("meta.json.prev").unlink()
+    try:
+        GlobalState(directory)
+        raise AssertionError("a model without a record was taken for a new run")
+    except RuntimeError as exc:
+        assert "--fresh-model" in str(exc), exc
+
+
+@check("a merge that raises costs one round, not the run")
+def _():
+    """An OSError in the merge (a full disk) used to end the round thread.
+
+    The endpoint kept answering, every site polled 'wait' for ever, and the log
+    ended on a traceback nobody was watching. The loop now logs it, puts the state
+    back to what is on disk, and opens the next round.
+    """
+    from pww.central import httpround
+
+    calls = []
+
+    class Strategy:
+        merge_round = 0
+        target_tokens_reached = False
+        all_exhausted = False
+        state = None
+
+        def start(self):
+            pass
+
+        def configure_fit(self, server_round, manager):
+            from pww.central.roundtypes import FitIns
+            return [(p, FitIns(config={proto.ROUND: 0})) for p in manager.sample(8)]
+
+        def aggregate_fit(self, server_round, results, failures):
+            calls.append(server_round)
+            if len(calls) == 1:
+                raise OSError(28, "No space left on device")
+            self.all_exhausted = True
+
+        def configure_evaluate(self, server_round, manager):
+            return []
+
+    manager = httpround.HttpClientManager()
+    manager.touch("a")
+    state = httpround.RoundState()
+    ok = {"kind": "fit", "status": "ok", "num_examples": 1, "metrics": {}}
+
+    def site():
+        for _ in range(200):
+            with state.lock:
+                current, kind = state.server_round, state.kind
+                answered = "a" in state.results
+            if kind == "fit" and not answered:
+                state.submit("a", current, ok)
+            manager.touch("a")
+            time.sleep(0.02)
+
+    threading.Thread(target=site, daemon=True).start()
+    saved, httpround.MERGE_FAILURE_PAUSE_S = httpround.MERGE_FAILURE_PAUSE_S, 0.05
+    try:
+        httpround.run_rounds(Strategy(), manager, state, num_rounds=5,
+                             round_timeout=10.0, min_clients=1)
+    finally:
+        httpround.MERGE_FAILURE_PAUSE_S = saved
+    assert calls == [1, 2], calls
+
+
+@check("a cluster listed in the hold file gets no new round and stays live")
+def _():
+    """The operator's way to take a site out of the rounds without touching its job."""
+    from pww.central.httpround import HttpClientManager
+
+    with tempfile.TemporaryDirectory() as tmp:
+        hold = Path(tmp) / "hold-clusters"
+        manager = HttpClientManager(hold_file=hold)
+        for name in ("a", "b", "c"):
+            manager.touch(name)
+        assert [p.cid for p in manager.sample(8)] == ["a", "b", "c"]      # no file
+        hold.write_text("# maintenance\nb\n\nc  # suspect\n")
+        assert [p.cid for p in manager.sample(8)] == ["a"]
+        assert manager.num_available() == 1
+        # Still live: a round it is already in is waited for, not closed as dead.
+        assert manager.live() == ["a", "b", "c"]
+        hold.write_text("")
+        assert manager.num_available() == 3
+
+
+@check("a cluster that restarts mid-round sits it out instead of redoing it")
+def _():
+    from pww.central.httpround import RoundState
+
+    ok = {"kind": "fit", "status": "ok", "num_examples": 1, "metrics": {}}
+    state = RoundState()
+    state.open(9, "fit", {proto.ROUND: 8}, ["a", "b"])
+    assert state.sit_out("b") is False, "right after the round opened it may still train"
+    state.opened_at -= 100.0
+    assert state.sit_out("b") is True and "restarted" in state.failures["b"]
+    assert state.sit_out("b") is False, "only once"
+    assert state.submit("a", 9, ok)
+    state.wait_for_all(time.monotonic() + 5, still_live=lambda: ["a", "b"])
+    assert set(state.results) == {"a"}
+
+    # Not for a cluster that already reported, one outside the round, a solo round,
+    # or an evaluation.
+    state = RoundState()
+    state.open(10, "fit", {proto.ROUND: 9}, ["a", "b"])
+    state.opened_at -= 100.0
+    state.submit("a", 10, ok)
+    assert state.sit_out("a") is False and state.sit_out("stranger") is False
+    solo = RoundState()
+    solo.open(11, "fit", {proto.ROUND: 10}, ["a"])
+    solo.opened_at -= 100.0
+    assert solo.sit_out("a") is False
+    ev = RoundState()
+    ev.open(11, "evaluate", {}, ["a", "b"])
+    ev.opened_at -= 100.0
+    assert ev.sit_out("a") is False
 
 
 def main() -> int:

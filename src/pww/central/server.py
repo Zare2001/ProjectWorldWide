@@ -107,6 +107,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Seconds to wait for a round's results. One round is H inner steps plus "
              "a weight exchange, so minutes, not seconds.",
     )
+    parser.add_argument(
+        "--straggler-factor", type=float, default=1.5,
+        help="Once at least half of a round's clusters have reported, the rest get "
+             "until this many times the slowest reporter's round duration, plus 90 s, "
+             "before the round is merged without them. Bounds a cluster that is alive "
+             "(heartbeating) but hung, or that restarted mid-round and is redoing the "
+             "whole round while everyone else idles. 0 waits for --round-timeout.",
+    )
 
     g = parser.add_argument_group("experiment tracking (wandb / trackio)")
     g.add_argument(
@@ -361,6 +369,8 @@ def build_metric_aggregators(
     wandb_run_name: str | None = None,
     config_dict: dict | None = None,
     control: dict | None = None,
+    wandb_id_file: str | None = None,
+    resume_from: dict | None = None,
 ):
     """The two metric aggregation callbacks, as a pair.
 
@@ -388,6 +398,12 @@ def build_metric_aggregators(
         # different x values.
         "global_step": 0,
     }
+    # A resumed server continues these from the durable state. Starting at zero put
+    # every point after a restart back at the origin of `train/cum_tokens` -- the
+    # default x-axis -- and reported "N total tokens" as if the run had just begun.
+    for key, value in (resume_from or {}).items():
+        if key in state and value:
+            state[key] = dict(value) if isinstance(value, dict) else int(value)
 
     wandb_run = None
     wandb_step = MonotonicStep()
@@ -403,7 +419,16 @@ def build_metric_aggregators(
             config=config_dict or {},
             space_id=trackio_space_id,
             server_url=trackio_server_url,
+            wandb_id_file=wandb_id_file,
         )
+        # A resumed W&B run already holds points up to its last step, and W&B drops
+        # anything logged below it.
+        try:
+            import wandb as _wandb
+            if _wandb.run is not None and int(_wandb.run.step or 0) > 0:
+                wandb_step(int(_wandb.run.step))
+        except Exception:                                             # noqa: BLE001
+            pass
 
     if wandb_run is not None:
         # Handed to the strategy through `control`, so the Jensen controller can put
@@ -661,11 +686,63 @@ def build_metric_aggregators(
     return aggregate_fit_metrics, aggregate_eval_metrics
 
 
-def make_darl_settler(port: int, token: str, *, timeout: float = 10.0, retries: int = 3):
+def make_darl_probe(port: int, token: str = "", *, timeout: float = 10.0):
+    """probe() raises unless the DARL coordinator on this machine answers /health."""
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def probe() -> None:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{int(port)}/health", headers={"X-DARL-Token": token})
+        with opener.open(request, timeout=timeout) as reply:
+            reply.read()
+
+    return probe
+
+
+def make_darl_pending(port: int, token: str = "", *, timeout: float = 10.0):
+    """pending(tag) -> ({cluster: blocks ever leased}, samples_per_block).
+
+    Raises OSError when the coordinator does not answer or is too old to know the
+    route; the caller then merges without the check.
+    """
+    import json
+    import urllib.request
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    url = f"http://127.0.0.1:{int(port)}/pending"
+
+    def pending(tag: int) -> tuple[dict[str, int], int]:
+        request = urllib.request.Request(
+            url, data=json.dumps({"tag": int(tag)}).encode(), method="POST",
+            headers={"Content-Type": "application/json", "X-DARL-Token": token},
+        )
+        with opener.open(request, timeout=timeout) as response:
+            reply = json.loads(response.read() or b"{}")
+        if "granted" not in reply:
+            raise ValueError("the coordinator is too old to report leased blocks")
+        return ({str(k): int(v) for k, v in (reply.get("granted") or {}).items()},
+                int(reply.get("block_size", 0)))
+
+    return pending
+
+
+def make_darl_settler(port: int, token: str, *, timeout: float = 10.0, retries: int = 3,
+                      budget: float = 240.0):
     """settle(tag, merged) -> reply, as a call to the DARL coordinator on this machine.
 
     The coordinator runs next to this server, so the call never crosses the network
     that the clusters use, and no proxy is involved.
+
+    A settle that COMMITS something (`merged` is not empty) is retried for up to
+    `budget` seconds. Three quick attempts used to be all: a coordinator that was
+    restarting at the end of a round then missed the verdict, and at the next settle
+    every block of the round it missed went back to the pool -- data already merged
+    into the model, handed out and trained on a second time. The clusters cannot get
+    new ranges while the coordinator is down anyway, so waiting here costs nothing.
+    A settle with nothing to commit keeps the short loop; losing it only delays the
+    return of blocks that expire by themselves.
     """
     import json
     import urllib.request
@@ -679,17 +756,30 @@ def make_darl_settler(port: int, token: str, *, timeout: float = 10.0, retries: 
             url, data=body, method="POST",
             headers={"Content-Type": "application/json", "X-DARL-Token": token},
         )
-        for attempt in range(retries):
+        started = time.monotonic()
+        limit = budget if merged else 0.0
+        attempt = 0
+        while True:
             try:
                 with opener.open(request, timeout=timeout) as response:
-                    return json.loads(response.read() or b"{}")
-            except OSError:
+                    reply = json.loads(response.read() or b"{}")
+                if attempt >= retries:
+                    logger.info("DARL settle for round tag %d got through after %.0fs",
+                                int(tag), time.monotonic() - started)
+                return reply
+            except OSError as exc:
                 # Also covers HTTPError. Settling is idempotent, so a retry after a
                 # lost reply is safe.
-                if attempt == retries - 1:
+                attempt += 1
+                elapsed = time.monotonic() - started
+                if attempt >= retries and elapsed >= limit:
                     raise
-                time.sleep(1.0 + attempt)
-        return {}
+                if attempt == retries:
+                    logger.warning(
+                        "the DARL coordinator is not answering (%s); retrying the "
+                        "settle of round tag %d for up to %.0fs so its merged blocks "
+                        "are committed and not trained twice", exc, int(tag), limit)
+                time.sleep(min(5.0, 1.0 + attempt))
 
     return settle
 
@@ -708,6 +798,18 @@ def main() -> None:
     if args.state_dir:
         import torch
 
+        # The merge is memory-bound arithmetic on one tensor at a time; it gains little
+        # past a handful of threads. Left at torch's default (every core), two stacks
+        # on one node whose merges overlap do not share the cores, they fight for
+        # them: measured with two stacks on 15 cores, both merges went from about
+        # 50 s to about 250 s, and once that had happened the rounds stayed in step
+        # and it repeated every round. PWW_MERGE_THREADS overrides.
+        threads = int(os.environ.get("PWW_MERGE_THREADS", "0") or 0)
+        if threads <= 0:
+            threads = max(1, min(8, (os.cpu_count() or 2) // 2))
+        torch.set_num_threads(threads)
+        logger.info("merge arithmetic uses %d thread(s)", threads)
+
         from .globalstate import GlobalState
 
         # --fresh-model has to reach the BLOB store of the global model too, and before
@@ -723,6 +825,10 @@ def main() -> None:
         # model is recoverable -- these are 2.1 GiB each and the only copy.
         if args.fresh_model:
             moved = []
+            # A fresh model is a new run, so it gets a new W&B run as well.
+            (Path(args.state_dir) / "wandb_run_id").unlink(missing_ok=True)
+            (Path(args.state_dir) / "round-results.json").unlink(missing_ok=True)
+            (Path(args.state_dir) / "meta.json.prev").unlink(missing_ok=True)
             for name in ("meta.json", "global.pww", "momentum.pww"):
                 stale = Path(args.state_dir) / name
                 if stale.exists():
@@ -815,20 +921,43 @@ def main() -> None:
         wandb_run_name=args.wandb_run_name,
         config_dict=vars(args),
         control=control,
+        wandb_id_file=str(Path(args.state_dir) / "wandb_run_id"),
+        resume_from={
+            "total_tokens": state.total_tokens,
+            "global_step": state.global_step,
+            "merge_round": state.round,
+            "site_tokens": {name: rec.tokens_total
+                            for name, rec in state.clusters.items()},
+        },
     )
 
     darl_settle = None
     if args.darl_settle:
         darl_settle = make_darl_settler(args.darl_port, os.environ.get("DARL_TOKEN", ""))
         try:
-            # No server process is merging at this point, so whatever a previous one
-            # left pending will never be merged: return it to the pool. This is also
-            # the check that the coordinator is there and knows how to settle.
-            left = darl_settle(0, [])
-            logger.info(
-                "DARL commits are settled by this server: a cluster's blocks are "
-                "committed when its update is merged (%d block(s) left pending by a "
-                "previous server returned to the pool)", int(left.get("returned", 0)))
+            if state.round > 0:
+                # Resuming. The round that was open is reopened under the same number,
+                # and the blocks pending for it belong to results that are still
+                # coming, or were journalled, and WILL be merged. They used to be
+                # returned to the pool here "because no server is merging": measured
+                # on a full central restart, 39 blocks of three sites went back to the
+                # pool, their deltas were merged two minutes later, and that data is
+                # then handed out and trained a second time. The next settle decides
+                # every pending span anyway. Only check the coordinator is there.
+                make_darl_probe(args.darl_port, os.environ.get("DARL_TOKEN", ""))()
+                logger.info(
+                    "DARL commits are settled by this server: a cluster's blocks are "
+                    "committed when its update is merged (resuming: blocks pending for "
+                    "the open round are kept for its settle)")
+            else:
+                # A new run: nothing a previous server left pending will be merged.
+                # This is also the check that the coordinator knows how to settle.
+                left = darl_settle(0, [])
+                logger.info(
+                    "DARL commits are settled by this server: a cluster's blocks are "
+                    "committed when its update is merged (%d block(s) left pending by "
+                    "a previous server returned to the pool)",
+                    int(left.get("returned", 0)))
         except Exception as exc:                                  # noqa: BLE001
             logger.warning(
                 "the DARL coordinator on port %d did not accept a settle call (%s), so "
@@ -838,6 +967,8 @@ def main() -> None:
 
     strategy = FedMom(
         darl_settle=darl_settle,
+        darl_pending=(make_darl_pending(args.darl_port, os.environ.get("DARL_TOKEN", ""))
+                      if darl_settle is not None else None),
         min_fit_clients=args.min_clients,
         min_evaluate_clients=args.min_clients,
         min_available_clients=args.min_clients,
@@ -898,6 +1029,7 @@ def main() -> None:
         token=os.environ.get("DARL_TOKEN", ""),
         num_rounds=args.num_rounds,
         round_timeout=args.round_timeout,
+        straggler_factor=args.straggler_factor,
         min_clients=args.min_clients,
     )
     logger.info(
