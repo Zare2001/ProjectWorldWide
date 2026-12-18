@@ -101,8 +101,11 @@ class HttpRoundClient:
             time.sleep(wait)
 
     def join(self, ranks: int) -> dict:
-        return self._post("/join", {"cluster": self.cluster_id, "ranks": ranks},
-                          budget=self.budget)
+        # "fresh" marks the one join a process makes when it starts; the heartbeat
+        # posts to the same route without it. It tells the central node that whatever
+        # this cluster was doing in the open round died with the previous process.
+        return self._post("/join", {"cluster": self.cluster_id, "ranks": ranks,
+                                    "fresh": True}, budget=self.budget)
 
     def _post_once(self, route: str, payload: dict, *, timeout: float) -> dict:
         """One POST, no retries. Raises on any failure."""

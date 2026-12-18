@@ -53,6 +53,7 @@ complete there is by definition nothing uncommitted left to give back.
 
 from __future__ import annotations
 
+import atexit
 import signal
 import time
 from typing import Any, Iterator
@@ -71,6 +72,43 @@ from .shards import ShardedTokenCorpus, read_manifest, verify_compatible
 from .stream import StreamFetchError, StreamingTokenCorpus, chunks_for_spans
 
 logger = get_logger("pww.titan.darl_dataloader")
+
+
+def _release_on_exit(session: LeaseSession) -> None:
+    """Hand uncommitted spans back when the process ends by itself, error or not.
+
+    SIGTERM was the only exit that released. A site that died of an ordinary Python
+    exception -- observed: an upload that ran out of retries while the blob store was
+    down -- left its lease to run out its full TTL, and the relaunch of the same
+    cluster then sat in `wait_darl_free` for 14 minutes with eight idle GPUs while the
+    other site trained alone. `atexit` covers every exit the interpreter unwinds: an
+    uncaught exception, `sys.exit`, and the normal end of a run. It does not cover
+    SIGKILL, which nothing can.
+
+    Bounded like the SIGTERM path, and for the same reason: an unreachable coordinator
+    must not turn a finished job into one that hangs at exit.
+    """
+    done = {"ran": False}
+
+    def release() -> None:
+        if done["ran"]:
+            return
+        done["ran"] = True
+        client = session.client
+        saved = (client.retries, client.timeout)
+        client.retries, client.timeout = 1, 5.0
+        try:
+            # Not counted as an attempt on the blocks: the process ending is this
+            # site's fault, not the data's, and three such exits must not quarantine it.
+            session.release_all(count_attempt=False)
+            session.close(release=False)
+        except Exception as exc:                                      # noqa: BLE001
+            get_logger().warning("exit: could not release DARL leases (%s); they will "
+                                 "expire on their TTL instead", exc)
+        finally:
+            client.retries, client.timeout = saved
+
+    atexit.register(release)
 
 
 def _release_on_sigterm(session: LeaseSession) -> None:
@@ -134,7 +172,26 @@ def _release_on_sigterm(session: LeaseSession) -> None:
         if callable(previous) and previous not in (signal.SIG_DFL, signal.SIG_IGN):
             previous(signum, frame)
         else:
-            raise SystemExit(128 + signal.SIGTERM)
+            # os._exit, not SystemExit. SystemExit has to unwind a main thread that may
+            # be inside a collective and then wait for every non-daemon thread at
+            # interpreter exit. Measured on LUMI with SIGTERM to the leader alone: the
+            # release above ran in under a second and the process then never exited
+            # -- its round heartbeat kept telling the central node the site was
+            # alive, the other ranks spun in the next collective, torchrun saw no
+            # child exit, and the whole federation waited at the round barrier for
+            # 20 minutes. The leases are back and there is nothing left to save, so
+            # leave now; the launcher tears the other ranks down when this one is gone.
+            import logging
+            import os
+            import sys
+
+            logging.shutdown()
+            for stream in (sys.stdout, sys.stderr):
+                try:
+                    stream.flush()
+                except Exception:                                     # noqa: BLE001
+                    pass
+            os._exit(128 + signal.SIGTERM)
 
     try:
         signal.signal(signal.SIGTERM, handler)
@@ -602,6 +659,7 @@ def build_darl_dataloader(
             commit_policy=darl_cfg.commit_policy,
         )
         _release_on_sigterm(session)
+        _release_on_exit(session)
         if isinstance(corpus, StreamingTokenCorpus):
             # Download the next lease's blocks while the current one trains. On a
             # cache shared by all ranks this stages them for everyone; with node-local

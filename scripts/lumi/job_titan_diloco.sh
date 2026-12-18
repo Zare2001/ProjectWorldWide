@@ -157,6 +157,16 @@ python3 "${PWW_ROOT}/scripts/titan/wait_darl_free.py" \
     --url "http://${CENTRAL_IP}:${PWW_DARL_PORT:-29510}" --cluster "${CLUSTER_ID}" \
     || { echo "ERROR: cluster id ${CLUSTER_ID} is held by another live job" >&2; exit 1; }
 
+# Where the training process records its DARL incarnation, so this script can hand its
+# leases back if it ends abnormally (see the end of this file). On the dump folder
+# because that is visible at the same path inside the container.
+PWW_DARL_INCARNATION_FILE="${PWW_DUMP:-${TMPDIR:-/tmp}}/.darl-incarnation-${CLUSTER_ID}"
+mkdir -p "$(dirname "${PWW_DARL_INCARNATION_FILE}")" 2>/dev/null || true
+rm -f "${PWW_DARL_INCARNATION_FILE}"
+export PWW_DARL_INCARNATION_FILE
+export SINGULARITYENV_PWW_DARL_INCARNATION_FILE="${PWW_DARL_INCARNATION_FILE}"
+export APPTAINERENV_PWW_DARL_INCARNATION_FILE="${PWW_DARL_INCARNATION_FILE}"
+
 # LUMI kills jobs at walltime, which for a long DiLoCo run is the normal way a job
 # ends rather than an exception. Forwarding SIGTERM lets the DARL session release
 # its uncommitted spans immediately instead of the other site waiting out a full
@@ -165,7 +175,30 @@ python3 "${PWW_ROOT}/scripts/titan/wait_darl_free.py" \
 # installs a SIGTERM handler on the leader rank (darl_dataloader._release_on_sigterm) and
 # logs how many blocks it actually returned. This message used to claim the release
 # outright, before any handler existed -- so read the client's line, not this one.
-trap 'echo "SIGTERM -- forwarding to torchrun so the leader can release its DARL leases"; kill -TERM ${TRAIN_PID:-0} 2>/dev/null' TERM
+# Send SIGTERM to this job's torchrun, wherever it is. The launcher shell is not the
+# training: torchrun sits under the container starter, and every rank is its own
+# session, so neither a step-wide `scancel --signal=TERM` nor `kill $TRAIN_PID`
+# reaches them (measured on LUMI: the ranks trained on for the whole grace period and
+# were SIGKILLed by the step teardown). torchrun forwards a TERM to its workers, the
+# leader hands its DARL leases back and exits, and the rest follow. Scoped to this
+# Slurm step where possible, so another job of the same user on the node is left alone.
+pww_term_training() {
+    local pids="" p
+    if command -v scontrol >/dev/null 2>&1 && [ -n "${SLURM_JOB_ID:-}" ]; then
+        pids="$(scontrol listpids "${SLURM_JOB_ID}${SLURM_STEP_ID:+.${SLURM_STEP_ID}}" 2>/dev/null \
+                | awk 'NR>1 {print $1}' || true)"
+    fi
+    if [ -z "${pids}" ]; then
+        pids="$(pgrep -u "$(id -u)" -f 'torch\.distributed\.run' 2>/dev/null || true)"
+    fi
+    for p in ${pids}; do
+        # No pipe: under `set -o pipefail` a pipeline here could fail on SIGPIPE.
+        if grep -qa 'torch\.distributed\.run' "/proc/${p}/cmdline" 2>/dev/null; then
+            kill -TERM "${p}" 2>/dev/null || true
+        fi
+    done
+}
+trap 'echo "SIGTERM -- forwarding to torchrun so the leader can release its DARL leases"; kill -TERM ${TRAIN_PID:-0} 2>/dev/null || true; pww_term_training' TERM
 
 "${PWW_ROOT}/scripts/titan/run_train.sh" \
     --config "${CONFIG}" \
@@ -176,4 +209,32 @@ trap 'echo "SIGTERM -- forwarding to torchrun so the leader can release its DARL
     --nproc "${SLURM_GPUS_PER_NODE:-8}" \
     -- "$@" &
 TRAIN_PID=$!
-wait "${TRAIN_PID}"
+# `wait` returns the moment a trapped signal arrives, not when the child has gone.
+# Falling off the end here ended the Slurm step about 1 s after a SIGTERM, which
+# SIGKILLed every rank before the leader's handler could hand its DARL blocks back
+# (measured on LUMI: step gone 1.6 s after scancel --signal=TERM, no release line,
+# and the relaunch waited on the dead lease). So keep waiting until the launcher and
+# every training rank have really exited, bounded so a hung rank cannot hold the node.
+rc=0
+wait "${TRAIN_PID}" || rc=$?
+# Under Slurm's KillWait (30 s on LUMI): a script still waiting when the SIGKILL
+# arrives never reaches the release below.
+grace_end=$(( $(date +%s) + ${PWW_TERM_GRACE_S:-20} ))
+while { kill -0 "${TRAIN_PID}" 2>/dev/null || pgrep -u "$(id -u)" -f "pww\.titan\.train" >/dev/null 2>&1; } \
+        && [ "$(date +%s)" -lt "${grace_end}" ]; do
+    # Every command here is written so it cannot trip `set -e`: this loop and the
+    # release after it are exactly the part that must not be skipped. (127 = the
+    # launcher was already reaped; that is not a status.)
+    r=0
+    wait "${TRAIN_PID}" 2>/dev/null || r=$?
+    if [ "${r}" -ne 127 ]; then rc=${r}; fi
+    sleep 1 || true
+done
+# The training process is gone. If it did not end cleanly, hand its leases back now:
+# its own SIGTERM/exit release is best effort and loses the race with the teardown.
+if [ "${rc}" -ne 0 ]; then
+    python3 "${PWW_ROOT}/scripts/titan/wait_darl_free.py" \
+        --url "http://${CENTRAL_IP}:${PWW_DARL_PORT:-29510}" --cluster "${CLUSTER_ID}" \
+        --release-incarnation-file "${PWW_DARL_INCARNATION_FILE}" || true
+fi
+exit "${rc}"
