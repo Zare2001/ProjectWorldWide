@@ -80,6 +80,17 @@ class BlobStoreError(RuntimeError):
     pass
 
 
+class BlobDigestError(BlobStoreError):
+    """An upload whose bytes do not hash to what its sender computed."""
+
+
+DIGEST_HEADER = "X-PWW-Digest"
+"""Content hash of a blob (`content_hash`). Sent by an uploader, so damage on the way
+in is refused; returned on HEAD and on a whole-blob GET, so a downloader can check
+what it assembled. Nothing else covers the payload: the tensor format checks its
+header, not its data, and one flipped bit in a 0.5 GiB delta is otherwise merged."""
+
+
 def safe_name(name: str) -> str:
     """Validate a client-supplied blob name, or raise.
 
@@ -109,7 +120,27 @@ class BlobStore:
         self.bytes_in = 0
         self.bytes_out = 0
         self.puts = 0
+        self._digests: dict[str, tuple[tuple[int, int], str]] = {}
         self.gets = 0
+
+    def clear_incoming(self) -> tuple[int, int]:
+        """Delete staged uploads no process is writing. Call once, at server start.
+
+        An upload is staged under a name carrying the pid of the store that received
+        it, so after that store is gone the file can never be completed or renamed --
+        and nothing else removed it: a store killed mid-upload left half a delta behind
+        for good, on the disk whose free space decides whether the next merge fits.
+        """
+        removed = freed = 0
+        for entry in self.tmp.iterdir():
+            try:
+                size = entry.stat().st_size
+                entry.unlink()
+            except OSError:
+                continue
+            removed += 1
+            freed += size
+        return removed, freed
 
     def path(self, name: str) -> Path:
         return self.root / safe_name(name)
@@ -127,8 +158,39 @@ class BlobStore:
             raise FileNotFoundError(name)
         return target.open("rb")
 
-    def receive(self, name: str, stream, length: int) -> int:
+    def digest(self, name: str) -> str:
+        """Content hash of blob `name`, '' if it does not exist.
+
+        Computed once per version of the file and remembered: an upload primes it
+        with the hash taken while the bytes arrived, a blob the aggregator wrote
+        into the directory itself is hashed the first time someone asks.
+        """
+        target = self.path(name)
+        try:
+            stat = target.stat()
+        except OSError:
+            return ""
+        key = (stat.st_size, stat.st_mtime_ns)
+        with self._lock:
+            known = self._digests.get(name)
+        if known is not None and known[0] == key:
+            return known[1]
+        try:
+            value = content_hash(target)
+        except OSError:
+            return ""
+        with self._lock:
+            self._digests[name] = (key, value)
+            if len(self._digests) > 256:
+                for stale in [n for n in self._digests if not self.path(n).is_file()]:
+                    del self._digests[stale]
+        return value
+
+    def receive(self, name: str, stream, length: int, digest: str = "") -> int:
         """Stream `length` bytes from `stream` into blob `name`. Returns bytes written.
+
+        With `digest` (the sender's content hash) the bytes are hashed as they
+        arrive and a blob that does not match is refused instead of stored.
 
         Staged then renamed: a reader either sees the previous blob or the complete
         new one, never a prefix. `os.replace` is atomic within a filesystem, which
@@ -137,6 +199,7 @@ class BlobStore:
         target = self.path(name)
         staging = self.tmp / f"{name}.{os.getpid()}.{threading.get_ident()}"
         written = 0
+        hasher = hashlib.blake2b(digest_size=16)
         try:
             with staging.open("wb") as out:
                 remaining = length
@@ -147,6 +210,7 @@ class BlobStore:
                             f"client disconnected after {written} of {length} bytes"
                         )
                     out.write(block)
+                    hasher.update(block)
                     written += len(block)
                     remaining -= len(block)
                 # The blob is about to become the input to an aggregation that
@@ -154,13 +218,20 @@ class BlobStore:
                 # anyone is told it landed.
                 out.flush()
                 os.fsync(out.fileno())
+            got = hasher.hexdigest()
+            if digest and digest != got:
+                raise BlobDigestError(
+                    f"{name} arrived damaged: content hash {got}, sender computed "
+                    f"{digest} ({written} bytes)")
             os.replace(staging, target)
         except BaseException:
             staging.unlink(missing_ok=True)
             raise
+        stat = target.stat()
         with self._lock:
             self.bytes_in += written
             self.puts += 1
+            self._digests[name] = ((stat.st_size, stat.st_mtime_ns), got)
         return written
 
     def delete(self, name: str) -> bool:
@@ -217,6 +288,22 @@ class BlobStore:
             "bytes_in": self.bytes_in,
             "bytes_out": self.bytes_out,
         }
+
+
+def _byte_range(header: str | None, size: int) -> tuple[int | None, int]:
+    """(start, stop) for a single `bytes=a-b` / `bytes=a-` range, or (None, size).
+
+    Anything else -- no header, several ranges, a suffix range, a range outside the
+    blob -- is answered with the whole blob, which every client must accept anyway.
+    """
+    match = re.fullmatch(r"\s*bytes=(\d+)-(\d*)\s*", header or "")
+    if not match:
+        return None, size
+    start = int(match.group(1))
+    stop = int(match.group(2)) + 1 if match.group(2) else size
+    if start >= size or stop <= start:
+        return None, size
+    return start, min(stop, size)
 
 
 def make_handler(store: BlobStore, token: str, min_free: int = DEFAULT_MIN_FREE):
@@ -291,16 +378,31 @@ def make_handler(store: BlobStore, token: str, min_free: int = DEFAULT_MIN_FREE)
             try:
                 with handle:
                     size = os.fstat(handle.fileno()).st_size
-                    self.send_response(200)
+                    # One byte range, `bytes=a-b` or `bytes=a-`. It is what lets a
+                    # client fetch a blob over several connections, or resume one
+                    # that has gone slow, instead of being bound to a single flow.
+                    start, stop = _byte_range(self.headers.get("Range"), size)
+                    if start is None:
+                        self.send_response(200)
+                    else:
+                        self.send_response(206)
+                        self.send_header("Content-Range", f"bytes {start}-{stop - 1}/{size}")
+                        handle.seek(start)
+                    first, last = (0, size) if start is None else (start, stop)
                     self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Content-Length", str(size))
+                    self.send_header("Content-Length", str(last - first))
+                    self.send_header("Accept-Ranges", "bytes")
+                    if start is None:
+                        self.send_header(DIGEST_HEADER, store.digest(name))
                     self.end_headers()
-                    while True:
-                        block = handle.read(CHUNK)
+                    remaining = last - first
+                    while remaining > 0:
+                        block = handle.read(min(CHUNK, remaining))
                         if not block:
                             break
                         self.wfile.write(block)
                         sent += len(block)
+                        remaining -= len(block)
             except (BrokenPipeError, ConnectionResetError):
                 # A site killed at walltime mid-download. Not an error here; it
                 # will pull again when it is requeued.
@@ -323,6 +425,8 @@ def make_handler(store: BlobStore, token: str, min_free: int = DEFAULT_MIN_FREE)
                 return
             self.send_response(200)
             self.send_header("Content-Length", str(size))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header(DIGEST_HEADER, store.digest(name))
             self.end_headers()
 
         def do_PUT(self) -> None:
@@ -362,7 +466,14 @@ def make_handler(store: BlobStore, token: str, min_free: int = DEFAULT_MIN_FREE)
                 return
 
             try:
-                written = store.receive(name, self.rfile, length)
+                written = store.receive(name, self.rfile, length,
+                                        digest=self.headers.get(DIGEST_HEADER, ""))
+            except BlobDigestError as exc:
+                # 5xx on purpose: the client retries those, and sending it again
+                # is the whole remedy for a transfer that was damaged on the way.
+                logger.error("upload refused: %s", exc)
+                self._fail(500, str(exc))
+                return
             except BlobStoreError as exc:
                 logger.warning("upload of %s failed: %s", name, exc)
                 self._fail(400, str(exc))
@@ -424,6 +535,11 @@ def main(argv: list[str] | None = None) -> int:
 
     setup_logging(rank=0)
     store = BlobStore(args.root)
+    removed, freed = store.clear_incoming()
+    if removed:
+        logger.warning(
+            "removed %d partial upload(s) (%.2f GiB) left in %s by a previous store "
+            "process; their clients retry", removed, freed / 2**30, store.tmp)
     usage = store.usage()
     logger.info(
         "blob store at %s | %d blob(s), %.2f GiB used, %.2f GiB free",

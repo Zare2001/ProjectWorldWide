@@ -44,8 +44,12 @@ different collectives and the job deadlocks instead of failing.
 
 from __future__ import annotations
 
+import errno
+import http.client
 import os
 import random
+import socket
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -62,10 +66,53 @@ from .tensorio import TensorFile, TensorWriter
 logger = get_logger("pww.delta")
 
 CHUNK = 8 << 20
+DIGEST_HEADER = "X-PWW-Digest"        # same name as central/blobstore.py
+
+
+def content_hash(path: str | os.PathLike[str]) -> str:
+    """The blob store's content hash of a file (blake2b-128, hex)."""
+    import hashlib
+
+    h = hashlib.blake2b(digest_size=16)
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(CHUNK), b""):
+            h.update(block)
+    return h.hexdigest()
+# Ranged downloads: not worth it below 64 MiB, parts of at least 16 MiB, 1 MiB reads so
+# a slow connection is noticed within its window, and at most this many resumes per
+# part -- a path that really is slow is then simply used as it is.
+RANGED_MIN_BYTES = 64 << 20
+RANGED_MIN_PART = 16 << 20
+RANGED_READ = 1 << 20
+SLOW_WINDOW_S = 10.0
+SLOW_RESTARTS = 4
+SLOW_FRACTION = 0.3
 
 
 class BlobTransportError(RuntimeError):
     pass
+
+
+_UNREACHABLE_ERRNOS = frozenset({
+    errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ETIMEDOUT,
+    errno.ECONNRESET, errno.EPIPE, errno.ECONNABORTED,
+})
+
+
+def _unreachable(exc: BaseException) -> bool:
+    """Whether `exc` means the store could not be reached, as opposed to it answering."""
+    seen = 0
+    while exc is not None and seen < 4:
+        if isinstance(exc, (ConnectionRefusedError, ConnectionResetError,
+                            BrokenPipeError, ConnectionAbortedError, socket.timeout,
+                            socket.gaierror, http.client.RemoteDisconnected)):
+            return True
+        if isinstance(exc, OSError) and exc.errno in _UNREACHABLE_ERRNOS:
+            return True
+        exc = getattr(exc, "reason", None) if isinstance(
+            getattr(exc, "reason", None), BaseException) else exc.__cause__
+        seen += 1
+    return False
 
 
 class BlobClient:
@@ -86,6 +133,9 @@ class BlobClient:
         retries: int = 5,
         backoff: float = 2.0,
         use_proxy: bool = False,
+        budget: float = 900.0,
+        streams: int = 4,
+        slow_rate: float = 20.0 * 2**20,
     ):
         if not url:
             raise ValueError("blob store URL is required for out-of-band transport")
@@ -96,6 +146,24 @@ class BlobClient:
         self.timeout = float(timeout)
         self.retries = int(retries)
         self.backoff = float(backoff)
+        # How long a transfer keeps retrying a store that cannot be REACHED (refused,
+        # reset, timed out), in seconds. `retries` alone was about half a minute, so a
+        # blob store restarted on the central node -- under two minutes down -- ended
+        # every site that was uploading at the time, while the round protocol next to
+        # it rode the same outage out on its own 900 s budget. An HTTP error status is
+        # an answer, not an outage, and still gets `retries` attempts.
+        self.budget = float(budget)
+        # A download is split over `streams` connections, and a connection that
+        # falls well behind its siblings (under SLOW_FRACTION of the fastest one over
+        # a 10 s window, and under `slow_rate` bytes/s) is dropped and resumed on a
+        # new one. Relative, because an absolute floor alone fires on every
+        # connection when several sites share the central node's uplink -- twenty
+        # connections on a 1 Gbit/s link are about 6 MiB/s each and none of them is
+        # at fault -- and reconnecting then only adds churn. One flow from the central node has repeatedly crawled
+        # at 3-8 MiB/s while flows next to it ran at 100 -- once for 219 s on a
+        # 0.5 GiB file, with every other site idle at the round barrier behind it.
+        self.streams = max(1, int(streams))
+        self.slow_rate = float(slow_rate)
         handlers = [] if use_proxy else [urllib.request.ProxyHandler({})]
         self._opener = urllib.request.build_opener(*handlers)
         self.bytes_up = 0
@@ -106,9 +174,17 @@ class BlobClient:
 
     def _attempt(self, description: str, action) -> Any:
         last: Exception | None = None
-        for attempt in range(self.retries):
+        started = time.monotonic()
+        attempt = answered = 0
+        while True:
+            unreachable = False
             try:
-                return action()
+                result = action()
+                if attempt:
+                    logger.info("%s succeeded after %d retr%s, %.0fs", description,
+                                attempt, "y" if attempt == 1 else "ies",
+                                time.monotonic() - started)
+                return result
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode(errors="replace")[:200]
                 if 400 <= exc.code < 500 and exc.code != 429:
@@ -120,25 +196,148 @@ class BlobClient:
                 last = exc
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
                 last = exc
-            delay = min(120.0, self.backoff**attempt) * (0.5 + random.random())
+                unreachable = _unreachable(exc)
+            attempt += 1
+            elapsed = time.monotonic() - started
+            if unreachable:
+                # Nobody answered: an outage, waited out against the time budget.
+                if attempt >= self.retries and elapsed >= self.budget:
+                    break
+            else:
+                # The store answered and the transfer still failed (an error status,
+                # a truncated body): that gets `retries` attempts, as before.
+                answered += 1
+                if answered >= self.retries:
+                    break
+            # Capped AFTER the jitter, and low: once the store is back, the wait still
+            # in progress is pure idle GPU time for a whole site (measured at up to
+            # 46 s with a 30 s cap applied before the jitter).
+            delay = min(10.0, self.backoff ** min(attempt - 1, 16) * (0.5 + random.random()))
             logger.warning(
-                "%s failed (%s), retry %d/%d in %.1fs",
-                description, last, attempt + 1, self.retries, delay,
+                "%s failed (%s), retry %d in %.1fs (%.0fs of %.0fs budget)",
+                description, last, attempt, delay, elapsed, self.budget,
             )
             time.sleep(delay)
-        raise BlobTransportError(f"{description} failed after {self.retries} attempts: {last}")
+        raise BlobTransportError(
+            f"{description} failed after {attempt} attempts over "
+            f"{time.monotonic() - started:.0f}s: {last}")
+
+    def _get_ranged(self, name: str, staging: Path) -> int | None:
+        """Download `name` into `staging` over several ranged connections.
+
+        Returns the size, or None when the store does not serve byte ranges (an older
+        store) or the blob is too small to be worth splitting -- the caller then does
+        the plain single-stream download. A transfer error propagates, and the caller's
+        retry loop starts the download again.
+        """
+        head = urllib.request.Request(
+            f"{self.url}/blob/{name}", headers=self._headers(), method="HEAD")
+        try:
+            with self._opener.open(head, timeout=min(self.timeout, 60.0)) as response:
+                size = int(response.headers.get("Content-Length") or 0)
+                ranged = "bytes" in (response.headers.get("Accept-Ranges") or "")
+                expected_digest = response.headers.get(DIGEST_HEADER) or ""
+        except urllib.error.HTTPError:
+            return None          # let the plain GET report it, as it always has
+        if not ranged or size < RANGED_MIN_BYTES:
+            return None
+
+        count = min(self.streams, max(1, size // RANGED_MIN_PART))
+        step = -(-size // count)
+        parts = [(i * step, min(size, (i + 1) * step)) for i in range(count)]
+        errors: list[BaseException] = []
+        unsupported = threading.Event()
+        reconnects = [0]
+        rates: dict[int, float] = {}
+        fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+
+        def fetch(first: int, last: int) -> None:
+            position, restarts = first, 0
+            try:
+                while position < last and not errors and not unsupported.is_set():
+                    request = urllib.request.Request(
+                        f"{self.url}/blob/{name}", method="GET",
+                        headers={**self._headers(),
+                                 "Range": f"bytes={position}-{last - 1}"})
+                    with self._opener.open(request, timeout=self.timeout) as response:
+                        if response.status != 206:
+                            unsupported.set()
+                            return
+                        mark, mark_at = position, time.monotonic()
+                        while position < last:
+                            block = response.read(min(RANGED_READ, last - position))
+                            if not block:
+                                raise ConnectionError(
+                                    f"truncated download of {name}: range ended at "
+                                    f"{position}, expected {last}")
+                            os.pwrite(fd, block, position)
+                            position += len(block)
+                            window = time.monotonic() - mark_at
+                            if window >= SLOW_WINDOW_S:
+                                rate = (position - mark) / window
+                                rates[first] = rate
+                                best = max(rates.values())
+                                if (rate < self.slow_rate and rate < SLOW_FRACTION * best
+                                        and position < last
+                                        and restarts < SLOW_RESTARTS):
+                                    restarts += 1
+                                    reconnects[0] += 1
+                                    break        # resume on a new connection
+                                mark, mark_at = position, time.monotonic()
+            except BaseException as exc:                              # noqa: BLE001
+                errors.append(exc)
+
+        try:
+            threads = [threading.Thread(target=fetch, args=part, daemon=True)
+                       for part in parts]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        finally:
+            os.close(fd)
+        if errors:
+            raise errors[0]
+        if unsupported.is_set():
+            return None
+        if reconnects[0]:
+            logger.warning(
+                "download of %s: %d connection(s) far slower than the others for %.0fs "
+                "were dropped and resumed on a new one",
+                name, reconnects[0], SLOW_WINDOW_S)
+        self._verify(name, staging, expected_digest)
+        return size
+
+    @staticmethod
+    def _verify(name: str, path: Path, expected: str) -> None:
+        """Raise unless the file at `path` hashes to what the store says `name` is.
+
+        A ConnectionError, so the caller's retry loop downloads it again. No digest
+        from the store (an older one) means no check, as before.
+        """
+        if not expected:
+            return
+        got = content_hash(path)
+        if got != expected:
+            raise ConnectionError(
+                f"download of {name} is damaged: content hash {got}, the store has "
+                f"{expected}")
 
     def put(self, name: str, path: str | os.PathLike[str]) -> int:
         source = Path(path)
         size = source.stat().st_size
         self._preflight(name, size)
+        # Hashed from the file before it is sent, so the store can refuse a body
+        # that was damaged on the way. About a second per GiB.
+        digest = content_hash(source)
 
         def action() -> int:
             with source.open("rb") as body:
                 request = urllib.request.Request(
                     f"{self.url}/blob/{name}", data=body, method="PUT",
                     headers={**self._headers(), "Content-Length": str(size),
-                             "Content-Type": "application/octet-stream"},
+                             "Content-Type": "application/octet-stream",
+                             DIGEST_HEADER: digest},
                 )
                 with self._opener.open(request, timeout=self.timeout) as response:
                     response.read()
@@ -160,12 +359,18 @@ class BlobClient:
         staging = target.with_suffix(target.suffix + ".part")
 
         def action() -> int:
+            if self.streams > 1:
+                size = self._get_ranged(name, staging)
+                if size is not None:
+                    os.replace(staging, target)
+                    return size
             request = urllib.request.Request(
                 f"{self.url}/blob/{name}", headers=self._headers(), method="GET"
             )
             received = 0
             with self._opener.open(request, timeout=self.timeout) as response:
                 expected_hdr = response.headers.get("Content-Length")
+                expected_digest = response.headers.get(DIGEST_HEADER) or ""
                 with staging.open("wb") as out:
                     while True:
                         block = response.read(CHUNK)
@@ -180,6 +385,7 @@ class BlobClient:
                             f"truncated download of {name}: received {received} bytes, "
                             f"expected {expected}"
                         )
+            self._verify(name, staging, expected_digest)
             # Renamed only on a complete transfer, so a killed job cannot leave a
             # truncated global model that the next attempt happily loads.
             os.replace(staging, target)
