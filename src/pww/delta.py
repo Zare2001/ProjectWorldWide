@@ -67,6 +67,8 @@ logger = get_logger("pww.delta")
 
 CHUNK = 8 << 20
 DIGEST_HEADER = "X-PWW-Digest"        # same name as central/blobstore.py
+SHARED_CACHE_WAIT_S = 600.0           # how long to wait for another replica's download
+SHARED_CACHE_KEEP_S = 3600.0          # entries older than this are removed
 
 
 def content_hash(path: str | os.PathLike[str]) -> str:
@@ -353,9 +355,102 @@ class BlobClient:
         )
         return written
 
+    def _remote_digest(self, name: str) -> str:
+        """The store's content hash of `name`, '' if it does not say."""
+        head = urllib.request.Request(
+            f"{self.url}/blob/{name}", headers=self._headers(), method="HEAD")
+        try:
+            with self._opener.open(head, timeout=min(self.timeout, 60.0)) as response:
+                return response.headers.get(DIGEST_HEADER) or ""
+        except (urllib.error.URLError, OSError):
+            return ""
+
+    def _get_shared(self, name: str, target: Path, cache: Path) -> int | None:
+        """Fetch `name` through a directory shared by the replicas of one cluster.
+
+        Measured with six replicas of one site rejoining together: each pulled the
+        same 1.07 GiB model over the same uplink, at 7-8 MiB/s apiece, 150 s of idle
+        GPUs per replica where one download takes 14 s. With PWW_BLOB_CACHE set to a
+        directory they all see, the first to ask downloads it there and the others
+        copy it. Entries are named by content hash, written by rename after their
+        hash was checked, so a reader never sees a partial or a wrong file.
+
+        Returns None whenever the cache cannot be used (no hash from the store, the
+        directory is not writable, the holder of the lock is too slow): the caller
+        then downloads directly, exactly as without a cache.
+        """
+        digest = self._remote_digest(name)
+        if not digest:
+            return None
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            for stale in cache.iterdir():                 # nothing here is needed twice
+                if now - stale.stat().st_mtime > SHARED_CACHE_KEEP_S:
+                    stale.unlink(missing_ok=True)
+        except OSError:
+            return None
+        entry = cache / f"{name}.{digest}"
+        lock = cache / f"{name}.{digest}.lock"
+        staging = target.with_suffix(target.suffix + ".part")
+        deadline = time.monotonic() + SHARED_CACHE_WAIT_S
+        holder = False
+        try:
+            while not entry.is_file():
+                try:
+                    os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+                    holder = True
+                except FileExistsError:
+                    try:
+                        if time.time() - lock.stat().st_mtime > SHARED_CACHE_WAIT_S:
+                            lock.unlink(missing_ok=True)   # its holder died
+                            continue
+                    except OSError:
+                        continue
+                    if time.monotonic() > deadline:
+                        return None
+                    time.sleep(1.0)
+                    continue
+                if entry.is_file():
+                    break
+                fetched = cache / f"{name}.{digest}.{os.getpid()}.tmp"
+                try:
+                    self._get_direct(name, fetched)
+                    os.replace(fetched, entry)
+                finally:
+                    fetched.unlink(missing_ok=True)
+            import shutil
+            shutil.copyfile(entry, staging)
+            self._verify(name, staging, digest)
+            os.replace(staging, target)
+            size = target.stat().st_size
+            if not holder:
+                # The holder's download was counted where it happened.
+                self.bytes_down += size
+                logger.info("took %s from the shared cache %s (%.3f GiB, downloaded once "
+                            "by another replica)", name, cache, size / 2**30)
+            return size
+        except OSError as exc:
+            logger.warning("shared blob cache %s not usable for %s (%s); downloading "
+                           "directly", cache, name, exc)
+            return None
+        finally:
+            staging.unlink(missing_ok=True)
+            if holder:
+                lock.unlink(missing_ok=True)
+
     def get(self, name: str, path: str | os.PathLike[str]) -> int:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        shared = os.environ.get("PWW_BLOB_CACHE", "")
+        if shared:
+            size = self._get_shared(name, target, Path(shared))
+            if size is not None:
+                return size
+        return self._get_direct(name, target)
+
+    def _get_direct(self, name: str, path: str | os.PathLike[str]) -> int:
+        target = Path(path)
         staging = target.with_suffix(target.suffix + ".part")
 
         def action() -> int:
