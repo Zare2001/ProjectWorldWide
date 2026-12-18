@@ -1199,6 +1199,100 @@ def _():
         coordinator.table.verify()
 
 
+@check("HTTP: a drain on another site's blocks that wait for the merge ends the round")
+def _():
+    """REGRESSION: the end of the pass in the five-site no-flower test, round 61.
+
+    One site trained the last two blocks, marked them pending and reported its round.
+    The four others had found nothing to lease, so they held nothing of their own and
+    slept on the drain. The merge that would commit the two blocks waited for those
+    four round results: every heartbeat alive, no progress, for good. A drain where
+    nothing is leased and the rest waits for a merge now comes back flagged, so a
+    site with nothing to train closes its round. While a lease is still being
+    trained the wait is kept: that one does end by itself.
+    """
+    space = BlockSpace(num_samples=40, block_size=10)        # 4 blocks
+    with _Server(space.num_blocks, digest=space.digest(), min_ttl=600.0,
+                 first_grant_fraction=1.0, allow_stealing=False) as server:
+        coordinator = server.coordinator
+        last = LeaseClient(server.url, "last", retries=1, timeout=5.0)
+        last.pending_tag = 7
+        holder = LeaseSession(last, space, blocks_per_phase=4, heartbeat=False)
+        grant = holder.acquire(wait=False)
+        assert grant.granted and grant.blocks == 4, grant
+
+        idle = LeaseSession(LeaseClient(server.url, "idle", retries=1, timeout=5.0),
+                            space, blocks_per_phase=4, heartbeat=False)
+        # Still being trained by the other site: an ordinary drain, waited on.
+        waited = idle.acquire(yield_when_self_held=True, timeout=1.5)
+        assert waited.status == "drain" and not waited.self_held, waited
+        assert waited.leased == 4 and waited.pending == 0, waited
+
+        for span in grant.spans:
+            holder.note_consumed(span.lease_id, span.end)
+        assert holder.commit_all() == 4
+        assert coordinator.status()["pending"] == 4
+
+        started = time.monotonic()
+        drained = idle.acquire(yield_when_self_held=True)
+        assert time.monotonic() - started < 5.0, "it waited for a merge that waits for it"
+        assert drained.status == "drain" and drained.self_held, drained
+        assert drained.leased == 0 and drained.pending == 4, drained
+
+        coordinator.settle({"tag": 7, "merged": ["last"]})
+        done = idle.acquire(yield_when_self_held=True)
+        assert done.epoch_complete and not done.self_held, done
+        holder.close(release=False)
+        idle.close(release=False)
+
+
+@check("a damaged snapshot is rebuilt from the previous one and both journals")
+def _():
+    """An unreadable snapshot.json used to stop the coordinator at every start.
+
+    Found by starting a coordinator on a copy of live state with the snapshot
+    emptied: a JSON traceback, and no site can lease data until someone repairs the
+    file by hand. One previous generation is now kept, and it plus the journal that
+    led to the lost snapshot plus the current journal give the same table. With
+    both generations gone it refuses with instructions; it never starts empty.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        state = Path(tmp)
+        first = Coordinator(LeaseTable(40, min_ttl=600.0, first_grant_fraction=1.0), state)
+
+        def train(name: str, blocks: int) -> None:
+            first.register({"cluster": name, "ranks": 1})
+            grant = first.acquire({"cluster": name, "blocks": blocks, "ttl": 600.0})
+            for lease in grant["leases"]:
+                first.commit({"cluster": name, "lease": lease["lease_id"],
+                              "through": lease["end"]})
+
+        train("a", 8)
+        first.save_snapshot(force=True)                 # generation 1
+        train("b", 8)
+        first.save_snapshot(force=True)                 # generation 2; 1 becomes .prev
+        train("a", 4)                                   # in the current journal only
+        assert first.table.committed == 20
+        first._journal.close()
+
+        for damage in (b"", b"\x80\x81 not json", b'{"num_blocks": 40, "trunc'):
+            (state / "snapshot.json").write_bytes(damage)
+            again = Coordinator.load(state, expect_blocks=40)
+            assert again is not None and again.table.committed == 20, again.table.committed
+            again.table.verify()
+            # It rewrote a good current snapshot, so the next start is ordinary.
+            assert json.loads((state / "snapshot.json").read_text())["num_blocks"] == 40
+            again._journal.close()
+
+        (state / "snapshot.json").write_bytes(b"")
+        (state / "snapshot.json.prev").write_bytes(b"")
+        try:
+            Coordinator.load(state, expect_blocks=40)
+            raise AssertionError("started from nothing with both snapshots unreadable")
+        except RuntimeError as exc:
+            assert "--fresh" in str(exc), exc
+
+
 @check("journal: pending marks and the server's verdict survive a coordinator restart")
 def _():
     with tempfile.TemporaryDirectory() as tmp:

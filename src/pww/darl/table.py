@@ -215,6 +215,11 @@ class Grant:
     leases: list[Lease] = field(default_factory=list)
     retry_after: float = 0.0
     reason: str = ""
+    # On a drain: how the outstanding blocks split. `leased` are still being trained
+    # and free up when their holder finishes or expires. `pending` are trained and
+    # wait for the merge server's verdict, so only a merged round frees them.
+    leased: int = 0
+    pending: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -223,6 +228,8 @@ class Grant:
             "leases": [lease.to_dict() for lease in self.leases],
             "retry_after": self.retry_after,
             "reason": self.reason,
+            "leased": self.leased,
+            "pending": self.pending,
         }
 
 
@@ -629,15 +636,19 @@ class LeaseTable:
             # for the next lease boundary, not to spin.
             # Pending blocks count: the merge server may still return them to the pool,
             # so the epoch is not over while any are waiting.
-            outstanding = (sum(lease.outstanding for lease in self.leases.values())
-                           + self.pending_blocks)
+            leased = sum(lease.outstanding for lease in self.leases.values())
+            pending = self.pending_blocks
+            outstanding = leased + pending
             return Grant(
                 status="drain" if outstanding else "epoch_complete",
                 epoch=self.epoch,
                 retry_after=self._retry_after(ttl),
-                reason=(f"{outstanding} blocks outstanding across "
-                        f"{len({l.cluster for l in self.leases.values()})} clusters"
+                reason=(f"{leased} block(s) leased by "
+                        f"{len({l.cluster for l in self.leases.values()})} cluster(s), "
+                        f"{pending} trained and waiting for a merge"
                         if outstanding else self._completion_reason()),
+                leased=leased,
+                pending=pending,
             )
 
         ttl = compute_ttl(record.macro_step_s, record.rtt_s) if not ttl else float(ttl)
@@ -797,6 +808,14 @@ class LeaseTable:
     @property
     def pending_blocks(self) -> int:
         return sum(span.end - span.start for span in self.pending)
+
+    def pending_by_cluster(self, tag: int) -> dict[str, int]:
+        """Blocks each cluster has trained and marked under round `tag`."""
+        counts: dict[str, int] = {}
+        for span in self.pending:
+            if span.tag == int(tag):
+                counts[span.cluster] = counts.get(span.cluster, 0) + span.end - span.start
+        return counts
 
     def settle(
         self,

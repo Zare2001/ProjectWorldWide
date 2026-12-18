@@ -153,8 +153,12 @@ class Acquisition:
     spans: list[Span] = field(default_factory=list)
     retry_after: float = 0.0
     reason: str = ""
-    # Client-side only: a drain returned without waiting because this session holds
-    # blocks it has trained but not yet committed. See `LeaseSession.acquire`.
+    # On a drain, how the outstanding blocks split (see table.Grant). `leased` is -1
+    # when the coordinator is too old to say.
+    leased: int = -1
+    pending: int = 0
+    # Client-side only: a drain returned without waiting because only a merged round
+    # can free the outstanding blocks. See `LeaseSession.acquire`.
     self_held: bool = False
 
     @property
@@ -183,6 +187,7 @@ class LeaseClient:
         retries: int = 6,
         backoff: float = 1.5,
         use_proxy: bool = False,
+        budget: float = 600.0,
     ):
         if not url:
             raise ValueError(
@@ -195,6 +200,14 @@ class LeaseClient:
         self.timeout = float(timeout)
         self.retries = int(retries)
         self.backoff = float(backoff)
+        # How long `acquire` and `commit` keep trying a coordinator that cannot be
+        # reached. `retries` alone is about 20 s, so a coordinator restarted on the
+        # central node ended every site that needed its next data range meanwhile --
+        # while the round protocol and the blob transfers beside it wait such an
+        # outage out. Both calls are idempotent (request id, commit watermark).
+        # Heartbeat, release and register keep the short loop: they run on a timer,
+        # in an exit path, and at startup, where failing fast is the right answer.
+        self.budget = float(budget)
         self.rtt_s = 0.0
         self.calls = 0
         self.retried = 0
@@ -222,7 +235,8 @@ class LeaseClient:
 
     # --- transport --------------------------------------------------------
 
-    def _call(self, route: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _call(self, route: str, payload: dict[str, Any] | None = None, *,
+              budget: float = 0.0) -> dict[str, Any]:
         """One RPC, retried on transport and 5xx failures with jittered backoff.
 
         Jitter matters more than it looks: without it, m clusters whose leases
@@ -237,7 +251,15 @@ class LeaseClient:
 
         last_error: Exception | None = None
         busy = ""
-        for attempt in range(self.retries):
+        unreachable = False
+        started = time.monotonic()
+        attempt = -1
+        while True:
+            attempt += 1
+            if attempt >= self.retries and not (
+                    budget > 0 and unreachable and time.monotonic() - started < budget):
+                break
+            unreachable = False
             request = urllib.request.Request(f"{self.url}{route}", data=data,
                                              headers=headers,
                                              method="POST" if data is not None else "GET")
@@ -279,11 +301,15 @@ class LeaseClient:
             except (urllib.error.URLError, TimeoutError, ConnectionError,
                     json.JSONDecodeError) as exc:
                 last_error = exc
+                unreachable = not isinstance(exc, json.JSONDecodeError)
 
             self.retried += 1
-            delay = min(60.0, self.backoff ** attempt) * (0.5 + random.random())
-            log.warning("darl %s failed (%s), retry %d/%d in %.1fs",
-                        route, last_error, attempt + 1, self.retries, delay)
+            delay = min(10.0 if attempt >= self.retries else 60.0,
+                        self.backoff ** min(attempt, 12) * (0.5 + random.random()))
+            log.warning("darl %s failed (%s), retry %d/%d in %.1fs%s",
+                        route, last_error, attempt + 1, self.retries, delay,
+                        (f" ({time.monotonic() - started:.0f}s of {budget:.0f}s budget)"
+                         if budget > 0 and unreachable else ""))
             time.sleep(delay)
 
         if busy:
@@ -291,7 +317,7 @@ class LeaseClient:
                 f"{busy} (still refused after {self.retries} attempts)"
             )
         raise DarlError(
-            f"coordinator unreachable at {self.url} after {self.retries} attempts: "
+            f"coordinator unreachable at {self.url} after {attempt} attempts: "
             f"{last_error}. The training job cannot get new data ranges; the span it "
             f"already holds is unaffected until its lease expires."
         )
@@ -313,6 +339,16 @@ class LeaseClient:
                 f"coordinator serves {reply['num_blocks']} blocks, this client computed "
                 f"{space.num_blocks} -- check --num-samples and --block-size on both sides"
             )
+        # Lets the job script that launched this process hand the leases back after
+        # the process is gone, and only this incarnation's: see wait_darl_free.py
+        # --release-incarnation-file. Best effort.
+        target = os.environ.get("PWW_DARL_INCARNATION_FILE", "")
+        if target:
+            try:
+                with open(target, "w", encoding="utf-8") as handle:
+                    handle.write(self.incarnation + "\n")
+            except OSError as exc:
+                get_logger().warning("could not write %s (%s)", target, exc)
         return reply
 
     def acquire(
@@ -332,7 +368,7 @@ class LeaseClient:
             "macro_step_s": float(macro_step_s),
             "rtt_s": self.rtt_s,
             "request_id": request_id or uuid.uuid4().hex,
-        })
+        }, budget=self.budget)
         spans = [
             Span(lease_id=l["lease_id"], epoch=l["epoch"], start=l["start"], end=l["end"],
                  ttl=l["ttl"], deadline=l["deadline"])
@@ -344,6 +380,8 @@ class LeaseClient:
             spans=spans,
             retry_after=float(reply.get("retry_after", 0.0)),
             reason=reply.get("reason", ""),
+            leased=int(reply.get("leased", -1)),
+            pending=int(reply.get("pending", 0)),
         )
 
     def heartbeat(self, progress: dict[str, int], *, ttl: float = 0.0,
@@ -362,7 +400,7 @@ class LeaseClient:
         if self.pending_tag is not None:
             payload["pending"] = True
             payload["tag"] = int(self.pending_tag)
-        return self._call("/commit", payload)
+        return self._call("/commit", payload, budget=self.budget)
 
     def release(self, lease_id: str | None = None, *,
                 count_attempt: bool = True) -> dict[str, Any]:
@@ -626,6 +664,20 @@ class LeaseSession:
                         "cluster's own, trained but not committed until this round is "
                         "merged -- ending the round early instead of waiting on itself",
                         result.reason, held,
+                    )
+                    result.self_held = True
+                    return result
+                if result.leased == 0 and result.pending > 0:
+                    # The third form: nothing is being trained any more and every
+                    # outstanding block is another cluster's, trained and waiting for
+                    # the merge. That merge waits for this cluster's round result,
+                    # and this cluster waits here for those blocks. End the round
+                    # with whatever was trained (possibly nothing); the next round
+                    # finds the blocks committed or back in the pool.
+                    get_logger().info(
+                        "darl: pool drained and all %d outstanding block(s) wait for "
+                        "this round's merge -- ending the round instead of waiting "
+                        "for a merge that waits for this cluster", result.pending,
                     )
                     result.self_held = True
                     return result

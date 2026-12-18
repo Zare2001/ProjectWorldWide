@@ -133,9 +133,18 @@ class Coordinator:
                 fh.write(json.dumps(payload))
                 fh.flush()
                 os.fsync(fh.fileno())
+            # The outgoing snapshot and the journal written on top of it are kept as
+            # one previous generation. See `load`: a snapshot that cannot be read is
+            # rebuilt from that generation plus both journals.
+            previous = self.snapshot_path.with_name(self.snapshot_path.name + ".prev")
+            if self.snapshot_path.exists():
+                os.replace(self.snapshot_path, previous)
             tmp.replace(self.snapshot_path)
             if self._journal is not None:
                 self._journal.close()
+                if self.journal_path.exists():
+                    os.replace(self.journal_path,
+                               self.journal_path.with_name(self.journal_path.name + ".prev"))
                 self._journal = open(self.journal_path, "w", buffering=1)
             self._last_snapshot = now
             return self.snapshot_path
@@ -150,12 +159,49 @@ class Coordinator:
         grace_s: float = 0.0,
         **kwargs: Any,
     ) -> "Coordinator | None":
-        """Rebuild from snapshot + journal replay, or None if there is no state."""
+        """Rebuild from snapshot + journal replay, or None if there is no state.
+
+        A snapshot that cannot be read does not stop the run. It used to: an empty
+        or damaged snapshot.json (a full disk, a bad sector, a stray editor) made
+        the coordinator exit with a JSON traceback at every start, and with it down
+        no site can lease data. The previous generation is kept for exactly this:
+        the snapshot before the last one, the journal that led from it to the lost
+        one, and the current journal on top. Replay is idempotent, so the result is
+        the state the lost snapshot held plus everything since.
+
+        Never falls back to an empty table: that would hand out a whole pass that
+        is already trained. If neither generation is readable it says so and stops.
+        """
         state_dir = Path(state_dir)
         snapshot_file = state_dir / "snapshot.json"
-        if not snapshot_file.exists():
+        previous_file = state_dir / "snapshot.json.prev"
+        if not snapshot_file.exists() and not previous_file.exists():
             return None
-        snapshot = json.loads(snapshot_file.read_text())
+
+        def read(path: Path) -> dict[str, Any]:
+            snapshot = json.loads(path.read_text())
+            if not isinstance(snapshot, dict) or "num_blocks" not in snapshot:
+                raise ValueError("not a coordinator snapshot")
+            return snapshot
+
+        journals = [state_dir / "journal.jsonl"]
+        try:
+            snapshot = read(snapshot_file)
+        except (OSError, ValueError) as exc:           # ValueError covers JSON, UTF-8
+            get_logger().error(
+                "%s cannot be read (%s: %s); rebuilding from the previous snapshot "
+                "and both journals", snapshot_file, type(exc).__name__, exc)
+            try:
+                snapshot = read(previous_file)
+            except (OSError, ValueError) as older:
+                raise RuntimeError(
+                    f"neither {snapshot_file} ({exc}) nor {previous_file} ({older}) "
+                    f"can be read, so the record of which blocks are trained is "
+                    f"lost. Restore one of them from a backup, or start with --fresh "
+                    f"to begin a new pass knowingly."
+                ) from None
+            journals.insert(0, state_dir / "journal.jsonl.prev")
+            snapshot_file = previous_file
         if expect_blocks is not None and snapshot["num_blocks"] != expect_blocks:
             raise ValueError(
                 f"{snapshot_file} holds a {snapshot['num_blocks']}-block epoch but this "
@@ -171,27 +217,42 @@ class Coordinator:
                 f"same samples"
             )
         table = LeaseTable.restore(snapshot, grace_s=grace_s)
-        self = cls(table, state_dir, **kwargs)
-
-        replayed = 0
-        journal = state_dir / "journal.jsonl"
-        if journal.exists():
-            for line in journal.read_text().splitlines():
+        entries: list[dict[str, Any]] = []
+        for journal in journals:
+            if not journal.exists():
+                continue
+            for line in journal.read_text(errors="replace").splitlines():
                 if not line.strip():
                     continue
                 try:
-                    entry = json.loads(line)
+                    entries.append(json.loads(line))
                 except json.JSONDecodeError:
                     # A torn last line is expected after a hard kill; everything
                     # before it is intact, so stop rather than fail.
                     get_logger().warning("journal: ignoring truncated final entry")
                     break
-                self._replay(entry, grace_s=grace_s)
-                replayed += 1
+        self = cls(table, state_dir, **kwargs)
+        for entry in entries:
+            self._replay(entry, grace_s=grace_s)
+        if len(journals) > 1:
+            # Rebuilt from the older generation: make it the current one at once,
+            # so the next start does not depend on files that are already damaged.
+            # The unreadable file goes first, or the save would rotate it over the
+            # one good snapshot there is.
+            (state_dir / "snapshot.json").unlink(missing_ok=True)
+            self.save_snapshot(force=True)
+            # The save rotated the current journal over the older one, so the old
+            # generation no longer leads anywhere. Replace it by a copy of the new
+            # snapshot with an empty journal: a second failure then still finds a
+            # complete generation.
+            staging = previous_file.with_name(previous_file.name + ".tmp")
+            staging.write_bytes((state_dir / "snapshot.json").read_bytes())
+            os.replace(staging, previous_file)
+            (state_dir / "journal.jsonl.prev").write_text("")
         get_logger().info(
             "restored coordinator from %s (+%d journal entries): epoch %d, %d/%d blocks "
             "committed, %d leases held",
-            snapshot_file, replayed, table.epoch, table.committed, table.num_blocks,
+            snapshot_file, len(entries), table.epoch, table.committed, table.num_blocks,
             len(table.leases),
         )
         return self
@@ -361,6 +422,19 @@ class Coordinator:
             return {**result, "epoch": self.table.epoch,
                     "epoch_complete": self.table.epoch_complete}
 
+    def pending(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Blocks marked under a round tag, per cluster. Read-only.
+
+        The merge server asks before it merges: what a cluster marked here is the
+        one record of its round that the cluster did not write into its own result.
+        """
+        with self.lock:
+            tag = int(payload["tag"])
+            return {"tag": tag, "blocks": self.table.pending_by_cluster(tag),
+                    "granted": {name: int(record.blocks_granted)
+                                for name, record in self.table.clusters.items()},
+                    "block_size": int(getattr(self, "block_size", 0))}
+
     def release(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             now = time.time()
@@ -474,6 +548,7 @@ class _Handler(BaseHTTPRequestHandler):
             "/heartbeat": coordinator.heartbeat,
             "/commit": coordinator.commit,
             "/settle": coordinator.settle,
+            "/pending": coordinator.pending,
             "/release": coordinator.release,
         }
         if route == "/snapshot":
@@ -696,6 +771,14 @@ def main(argv: list[str] | None = None) -> None:
             snapshot_interval=args.snapshot_interval,
             verify_on_snapshot=not args.no_verify,
         )
+        if coordinator is not None and args.epochs > coordinator.table.max_epochs:
+            # A restored run keeps its own epoch budget, which made a run started
+            # with too few passes impossible to extend: it could only be restarted
+            # with --fresh, losing the record of what was already trained. Raising
+            # is safe at any time; lowering is not, so that still takes --fresh.
+            log.info("--epochs %d raises the restored run's budget of %d pass(es)",
+                     args.epochs, coordinator.table.max_epochs)
+            coordinator.table.max_epochs = int(args.epochs)
     if coordinator is None and args.state_dir and args.fresh:
         # --fresh has to move the old state out of the way, not merely ignore it.
         #
@@ -734,6 +817,7 @@ def main(argv: list[str] | None = None) -> None:
             snapshot_interval=args.snapshot_interval,
             verify_on_snapshot=not args.no_verify,
         )
+    coordinator.block_size = int(args.block_size)
     if not args.token:
         log.warning("no --token: any process that can reach this port can lease, "
                     "commit and release blocks in this run")
