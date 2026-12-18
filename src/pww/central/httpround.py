@@ -210,6 +210,11 @@ class RoundState:
             age = 0.0
         self.opened_at -= age
         self.opened_wall -= age
+        # The sites the old process had asked are still training this round, and
+        # their results are on the way. Reopened for whoever happened to be live in
+        # the first seconds after a restart (or for a hold list edited since), the
+        # round refused them: four sites lost a round's work that way.
+        self.expected |= {str(c) for c in saved.get("expected") or ()}
         offsets = saved.get("arrived") or {}
         base = config.get(proto.ROUND)
         restored = []
@@ -229,6 +234,19 @@ class RoundState:
                 "round %d: restored the result(s) of %s received before the restart; "
                 "they will be merged without retraining", server_round, sorted(restored))
 
+    def journalled_members(self, server_round: int) -> list[str]:
+        """The sites the journal says were asked to train `server_round`, if it is
+        the round the journal is about."""
+        if self.journal is None:
+            return []
+        try:
+            saved = json.loads(self.journal.read_text())
+        except (OSError, ValueError):
+            return []
+        if int(saved.get("round", -1)) != int(server_round):
+            return []
+        return [str(c) for c in saved.get("expected") or ()]
+
     def _save(self) -> None:
         if self.journal is None:
             return
@@ -236,6 +254,7 @@ class RoundState:
             staging = self.journal.with_name(self.journal.name + ".tmp")
             staging.write_text(json.dumps(
                 {"round": self.server_round, "opened": self.opened_wall,
+                 "expected": sorted(self.expected),
                  "arrived": {c: round(t - self.opened_at, 3)
                              for c, t in self.arrived.items() if c in self.results},
                  "results": self.results}))
@@ -251,8 +270,39 @@ class RoundState:
             self.expected = set()
             self.lock.notify_all()
 
+    def _take_early(self, cluster: str, server_round: int, payload: dict) -> bool:
+        """A result for the journalled round that arrives before it is reopened.
+
+        A restarted server waits for the sites to reconnect before it reopens the
+        round that was in progress. A site that finishes in those seconds reports
+        to a server with no round open; the report was refused, and the site was
+        then handed the same round to train again (measured: 52M tokens and 28
+        blocks of one site). It belongs to the round in the journal, so it is
+        written there, and the reopening picks it up like any other restored result.
+        """
+        if (self.journal is None or self.kind or payload.get("status") != "ok"
+                or payload.get("kind") not in (None, "fit")):
+            return False
+        try:
+            saved = json.loads(self.journal.read_text())
+            if int(saved.get("round", -1)) != int(server_round):
+                return False
+            if cluster not in (saved.get("expected") or [cluster]):
+                return False
+            saved.setdefault("results", {})[cluster] = payload
+            staging = self.journal.with_name(self.journal.name + ".tmp")
+            staging.write_text(json.dumps(saved))
+            os.replace(staging, self.journal)
+        except (OSError, TypeError, ValueError):
+            return False
+        logger.info("round %d: took %s's result before the round was reopened",
+                    int(server_round), cluster)
+        return True
+
     def submit(self, cluster: str, server_round: int, payload: dict) -> bool:
         with self.lock:
+            if not self.kind and self._take_early(cluster, server_round, payload):
+                return True
             if server_round != self.server_round or cluster not in self.expected:
                 # A late result from a round that has already closed. Dropping it is
                 # correct: the merge it belonged to is done, and applying it now would
@@ -497,8 +547,12 @@ def _resync(strategy) -> None:
                          "a restart of this server will")
 
 
-def _await_returning(strategy, manager, grace_s: float | None = None) -> None:
+def _await_returning(strategy, manager, grace_s: float | None = None,
+                     also=None) -> None:
     expected = set(getattr(strategy, "returning_clusters", lambda: [])())
+    # And the sites of the round that was open, which may not be those of the last
+    # merge (a solo round followed by a full one).
+    expected |= set(also or ())
     if not expected:
         return
     grace_s = REJOIN_GRACE_S if grace_s is None else grace_s
@@ -529,6 +583,9 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
         configs = {proxy.cid: one.config for proxy, one in ins}
         first = configs[clusters[0]]
         state.open(server_round, kind, first, clusters, per_cluster_configs=configs)
+        with state.lock:
+            # Includes the sites a previous process had asked (see RoundState._restore).
+            clusters = sorted(state.expected)
         # An evaluation is seconds of work on one or a few sites with every other
         # site idle behind it, so it does not get the training round's timeout.
         limit = round_timeout if kind == "fit" else min(round_timeout, EVAL_TIMEOUT_S)
@@ -567,7 +624,7 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
     # A resumed server continues the numbering where the durable state is, so the
     # log, the DARL tags and the evaluation cadence do not restart at 1.
     first_round = int(getattr(strategy, "merge_round", 0)) + 1
-    _await_returning(strategy, manager)
+    _await_returning(strategy, manager, also=state.journalled_members(first_round))
 
     for server_round in range(first_round, max(first_round, num_rounds) + 1):
         while manager.num_available() < min_clients:

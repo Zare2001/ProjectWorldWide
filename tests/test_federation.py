@@ -2477,6 +2477,111 @@ def _():
     assert calls == [1, 2], calls
 
 
+@check("replicas sharing a cache directory download a blob once")
+def _():
+    """Six replicas of one site rejoined together and each pulled the same model.
+
+    150 s per replica at 7-8 MiB/s over one uplink, for a file one of them fetches
+    in 14 s. With PWW_BLOB_CACHE the first downloads and the rest copy; without the
+    variable, or with a cache that cannot be used, nothing changes.
+    """
+    from pww.central.blobstore import BlobStore, make_server
+    from pww.delta import BlobClient
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        payload = bytes(range(256)) * 2048
+        (root / "blobs").mkdir()
+        (root / "blobs" / "g.pww").write_bytes(payload)
+        store = BlobStore(root / "blobs")
+        httpd = make_server(store, host="127.0.0.1", port=0)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        saved = os.environ.get("PWW_BLOB_CACHE")
+        os.environ["PWW_BLOB_CACHE"] = str(root / "cache")
+        try:
+            done, errors = [], []
+
+            def replica(index: int) -> None:
+                try:
+                    client = BlobClient(url, retries=1, timeout=20, streams=1)
+                    client.get("g.pww", root / f"site{index}" / "g.pww")
+                    done.append(index)
+                except BaseException as exc:                      # noqa: BLE001
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=replica, args=(i,)) for i in range(6)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+            assert not errors and len(done) == 6, (errors, done)
+            for index in range(6):
+                assert (root / f"site{index}" / "g.pww").read_bytes() == payload
+            assert store.gets == 1, f"{store.gets} downloads for six replicas"
+            assert not list((root / "cache").glob("*.lock")), "a lock was left behind"
+
+            # A cache that cannot be created: straight to the store.
+            (root / "file").write_text("x")
+            os.environ["PWW_BLOB_CACHE"] = str(root / "file" / "sub")
+            client = BlobClient(url, retries=1, timeout=20, streams=1)
+            assert client.get("g.pww", root / "direct.pww") == len(payload)
+            assert store.gets == 2
+        finally:
+            if saved is None:
+                os.environ.pop("PWW_BLOB_CACHE", None)
+            else:
+                os.environ["PWW_BLOB_CACHE"] = saved
+            httpd.shutdown()
+            httpd.server_close()
+
+
+@check("a round reopened after a restart keeps the sites it was opened for")
+def _():
+    """Found by restarting the aggregator while the hold list had changed mid-round.
+
+    The reopened round was offered to whoever was live in the first seconds, minus
+    the sites now on hold, and the results of the sites that were really training it
+    were refused when they arrived: four sites lost a round. The journal now carries
+    the round's members, and a reopening adds them back whatever it is called with.
+    """
+    from pww.central.httpround import RoundState
+
+    ok = {"kind": "fit", "status": "ok", "num_examples": 1,
+          "metrics": {proto.BASE_ROUND: 2}}
+    with tempfile.TemporaryDirectory() as tmp:
+        journal = Path(tmp) / "round-results.json"
+        first = RoundState(journal=journal)
+        first.open(3, "fit", {proto.ROUND: 2}, ["a", "b", "c"])
+        assert first.journalled_members(3) == ["a", "b", "c"]
+        assert first.journalled_members(4) == []
+
+        second = RoundState(journal=journal)
+        second.open(3, "fit", {proto.ROUND: 2}, ["a"])            # only 'a' was back yet
+        assert second.expected == {"a", "b", "c"}
+        assert second.submit("b", 3, ok) and second.submit("c", 3, ok)
+
+        third = RoundState(journal=journal)
+        third.open(4, "fit", {proto.ROUND: 3}, ["a"])             # a new round: as asked
+        assert third.expected == {"a"}
+
+    # A result that arrives after the restart but before the round is reopened (the
+    # server is still waiting for sites to reconnect) is kept, not refused.
+    with tempfile.TemporaryDirectory() as tmp:
+        journal = Path(tmp) / "round-results.json"
+        first = RoundState(journal=journal)
+        first.open(7, "fit", {proto.ROUND: 6}, ["a", "b"])
+        early = {"kind": "fit", "status": "ok", "num_examples": 5,
+                 "metrics": {proto.BASE_ROUND: 6}}
+        restarted = RoundState(journal=journal)                  # nothing open yet
+        assert restarted.submit("b", 7, early) is True
+        assert restarted.submit("b", 6, early) is False           # not that round
+        assert restarted.submit("zz", 7, early) is False          # not a member
+        restarted.open(7, "fit", {proto.ROUND: 6}, ["a"])
+        assert restarted.results["b"]["num_examples"] == 5
+        assert restarted.expected == {"a", "b"}
+
+
 @check("a cluster listed in the hold file gets no new round and stays live")
 def _():
     """The operator's way to take a site out of the rounds without touching its job."""
