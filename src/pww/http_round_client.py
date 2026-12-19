@@ -209,6 +209,10 @@ def _scalars(metrics: dict) -> dict:
     return out
 
 
+IDLE_KEEPALIVE_S = 600.0
+"""How often an idle site's leader wakes its other ranks."""
+
+
 def run_http_client(client, *, url: str, cluster_id: str, ranks: int,
                     token: str = "", use_proxy: bool = False) -> None:
     """Drive `client` from the central node's HTTP round endpoint until it says stop."""
@@ -217,11 +221,22 @@ def run_http_client(client, *, url: str, cluster_id: str, ranks: int,
     session.start_heartbeat(ranks)
     logger.info("joined the HTTP round protocol at %s as %r", url, cluster_id)
 
+    idle_since = time.monotonic()
     while True:
         reply = session.poll()
         action = str(reply.get("action", "wait"))
         if action == "wait":
+            # A site with nothing to do still has ranks blocked waiting for its
+            # leader. See the client's `keepalive`.
+            if time.monotonic() - idle_since >= IDLE_KEEPALIVE_S:
+                keepalive = getattr(client, "keepalive", None)
+                if keepalive is not None:
+                    keepalive()
+                    logger.info("no round for %.0f min; woke the other ranks so their "
+                                "wait does not time out", IDLE_KEEPALIVE_S / 60.0)
+                idle_since = time.monotonic()
             continue
+        idle_since = time.monotonic()
         if action == "stop":
             logger.info("the central node has finished its rounds; disconnecting")
             return
@@ -246,6 +261,7 @@ def run_http_client(client, *, url: str, cluster_id: str, ranks: int,
                 })
             else:
                 logger.warning("unknown action %r from the round server", action)
+            idle_since = time.monotonic()
         except Exception as exc:                                       # noqa: BLE001
             # Tell the server rather than going quiet: it can then close the round on
             # the spot instead of waiting out round_timeout for a result that is never

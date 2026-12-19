@@ -51,6 +51,9 @@ logger = get_logger("pww.titan.round_client")
 CMD_FIT = "fit"
 CMD_EVAL = "evaluate"
 CMD_STOP = "stop"
+CMD_NOOP = "noop"
+"""Nothing to do; sent so the workers' wait on the control group does not time out.
+See `DiLoCoRoundClient.keepalive`."""
 
 
 class DiLoCoRoundClient:
@@ -502,6 +505,19 @@ class DiLoCoRoundClient:
     def stop_workers(self) -> None:
         self._broadcast(CMD_STOP)
 
+    def keepalive(self) -> None:
+        """Wake the other ranks with a no-op, for a site that has no round to train.
+
+        Between rounds the workers sit in a broadcast on the gloo control group,
+        which gives up after its timeout (two hours as configured). A site left
+        without work for longer than that -- held out by the operator, queued behind
+        a long outage, alone in a run that waits for a second site -- then lost its
+        workers to "Timed out waiting 7200000ms for recv operation" and the whole
+        job exited, although nothing was wrong. Measured on a replica parked for
+        two hours. Called by the round loop while it is told to wait.
+        """
+        self._broadcast(CMD_NOOP)
+
 
 def broadcast_stop(control_group: Any | None = None) -> None:
     """Release the workers when rank 0 failed before it had a client to do it.
@@ -544,6 +560,9 @@ def run_worker_loop(
         dist.broadcast_object_list(box, src=0, group=control_group)
         (command, reference, write_full,
          global_step, inner_steps, local_eval, grad_accum, lr_mult, lr_mult_end) = box[0]
+
+        if command == CMD_NOOP:
+            continue                 # a keep-alive from an idle leader; keep waiting
 
         # Every rank owns an LR scheduler, so every rank has to be moved -- aligning only
         # rank 0 would leave the shards optimising at different learning rates within a

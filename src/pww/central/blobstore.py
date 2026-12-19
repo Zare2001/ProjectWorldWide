@@ -503,10 +503,19 @@ def make_handler(store: BlobStore, token: str, min_free: int = DEFAULT_MIN_FREE)
     return Handler
 
 
+class _Server(ThreadingHTTPServer):
+    # The stdlib default is 5. A round start is every replica opening four ranged
+    # connections plus a HEAD at the same instant; past the backlog the kernel drops
+    # the SYN and the client sits in its retransmit timer. Seen as connections "far
+    # slower than the others", as a total of 40 MiB/s to six replicas from a store
+    # that serves 500 MiB/s, and as a HEAD that hung for its full 60 s timeout.
+    request_queue_size = 256
+
+
 def make_server(store: BlobStore, host: str = "0.0.0.0", port: int = DEFAULT_PORT,
                 token: str = "", min_free: int = DEFAULT_MIN_FREE) -> ThreadingHTTPServer:
     handler = make_handler(store, token, min_free)
-    httpd = ThreadingHTTPServer((host, port), handler)
+    httpd = _Server((host, port), handler)
     httpd.daemon_threads = True
     return httpd
 

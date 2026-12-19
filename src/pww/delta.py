@@ -67,6 +67,8 @@ logger = get_logger("pww.delta")
 
 CHUNK = 8 << 20
 DIGEST_HEADER = "X-PWW-Digest"        # same name as central/blobstore.py
+STALL_TIMEOUT_S = 15.0                # a ranged connection silent this long is resumed
+STALL_RESTARTS = 4                    # ...this many times per part before the download fails
 SHARED_CACHE_WAIT_S = 600.0           # how long to wait for another replica's download
 SHARED_CACHE_KEEP_S = 3600.0          # entries older than this are removed
 
@@ -189,13 +191,19 @@ class BlobClient:
                 return result
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode(errors="replace")[:200]
-                if 400 <= exc.code < 500 and exc.code != 429:
+                missing = exc.code == 404 and description.startswith("download")
+                if 400 <= exc.code < 500 and exc.code != 429 and not missing:
                     # A 4xx is our fault (bad name, bad token, disk full at 507) and
                     # retrying it just wastes the round.
                     raise BlobTransportError(
                         f"{description} rejected ({exc.code}): {body}"
                     ) from None
-                last = exc
+                # A blob that is not there yet gets the ordinary retries. The server
+                # publishes a model before it announces the round, so this is rare,
+                # but a store that had just been restarted answered 404 for a model
+                # that appeared seconds later, and the site exited on it.
+                last = exc if not missing else BlobTransportError(
+                    f"{description} rejected ({exc.code}): {body}")
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
                 last = exc
                 unreachable = _unreachable(exc)
@@ -235,7 +243,8 @@ class BlobClient:
         head = urllib.request.Request(
             f"{self.url}/blob/{name}", headers=self._headers(), method="HEAD")
         try:
-            with self._opener.open(head, timeout=min(self.timeout, 60.0)) as response:
+            with self._opener.open(
+                    head, timeout=min(self.timeout, STALL_TIMEOUT_S)) as response:
                 size = int(response.headers.get("Content-Length") or 0)
                 ranged = "bytes" in (response.headers.get("Accept-Ranges") or "")
                 expected_digest = response.headers.get(DIGEST_HEADER) or ""
@@ -254,20 +263,42 @@ class BlobClient:
         fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
 
         def fetch(first: int, last: int) -> None:
-            position, restarts = first, 0
+            position, restarts, stalls = first, 0, 0
             try:
                 while position < last and not errors and not unsupported.is_set():
                     request = urllib.request.Request(
                         f"{self.url}/blob/{name}", method="GET",
                         headers={**self._headers(),
                                  "Range": f"bytes={position}-{last - 1}"})
-                    with self._opener.open(request, timeout=self.timeout) as response:
+                    try:
+                        response = self._opener.open(
+                            request, timeout=min(self.timeout, STALL_TIMEOUT_S))
+                    except (TimeoutError, socket.timeout):
+                        stalls += 1
+                        if stalls > STALL_RESTARTS:
+                            raise
+                        reconnects[0] += 1
+                        continue
+                    with response:
                         if response.status != 206:
                             unsupported.set()
                             return
                         mark, mark_at = position, time.monotonic()
                         while position < last:
-                            block = response.read(min(RANGED_READ, last - position))
+                            try:
+                                block = response.read(min(RANGED_READ, last - position))
+                            except (TimeoutError, socket.timeout):
+                                # Nothing at all for STALL_TIMEOUT_S: the connection
+                                # is dead, not slow. The rate check below never sees
+                                # it, because it runs only when a read returns. With
+                                # the transfer's own 60 s timeout this failed the
+                                # whole download and started it again: the same
+                                # 71 s, three times in four hours, on one path.
+                                stalls += 1
+                                if stalls > STALL_RESTARTS:
+                                    raise
+                                reconnects[0] += 1
+                                break            # resume this part where it stopped
                             if not block:
                                 raise ConnectionError(
                                     f"truncated download of {name}: range ended at "
@@ -359,11 +390,16 @@ class BlobClient:
         """The store's content hash of `name`, '' if it does not say."""
         head = urllib.request.Request(
             f"{self.url}/blob/{name}", headers=self._headers(), method="HEAD")
-        try:
-            with self._opener.open(head, timeout=min(self.timeout, 60.0)) as response:
-                return response.headers.get(DIGEST_HEADER) or ""
-        except (urllib.error.URLError, OSError):
-            return ""
+        for _ in range(2):                       # a stalled HEAD gets one more try
+            try:
+                with self._opener.open(
+                        head, timeout=min(self.timeout, STALL_TIMEOUT_S)) as response:
+                    return response.headers.get(DIGEST_HEADER) or ""
+            except urllib.error.HTTPError:
+                return ""
+            except (urllib.error.URLError, OSError):
+                continue
+        return ""
 
     def _get_shared(self, name: str, target: Path, cache: Path) -> int | None:
         """Fetch `name` through a directory shared by the replicas of one cluster.

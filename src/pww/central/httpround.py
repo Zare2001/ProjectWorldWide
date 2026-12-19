@@ -700,7 +700,10 @@ def serve(strategy, *, host: str, port: int, token: str, num_rounds: int,
             "target_tokens": int(getattr(strategy, "target_tokens", 0) or 0),
         }
 
-    httpd = ThreadingHTTPServer((host, port), make_handler(token, manager, state, run_info))
+    class _Server(ThreadingHTTPServer):
+        request_queue_size = 256      # the default of 5 drops SYNs when every site polls at once
+
+    httpd = _Server((host, port), make_handler(token, manager, state, run_info))
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     logger.info("HTTP round endpoint on http://%s:%d | token %s",
