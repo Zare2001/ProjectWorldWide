@@ -143,6 +143,9 @@ class PWWFedMom:
         # First N merges run with outer beta=0 (plain FedAvg) while populating the
         # momentum buffer, avoiding Nesterov extrapolation across basins at random init.
         momentum_warmup_rounds: int = 0,
+        # Tokens over which the outer step is annealed from (server_learning_rate,
+        # server_momentum) to plain averaging (1.0, 0.0). 0 keeps it fixed.
+        outer_anneal_tokens: float = 0.0,
         # Per-tensor relative outer pseudo-gradient clip: ||delta|| <= max_outer_rel * ||w||.
         # 0.0 disables clipping.
         max_outer_rel: float = 0.0,
@@ -225,6 +228,7 @@ class PWWFedMom:
             None if solo_momentum is None else float(solo_momentum)
         )
         self.momentum_warmup_rounds = max(0, int(momentum_warmup_rounds))
+        self.outer_anneal_tokens = max(0.0, float(outer_anneal_tokens))
         self.max_outer_rel = max(0.0, float(max_outer_rel))
         self.outer_weight_decay = max(0.0, float(outer_weight_decay))
         self.dynamic_balance = bool(dynamic_balance)
@@ -243,6 +247,9 @@ class PWWFedMom:
         # Tokens the last merged round added; predicts where this round ends so the
         # WSD cooldown can be interpolated per inner step instead of per round.
         self._last_round_tokens: int = 0
+        # The last few rounds' token counts; their median is the size the next round
+        # is expected to have. See `_wsd_lr_multiplier`.
+        self._recent_round_tokens: list[int] = []
         step_priors, batch_priors = (
             self._load_site_priors(Path(throughput_registry))
             if throughput_registry else ({}, {})
@@ -421,16 +428,24 @@ class PWWFedMom:
     def _wsd_lr_multiplier(self) -> tuple[float, float]:
         """(start, predicted end) WSD LR multipliers for this round, or (0, 0) when off.
 
-        The end is predicted from the previous round's token count; clients
-        interpolate linearly across their inner steps, so a large-H run still gets
-        a smooth cooldown instead of one flat LR per round. A cohort change makes
-        the prediction off by one round's worth; the next round's start corrects it.
+        The end is predicted from the size of recent rounds; clients interpolate
+        linearly across their inner steps, so a large-H run still gets a smooth
+        cooldown instead of one flat LR per round. A cohort change makes the
+        prediction off for a round; the next round's start corrects it.
+
+        The median of the last five rounds, not the last round alone. The round
+        that finishes a data pass is a few blocks long (4M tokens where the others
+        are 118M), and predicted from it the next full round ran at one flat
+        multiplier: measured at the start of the cooldown, a round at 1.0 after
+        the one before it had already come down to 0.99.
         """
         if self.target_tokens <= 0:
             return 0.0, 0.0
         t_now = float(self.total_tokens)
         start = self._wsd_lr_multiplier_at(t_now)
-        end = self._wsd_lr_multiplier_at(t_now + float(self._last_round_tokens))
+        recent = sorted(self._recent_round_tokens)
+        expected = recent[len(recent) // 2] if recent else self._last_round_tokens
+        end = self._wsd_lr_multiplier_at(t_now + float(expected))
         self.control["wsd_lr_mult"] = float(start)
         self.control["wsd_lr_mult_end"] = float(end)
         return float(start), float(end)
@@ -754,6 +769,30 @@ class PWWFedMom:
                 "of this round stay pending and return to the pool on their "
                 "deadline.", server_round, exc)
 
+    def annealed_outer_step(self) -> tuple[float, float]:
+        """The outer step size and momentum for a multi-site round at this point.
+
+        Measured on a three-site and a mixed three-site arm at 10 B tokens, forked
+        from one model next to a single-job reference at the same batch: with the
+        DiLoCo step (0.7, momentum 0.9) the held-out loss rose 0.005 a round, to
+        0.04 above the reference; the first merge with plain averaging (1.0, no
+        momentum) took all of it back, and both arms then ran at or below the
+        reference. The momentum carries each round's averaged update about seven
+        times its length, which pays while successive rounds agree, early on, and
+        amplifies what is left when they no longer do. Earlier single-site runs
+        show the other half: momentum ahead up to about 1 B tokens, behind from 2 B.
+
+        So the step is annealed linearly in tokens from the configured values to
+        plain averaging over `outer_anneal_tokens`. Communication is untouched: the
+        same rounds, the same blobs.
+        """
+        if self.outer_anneal_tokens <= 0.0:
+            return self.server_learning_rate, self.server_momentum
+        done = min(1.0, float(self.total_tokens) / self.outer_anneal_tokens)
+        eta = self.server_learning_rate + (1.0 - self.server_learning_rate) * done
+        beta = self.server_momentum * (1.0 - done)
+        return eta, beta
+
     def _bound_token_claims(self, server_round, results) -> None:
         """Cap each cluster's claimed tokens by the data it has ever leased.
 
@@ -878,6 +917,8 @@ class PWWFedMom:
         out = (merged, metrics)
         if self.total_tokens > tokens_before:
             self._last_round_tokens = int(self.total_tokens - tokens_before)
+            self._recent_round_tokens = (self._recent_round_tokens
+                                         + [self._last_round_tokens])[-5:]
         if self.target_tokens_reached:
             logger.log(
                 INFO,
@@ -1224,10 +1265,13 @@ class PWWFedMom:
         warming = self.merge_round < self.momentum_warmup_rounds
         announced: list[tuple[str, ...]] = []
 
+        eta_now, beta_now = self.annealed_outer_step()
+        annealing = self.outer_anneal_tokens > 0.0
+
         def step_policy(merged: list) -> tuple[float, float, float]:
             solo = len(merged) == 1 and self.solo_full_step
-            eta = 1.0 if solo else self.server_learning_rate
-            beta = self.server_momentum
+            eta = 1.0 if solo else eta_now
+            beta = beta_now
             if solo and self.solo_momentum is not None:
                 beta = self.solo_momentum
             if warming:
@@ -1259,8 +1303,18 @@ class PWWFedMom:
             step_inc = max((item.steps for item in merged), default=0)
             outer_wd = 0.0
             if self.outer_weight_decay > 0.0 and step_inc > 0 and self._lr_last > 0.0 \
-                    and not solo:
+                    and (annealing or not solo):
                 outer_wd = min(0.25, self.outer_weight_decay * step_inc * self._lr_last)
+                if annealing:
+                    # The decay is sized for the configured step, whose momentum
+                    # carries each round's update about eta/(1-beta) times its own
+                    # length. Kept in that proportion to the step actually applied,
+                    # it neither wears the weights down when the step is plain
+                    # averaging (the v2-28b-b failure) nor vanishes on a solo round.
+                    gain = eta / max(1e-6, 1.0 - beta)
+                    configured = self.server_learning_rate / max(
+                        1e-6, 1.0 - self.server_momentum)
+                    outer_wd *= gain / configured
             return eta, beta, outer_wd
 
         try:

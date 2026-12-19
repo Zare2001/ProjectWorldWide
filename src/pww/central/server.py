@@ -211,6 +211,14 @@ def build_parser() -> argparse.ArgumentParser:
              "inner AdamW momentum). Set to e.g. 0.9 to restore legacy solo Nesterov.",
     )
     g.add_argument(
+        "--outer-anneal-tokens", type=float, default=0.0,
+        help="Anneal the outer step linearly in tokens from (--server-learning-rate, "
+             "--server-momentum) to plain averaging (1.0, 0.0) over this many tokens, "
+             "and keep the outer weight decay in proportion to the step. 0 = fixed "
+             "step. The momentum helps early and costs loss later; see "
+             "FedMom.annealed_outer_step.",
+    )
+    g.add_argument(
         "--momentum-warmup-rounds", type=int, default=0,
         help="Run the first N merges with outer beta=0 (plain FedAvg while populating "
              "the momentum buffer), avoiding Nesterov extrapolation across basins from "
@@ -985,6 +993,7 @@ def main() -> None:
         solo_full_step=args.solo_full_step,
         solo_momentum=args.solo_momentum,
         momentum_warmup_rounds=args.momentum_warmup_rounds,
+        outer_anneal_tokens=args.outer_anneal_tokens,
         max_outer_rel=args.max_outer_rel,
         outer_weight_decay=args.outer_weight_decay,
         dynamic_balance=args.dynamic_balance,

@@ -148,16 +148,18 @@ class TensorWriter:
         *,
         min_numel: int = 1024,
         fallback_dtype: torch.dtype = torch.bfloat16,
-    ) -> None:
-        """Store a tensor using per-tensor symmetric int8 quantization.
+    ) -> torch.Tensor:
+        """Store a tensor using per-tensor symmetric int8 quantization. Returns the
+        tensor as a reader will get it back (float32).
 
         Small 1D tensors (e.g. RMSNorm weights/biases below `min_numel`) are stored
         unquantized in `fallback_dtype` so scale-sensitive layers lose zero precision
         at negligible byte cost. `TensorFile.get()` dequantizes transparently.
         """
         if tensor.numel() < min_numel:
-            self.add(key, tensor.to(fallback_dtype))
-            return
+            stored = tensor.to(fallback_dtype)
+            self.add(key, stored)
+            return stored.to(torch.float32)
         t_f32 = tensor.detach().to(torch.float32)
         absmax = float(t_f32.abs().max())
         if absmax > 0.0:
@@ -167,6 +169,9 @@ class TensorWriter:
             scale = 1.0
             quantized = torch.zeros_like(t_f32, dtype=torch.int8)
         self.add(key, quantized, extra={"quant": "int8_sym", "scale": scale})
+        # What `TensorFile.get` will hand a reader, computed the same way, so a
+        # writer can know exactly what the other side reconstructs.
+        return quantized.to(torch.float32).mul_(scale)
 
     def add_sparseloco_2bit(
         self,

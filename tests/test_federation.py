@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import math
 import sys
 import tempfile
@@ -1340,6 +1341,133 @@ def _():
     assert abs(ratio - (1.0 - wd * steps * lr)) < 1e-3, ratio
 
 
+@check("the outer step anneals from the DiLoCo step to plain averaging, decay in proportion")
+def _():
+    """Measured on two forked three-site arms at 10 B tokens, next to a single-job
+    reference: with (0.7, momentum 0.9) held-out loss rose to 0.04 above the
+    reference; the first merge at (1.0, no momentum) took it all back.
+
+    With `outer_anneal_tokens` the step moves linearly in tokens between the two.
+    The weight decay follows the step's gain eta/(1-beta): 7 for the configured
+    step, 1 for plain averaging, so the fully annealed decay is a seventh of the
+    configured one, on shared and on solo rounds alike. Off by default.
+    """
+    lr, steps, wd = 4.5e-4, 200, 0.1
+    extra = {proto.STEPS: steps, "lr": lr}
+    full = wd * steps * lr                                   # 0.9% per round
+
+    def decay_of(strategy, sites):
+        state = strategy.state
+        key = next(k for k in state.open_global().keys
+                   if state.open_global().get(k, torch.float32).ndim >= 2)
+        before = state.open_global().get(key, torch.float32).clone()
+        merged, _ = strategy.aggregate_fit(
+            state.round + 1, [_site(strategy, name, 0.0, 1000, **extra) for name in sites], [])
+        assert merged is True
+        return 1.0 - float(state.open_global().get(key, torch.float32).norm() / before.norm())
+
+    options = dict(server_learning_rate=0.7, server_momentum=0.9, outer_weight_decay=wd,
+                   momentum_warmup_rounds=0)
+
+    fixed = _seeded_strategy(**options)
+    assert fixed.annealed_outer_step() == (0.7, 0.9)
+    fixed.state.total_tokens = 10**12
+    assert fixed.annealed_outer_step() == (0.7, 0.9), "annealing must be opt-in"
+
+    strategy = _seeded_strategy(outer_anneal_tokens=1_000_000, **options)
+    assert strategy.annealed_outer_step() == (0.7, 0.9)
+    strategy.state.total_tokens = 500_000
+    eta, beta = strategy.annealed_outer_step()
+    assert abs(eta - 0.85) < 1e-9 and abs(beta - 0.45) < 1e-9, (eta, beta)
+
+    # At the start the decay is the configured one.
+    start = _seeded_strategy(outer_anneal_tokens=10**15, **options)
+    assert abs(decay_of(start, ["lumi", "snellius"]) - full) < 2e-4
+
+    # Fully annealed: plain averaging, a seventh of the decay, solo rounds included.
+    for sites in (["lumi", "snellius"], ["lumi"]):
+        done = _seeded_strategy(outer_anneal_tokens=1_000_000, **options)
+        done.state.total_tokens = 5_000_000
+        assert done.annealed_outer_step() == (1.0, 0.0)
+        got = decay_of(done, sites)
+        assert abs(got - full / 7.0) < 1e-4, (sites, got, full / 7.0)
+
+    # And the model moves by exactly the average: no momentum left in the step.
+    plain = _seeded_strategy(outer_anneal_tokens=1, server_learning_rate=0.7,
+                             server_momentum=0.9, momentum_warmup_rounds=0)
+    plain.state.total_tokens = 10
+    for index in (1, 2):
+        before = plain.state.open_global().get("norm.scale", torch.float32).clone()
+        merged, _ = plain.aggregate_fit(
+            index, [_site(plain, "lumi", 0.1, 1000), _site(plain, "snellius", 0.3, 1000)], [])
+        moved = plain.state.open_global().get("norm.scale", torch.float32) - before
+        assert torch.allclose(moved, torch.full_like(moved, 0.2), atol=1e-5), moved[0]
+
+
+@check("a site following by int8 deltas holds the same weights as one that downloads the model")
+def _():
+    """Sites with different histories trained from different weights.
+
+    Each round's change went out as an int8 delta taken against bf16(w_t), which a
+    site that is following by delta does not hold. What the quantization step
+    rounded away was never sent again, and the outer weight decay, a tiny uniform
+    shrink, was rounded away every round: after a day a long-running site had
+    weights 0.47% larger than the server's and scored the model 0.005-0.009 better
+    than a site that had just downloaded it. The delta is now taken against the
+    wire file itself and the next wire file is what a site reconstructs, so both
+    kinds of site agree bit for bit, and the distance to the server's float32 model
+    stays bounded instead of growing with the rounds.
+    """
+    from pww.central.strategy import FedMom
+    from pww.tensorio import TensorFile, apply_delta_file
+
+    torch.manual_seed(3)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "blobs").mkdir()
+        state = GlobalState(root / "state", wire_dtype=torch.bfloat16, global_delta_wire=True)
+        model = {"w": torch.randn(64, 64), "norm": torch.ones(8)}
+        write_state_dict(root / "init.pww", model)
+        state.initialise_from_file(root / "init.pww")
+        strategy = FedMom(state=state, blob_root=root / "blobs", blob_url="http://vm:1",
+                          run_id="t", keep_rounds=0, server_learning_rate=1.0,
+                          server_momentum=0.0, outer_weight_decay=0.1,
+                          outer_anneal_tokens=1)             # decay on every round
+        site = root / "site.pww"
+        shutil.copyfile(state.global_wire_path, site)         # joined at round 0
+
+        def gap():
+            num = den = 0.0
+            with TensorFile(state.global_wire_path) as wire, state.open_global() as glob:
+                for key in glob.keys:
+                    w = glob.get(key, torch.float32)
+                    num += float((wire.get(key, torch.float32) - w).pow(2).sum())
+                    den += float(w.pow(2).sum())
+            return (num / den) ** 0.5
+
+        gaps = []
+        for index in range(1, 61):
+            name = proto.delta_blob("t", state.round, "lumi")
+            write_state_dict(root / "blobs" / name,
+                             {k: torch.randn_like(v) * 0.01 for k, v in model.items()},
+                             meta={"base_round": state.round})
+            res = _fit_res({proto.CLUSTER: "lumi", proto.DELTA_BLOB: name,
+                            proto.BASE_ROUND: state.round, proto.STEPS: 200,
+                            "lr": 4.5e-4}, 1000)
+            merged, _ = strategy.aggregate_fit(index, [(None, res)], [])
+            assert merged is True
+            apply_delta_file(site, state.global_delta_path, root / "next.pww",
+                             dtype=torch.bfloat16)
+            os.replace(root / "next.pww", site)
+            with TensorFile(site) as mine, TensorFile(state.global_wire_path) as fresh:
+                for key in fresh.keys:
+                    assert torch.equal(mine.get(key), fresh.get(key)), \
+                        f"round {index}: a delta-following site differs from a fresh download ({key})"
+            gaps.append(gap())
+        # Bounded: no worse late than early (it grew linearly before, 3x over this span).
+        assert max(gaps[40:]) < 1.5 * max(gaps[:20]), (max(gaps[:20]), max(gaps[40:]))
+
+
 @check("a steady fall of the weight norm, or a rising held-out loss, is reported")
 def _():
     """What nobody was told for eleven hours on run v2-28b-b.
@@ -2477,6 +2605,39 @@ def _():
     assert calls == [1, 2], calls
 
 
+@check("a download of a blob that appears a moment later is retried, not fatal")
+def _():
+    """A site exited on a 404 for the global model of a round it had just been given.
+
+    The blob store had been restarted and held the model seconds later. A 4xx is
+    normally final (a bad name or token does not improve), but a missing blob on a
+    download gets the ordinary retries; an upload's 4xx stays final.
+    """
+    from pww.central.blobstore import BlobStore, make_server
+    from pww.delta import BlobClient, BlobTransportError
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "blobs").mkdir()
+        httpd = make_server(BlobStore(root / "blobs"), host="127.0.0.1", port=0)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            payload = b"model" * 1000
+            threading.Timer(1.5, lambda: (root / "blobs" / "g.pww").write_bytes(payload)).start()
+            client = BlobClient(url, retries=6, timeout=10, streams=1)
+            assert client.get("g.pww", root / "g.pww") == len(payload)
+            assert (root / "g.pww").read_bytes() == payload
+            try:
+                BlobClient(url, retries=2, timeout=10, streams=1).get("never.pww", root / "n.pww")
+                raise AssertionError("a blob that never appears was reported as fetched")
+            except BlobTransportError as exc:
+                assert "404" in str(exc), exc
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 @check("replicas sharing a cache directory download a blob once")
 def _():
     """Six replicas of one site rejoined together and each pulled the same model.
@@ -2534,6 +2695,62 @@ def _():
                 os.environ["PWW_BLOB_CACHE"] = saved
             httpd.shutdown()
             httpd.server_close()
+
+
+@check("an idle site's leader keeps waking its other ranks")
+def _():
+    """A replica parked for two hours exited by itself.
+
+    Its other ranks wait for the leader in a broadcast that gives up after two
+    hours ("Timed out waiting 7200000ms for recv operation"). A leader that is only
+    told to wait never broadcast, so a healthy site with no work died. The round
+    loop now calls the client's keepalive while it waits; a client without one (a
+    single-process site) is left alone, and a round resets the clock.
+    """
+    from pww import http_round_client as module
+
+    replies = ([{"action": "wait"}] * 3
+               + [{"action": "fit", "round": 4, "config": {}}]
+               + [{"action": "wait"}] * 2 + [{"action": "stop"}])
+    reports = []
+
+    class Session:
+        def __init__(self, *args, **kwargs):
+            self.replies = list(replies)
+
+        def join(self, ranks): pass
+        def start_heartbeat(self, ranks): pass
+        def poll(self): return self.replies.pop(0)
+        def report(self, server_round, kind, payload): reports.append((server_round, kind))
+
+    class Client:
+        def __init__(self):
+            self.beats = 0
+
+        def keepalive(self):
+            self.beats += 1
+
+        def fit(self, config):
+            return 1, {}
+
+    saved = (module.HttpRoundClient, module.IDLE_KEEPALIVE_S)
+    module.HttpRoundClient = Session
+    try:
+        module.IDLE_KEEPALIVE_S = 0.0
+        client = Client()
+        module.run_http_client(client, url="http://x", cluster_id="a", ranks=8)
+        assert client.beats == 5 and reports == [(4, "fit")], (client.beats, reports)
+
+        module.IDLE_KEEPALIVE_S = 3600.0                 # not idle long enough: no beat
+        client = Client()
+        module.run_http_client(client, url="http://x", cluster_id="a", ranks=8)
+        assert client.beats == 0
+
+        module.IDLE_KEEPALIVE_S = 0.0                    # no keepalive on the client
+        module.run_http_client(type("Bare", (), {"fit": lambda self, c: (1, {})})(),
+                               url="http://x", cluster_id="a", ranks=1)
+    finally:
+        module.HttpRoundClient, module.IDLE_KEEPALIVE_S = saved
 
 
 @check("a round reopened after a restart keeps the sites it was opened for")

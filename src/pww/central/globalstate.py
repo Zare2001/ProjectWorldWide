@@ -521,6 +521,10 @@ class GlobalState:
                             if write_gdelta else None
                         )
                         previous = TensorFile(self.momentum_path) if has_momentum else None
+                        # The model the sites hold now; see the closed loop below.
+                        held = (TensorFile(self.global_wire_path)
+                                if write_wire and write_gdelta
+                                and self.global_wire_path.is_file() else None)
                         try:
                             for key in current.keys:
                                 w_t = current.get(key, torch.float32)
@@ -595,12 +599,37 @@ class GlobalState:
                                     )
 
                                 out_global.add(key, w_next.to(self.storage_dtype))
-                                if out_wire is not None:
-                                    out_wire.add(key, w_next.to(self.wire_dtype))
-                                if out_gdelta is not None:
-                                    # Delta against what clients hold (wire-precision w_t if bf16)
-                                    base_wire = w_t.to(self.wire_dtype).to(torch.float32) if write_wire else w_t
-                                    out_gdelta.add_quantized_int8(key, w_next - base_wire)
+                                if out_gdelta is not None and out_wire is not None \
+                                        and held is not None:
+                                    # Closed loop. `held` is the model every site has:
+                                    # the wire file, which a new site downloads whole
+                                    # and a running site reaches by applying deltas.
+                                    # The delta is taken against THAT, and the next
+                                    # wire file is what a site computes from it, bit
+                                    # for bit (tensorio.apply_delta_file). The delta
+                                    # used to be taken against bf16(w_t), which a
+                                    # running site does not hold: whatever the int8
+                                    # step rounded away was never sent again. Chiefly
+                                    # that was the outer weight decay, a tiny uniform
+                                    # shrink, so sites following by delta kept larger
+                                    # weights than the server (+0.47% of the norm
+                                    # after a day), scored the model 0.005-0.009
+                                    # better than a site that had just downloaded it,
+                                    # and no two sites with different histories
+                                    # trained from the same weights. Here what one
+                                    # delta leaves out is part of the next one.
+                                    base = held.get(key, torch.float32)
+                                    sent = out_gdelta.add_quantized_int8(key, w_next - base)
+                                    out_wire.add(key, base.add_(sent).to(self.wire_dtype))
+                                else:
+                                    if out_wire is not None:
+                                        out_wire.add(key, w_next.to(self.wire_dtype))
+                                    if out_gdelta is not None:
+                                        # No wire file to close the loop on: against
+                                        # the wire-precision w_t, as before.
+                                        base_wire = (w_t.to(self.wire_dtype).to(torch.float32)
+                                                     if write_wire else w_t)
+                                        out_gdelta.add_quantized_int8(key, w_next - base_wire)
                                 out_momentum.add(key, v_next.to(self.storage_dtype))
                                 peak_bytes = max(peak_bytes, w_t.numel() * 4 * 4)
                             if out_wire is not None:
@@ -616,6 +645,8 @@ class GlobalState:
                         finally:
                             if previous is not None:
                                 previous.close()
+                            if held is not None:
+                                held.close()
                     fresh = cur_items
                     break
                 except _BadContributorsError:
