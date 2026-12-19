@@ -105,6 +105,10 @@ class CommitPolicy:
     ALL = (CHECKPOINT, CONSUMPTION)
 
 
+DRAIN_RETRY_CAP_S = 30.0
+"""Longest sleep between two asks while the pool is drained."""
+
+
 @dataclass
 class Span:
     """A lease as the client sees it.
@@ -121,6 +125,7 @@ class Span:
     ttl: float
     deadline: float
     consumed: int = 0            # positions handed to the dataloader
+    committing: int = 0          # a commit through this position is on the wire
     committed: int = 0           # positions the coordinator has been told about
     valid: bool = True
 
@@ -463,6 +468,9 @@ class LeaseSession:
 
         self._lock = threading.RLock()
         self._stop = threading.Event()
+        # Set when the consumed watermark moves, so the coordinator hears of it at once
+        # and not at the next periodic beat. See `note_consumed`.
+        self._beat_now = threading.Event()
         self._thread: threading.Thread | None = None
         self._prefetch: Acquisition | None = None
         self._prefetch_thread: threading.Thread | None = None
@@ -522,8 +530,10 @@ class LeaseSession:
             # and beating slower than its clamp is how a healthy cluster loses a
             # lease it is actively working on.
             interval = max(1.0, min(self.server_ttl, self.ttl)) / HEARTBEAT_DIVISOR
-            if self._stop.wait(interval):
+            self._beat_now.wait(interval)
+            if self._stop.is_set():
                 return
+            self._beat_now.clear()
             try:
                 self.heartbeat_once()
             except DarlError as exc:
@@ -555,6 +565,15 @@ class LeaseSession:
                 if span is None:
                     continue
                 if not info.get("valid", False):
+                    if max(span.committing, span.committed) >= span.end:
+                        # Not reclaimed: closed by this session's own commit, which
+                        # is on the wire or has just returned. A heartbeat that
+                        # crossed it is told "unknown", because a fully committed
+                        # lease no longer exists at the coordinator. This used to
+                        # mark the span lost and warn that its work must not be
+                        # counted, at the end of a round whose blocks had all been
+                        # committed.
+                        continue
                     span.valid = False
                     lost = max(0, span.end - span.committed)
                     self.blocks_lost += lost
@@ -684,7 +703,14 @@ class LeaseSession:
 
             if deadline is not None and time.monotonic() > deadline:
                 return result
-            delay = max(1.0, result.retry_after)
+            # Capped. The coordinator's hint is a fraction of the shortest lease
+            # (minutes at long phases), which is right for "someone is still
+            # training" and wrong for the tail of a pass: there the holder reports
+            # within seconds, the blocks turn into "waiting for the merge", and a
+            # site asleep for 225 s neither closes its own round nor sees the next
+            # pass open -- it woke into the new pass, trained a full round for a
+            # server round that had been closed for minutes, and had it refused.
+            delay = max(1.0, min(result.retry_after, DRAIN_RETRY_CAP_S))
             get_logger().info("darl: pool drained (%s), retrying in %.0fs",
                               result.reason, delay)
             # A fresh id per attempt: this is a new request, not a retransmission.
@@ -764,11 +790,25 @@ class LeaseSession:
     # --- progress and commits ---------------------------------------------
 
     def note_consumed(self, lease_id: str, through: int) -> None:
-        """Move the local consumed watermark. Bounds what a thief may take."""
+        """Move the local consumed watermark. Bounds what a thief may take.
+
+        The coordinator only steals beyond the watermark it was last TOLD, and it
+        was told at the periodic heartbeat. A phase handed to the loader between
+        two beats was therefore still stealable for up to an interval: at the end
+        of a pass, with every site short of blocks, the tail of a lease was given
+        to another site 88 s after its holder had started training it ("steal cut
+        below the consumed watermark"), and two blocks were trained twice. The
+        heartbeat thread is now woken as soon as the watermark moves.
+        """
+        moved = False
         with self._lock:
             span = self.spans.get(lease_id)
             if span is not None:
-                span.consumed = max(span.consumed, min(through, span.end))
+                target = max(span.consumed, min(through, span.end))
+                moved = target != span.consumed
+                span.consumed = target
+        if moved:
+            self._beat_now.set()
 
     def commit(self, lease_id: str, through: int | None = None) -> int:
         """Tell the coordinator a prefix of this span is durably processed.
@@ -786,10 +826,12 @@ class LeaseSession:
             through = span.consumed if through is None else min(through, span.end)
             if through <= span.committed or not span.valid:
                 return 0
+            span.committing = through
         try:
             reply = self.client.commit(lease_id, through)
         except LeaseGone as exc:
             with self._lock:
+                span.committing = 0
                 span.valid = False
                 self.blocks_lost += max(0, span.end - span.committed)
             get_logger().error("darl: commit of %s refused -- %s", lease_id, exc)
@@ -881,6 +923,7 @@ class LeaseSession:
 
     def close(self, release: bool = True) -> None:
         self._stop.set()
+        self._beat_now.set()
         if release:
             self.release_all()
         if self._thread is not None:

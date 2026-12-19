@@ -633,7 +633,10 @@ def make_server(
     """
     _Handler.coordinator = coordinator
     _Handler.token = token
-    httpd = ThreadingHTTPServer((host, port), _Handler)
+    class _Server(ThreadingHTTPServer):
+        request_queue_size = 256      # the default of 5 drops SYNs when every site polls at once
+
+    httpd = _Server((host, port), _Handler)
     httpd.daemon_threads = True
     return httpd
 

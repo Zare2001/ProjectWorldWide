@@ -1246,6 +1246,78 @@ def _():
         idle.close(release=False)
 
 
+@check("HTTP: starting on a lease is reported at once, so its tail cannot be stolen")
+def _():
+    """REGRESSION: 'steal cut below the consumed watermark' at the end of a pass.
+
+    The coordinator steals only beyond the progress it was last told, and it was
+    told at the periodic heartbeat, a third of the TTL apart. A site that handed a
+    whole lease to its loader between two beats could still lose the tail to another
+    site for that long: two blocks were trained twice. The watermark moving now
+    wakes the heartbeat thread, so the coordinator knows within one request.
+    """
+    space = BlockSpace(num_samples=80, block_size=10)         # 8 blocks
+    with _Server(space.num_blocks, digest=space.digest(), min_ttl=600.0,
+                 first_grant_fraction=1.0) as server:
+        table = server.coordinator.table
+        holder = LeaseSession(LeaseClient(server.url, "holder", retries=1, timeout=5.0),
+                              space, blocks_per_phase=8, heartbeat=True)
+        try:
+            grant = holder.acquire(wait=False)
+            assert grant.granted and grant.blocks == 8, grant
+            lease_id = grant.spans[0].lease_id
+            assert table.leases[lease_id].progress_end < grant.spans[0].end
+            holder.note_consumed(lease_id, grant.spans[0].end)   # the loader took it all
+            deadline = time.monotonic() + 5.0                    # the periodic beat is 200 s away
+            while (table.leases[lease_id].progress_end < grant.spans[0].end
+                   and time.monotonic() < deadline):
+                time.sleep(0.05)
+            assert table.leases[lease_id].progress_end == grant.spans[0].end, \
+                "the coordinator was not told until the next periodic heartbeat"
+
+            thief = LeaseSession(LeaseClient(server.url, "thief", retries=1, timeout=5.0),
+                                 space, blocks_per_phase=4, heartbeat=False)
+            got = thief.acquire(wait=False)
+            assert not got.granted, "blocks already being trained were handed to another site"
+            thief.close(release=False)
+        finally:
+            holder.close(release=False)
+
+
+@check("HTTP: a heartbeat that crosses the closing commit does not report the lease lost")
+def _():
+    """A site warned "lease was reclaimed ... work must not be counted" at a round end.
+
+    Nothing had been reclaimed. The round's commit closed the lease, and a heartbeat
+    in flight at that moment came back saying the lease is unknown, which is what a
+    fully committed lease is. A span whose own commit covers it is left alone; one
+    that is really gone is still reported.
+    """
+    space = BlockSpace(num_samples=80, block_size=10)
+    with _Server(space.num_blocks, digest=space.digest(), min_ttl=600.0,
+                 first_grant_fraction=1.0) as server:
+        session = LeaseSession(LeaseClient(server.url, "site", retries=1, timeout=5.0),
+                               space, blocks_per_phase=4, heartbeat=False)
+        grant = session.acquire(wait=False)
+        span = grant.spans[0]
+        session.note_consumed(span.lease_id, span.end)
+        gone = {"epoch": 0, "leases": {span.lease_id: {"valid": False, "end": 0,
+                                                     "reason": "expired or unknown"}}}
+        # The commit is on the wire when the crossed heartbeat's reply is applied.
+        span.committing = span.end
+        session._apply(gone)
+        assert span.valid and session.blocks_lost == 0, (span, session.blocks_lost)
+        span.committing = 0
+        assert session.commit(span.lease_id) == 4
+
+        # A lease that is gone without any commit of ours is still a loss.
+        other = session.acquire(wait=False).spans[0]
+        session.note_consumed(other.lease_id, other.end)
+        session._apply({"epoch": 0, "leases": {other.lease_id: {"valid": False, "end": 0}}})
+        assert not other.valid and session.blocks_lost == 4
+        session.close(release=False)
+
+
 @check("a damaged snapshot is rebuilt from the previous one and both journals")
 def _():
     """An unreadable snapshot.json used to stop the coordinator at every start.
