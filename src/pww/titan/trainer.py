@@ -36,6 +36,10 @@ from typing import Any
 import torch
 
 from ..logging_utils import get_logger
+
+STALE_OPTIMIZER_ROUNDS = 5
+"""A realignment of more than this many rounds' worth of steps means the optimizer
+state on hand belongs to a different point of the run; the rejoin ramp then applies."""
 from .wandb_metrics import cluster_sum, install_metric_hooks
 
 logger = get_logger("pww.titan.trainer")
@@ -59,6 +63,10 @@ class FederatedTrainer:
         self.rounds_done = 0
         self._rejoin_steps_remaining = 0
         self._rejoin_warmup_total = 0
+        # Set by `align_to_global_step` when the step counter jumps by more than
+        # STALE_OPTIMIZER_ROUNDS rounds: the optimizer moments restored from the
+        # checkpoint are then that far from the model the round starts on.
+        self._stale_optimizer_steps = 0
         self._token_lr_mult: float | None = None
         self._token_lr_mult_end: float | None = None
         # LR (param group 0) last set by the token-WSD override. The scheduler steps
@@ -269,18 +277,30 @@ class FederatedTrainer:
         rejoin_steps = int(
             getattr(getattr(self.job_config, "flower", None), "rejoin_warmup_steps", 0) or 0
         )
+        stale = self._stale_optimizer_steps
+        self._stale_optimizer_steps = 0
         if (
             rejoin_steps > 0
             and trainer.step > 0
             and self._rejoin_steps_remaining == 0
-            and not self._has_optimizer_state()
+            and (stale or not self._has_optimizer_state())
         ):
             self._rejoin_steps_remaining = rejoin_steps
             self._rejoin_warmup_total = rejoin_steps
-            logger.info(
-                "cold optimizer state at global_step=%d; applying %d-step local rejoin LR ramp",
-                trainer.step, rejoin_steps,
-            )
+            if stale:
+                # The moments are there but describe a model from long ago: a site
+                # that resumed from a day-old checkpoint took its first steps on
+                # them at the full rate, with an update 4% larger than its peers'.
+                logger.info(
+                    "optimizer state is %d steps from the run's position at "
+                    "global_step=%d; applying %d-step local rejoin LR ramp",
+                    stale, trainer.step, rejoin_steps,
+                )
+            else:
+                logger.info(
+                    "cold optimizer state at global_step=%d; applying %d-step local "
+                    "rejoin LR ramp", trainer.step, rejoin_steps,
+                )
 
         for _ in range(self.inner_steps):
             if trainer.step >= self.job_config.training.steps:
@@ -367,6 +387,8 @@ class FederatedTrainer:
             force = (short_round or crossed) and not getattr(
                 trainer.checkpointer, "last_save_model_only", False)
             wrote = self._will_checkpoint(trainer.step, last_step or force)
+            if wrote:
+                self._drop_checkpoints_ahead(trainer.step)
             trainer.checkpointer.save(trainer.step, last_step=last_step or force)
             if force and wrote and not last_step:
                 # Upstream's last-step save returns before `_purge_stale_checkpoints`
@@ -462,6 +484,10 @@ class FederatedTrainer:
         was = self.trainer.step
         if target == was:
             return was
+
+        jump = abs(target - was)
+        if was > 0 and jump > STALE_OPTIMIZER_ROUNDS * max(1, int(self.inner_steps)):
+            self._stale_optimizer_steps = jump
 
         self.trainer.step = target
         schedulers = getattr(self.trainer, "lr_schedulers", None)
@@ -834,6 +860,29 @@ class FederatedTrainer:
         """
         policy = getattr(getattr(self.job_config, "darl", None), "commit_policy", "")
         return policy == "consumption"
+
+    def _drop_checkpoints_ahead(self, step: int) -> None:
+        """Before saving `step`: remove checkpoints numbered above it. See
+        `pww.checkpoints` for why they would otherwise evict the one being written."""
+        folder = getattr(self.trainer.checkpointer, "folder", None)
+        if not folder:
+            return
+        try:
+            import torch.distributed as dist
+
+            if dist.is_initialized() and dist.get_rank() != 0:
+                return
+            from ..checkpoints import drop_checkpoints_ahead
+
+            removed = drop_checkpoints_ahead(folder, step)
+        except Exception as exc:                                       # noqa: BLE001
+            logger.warning("could not clear checkpoints ahead of step %d: %s", step, exc)
+            return
+        if removed:
+            logger.info(
+                "removed %d checkpoint(s) numbered above step %d (%s): written before "
+                "the step counter was moved back, they would have evicted this save",
+                len(removed), step, ", ".join(removed))
 
     def _crossed_checkpoint_interval(self, step_before: int, step_after: int) -> bool:
         """Whether (step_before, step_after] contains a multiple of the checkpoint interval.

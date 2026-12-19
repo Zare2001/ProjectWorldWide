@@ -2697,6 +2697,34 @@ def _():
             httpd.server_close()
 
 
+@check("checkpoints numbered above the step being saved are cleared first")
+def _():
+    """A site realigned from step 38201 back to 34913 kept none of its new checkpoints.
+
+    The trainer framework keeps the checkpoints with the highest step numbers. After
+    the counter moves back, each new save is the lowest-numbered one and is purged
+    seconds after it is written; a relaunch would restore the optimizer state of a
+    timeline the run had left. The ones numbered above the step being saved are
+    removed just before the save. Nothing at or below it is touched, nor anything
+    that is not a checkpoint directory.
+    """
+    from pww.checkpoints import checkpoints_ahead, drop_checkpoints_ahead
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for name in ("step-34913", "step-38201", "step-49920", "step-100"):
+            (root / name).mkdir()
+            (root / name / "data.distcp").write_bytes(b"x")
+        (root / "step-notanumber").mkdir()
+        (root / "step-99999").write_text("a file, not a checkpoint")
+        assert [p.name for p in checkpoints_ahead(root, 35113)] == ["step-38201", "step-49920"]
+        assert drop_checkpoints_ahead(root, 35113) == ["step-38201", "step-49920"]
+        left = sorted(p.name for p in root.iterdir())
+        assert left == ["step-100", "step-34913", "step-99999", "step-notanumber"], left
+        assert drop_checkpoints_ahead(root, 35113) == []             # nothing left ahead
+        assert drop_checkpoints_ahead(root / "missing", 1) == []     # no directory at all
+
+
 @check("an idle site's leader keeps waking its other ranks")
 def _():
     """A replica parked for two hours exited by itself.
