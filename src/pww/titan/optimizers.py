@@ -94,8 +94,9 @@ def build_optimizers(
     settings = settings_from_optimizer_config(optimizer_config)
     logger.info(
         "inner optimizer: Muon for hidden matrices (lr %.3e), AdamW for embedding / "
-        "head / 1-D tensors (lr %.3e x group factor, betas (%g, %g)); weight decay %g",
+        "head / 1-D tensors (lr %.3e x group factor, betas (%g, %g)); weight decay %g; "
+        "muon_distributed = %s",
         settings.lr, settings.adamw_base_lr, settings.beta1, settings.beta2,
-        settings.weight_decay,
+        settings.weight_decay, settings.distributed,
     )
     return MuonOptimizersContainer(model_parts, settings)

@@ -56,6 +56,9 @@ muon_ns_steps = 5
 muon_ns_coefficients = "paper"
 muon_ns_dtype = "auto"
 muon_adjust_lr = "spectral_norm"
+# auto: each hidden matrix is orthogonalised on one rank when the backend passes the
+# start-up probe, on every rank otherwise. "all" forces the every-rank scheme.
+muon_distributed = "auto"
 # 0.0 = the AdamW groups use optimizer.lr, as in the release. That is 0.02 on the
 # embedding; sweep --optimizer.muon_adamw_lr (e.g. 4.5e-4 .. 3e-3) alongside lr.
 muon_adamw_lr = 0.0

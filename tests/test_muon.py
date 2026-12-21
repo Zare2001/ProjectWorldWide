@@ -565,30 +565,70 @@ def _():
 
 
 class World:
-    """`n` ranks whose gathers are a real rendezvous.
+    """`n` ranks whose collectives are a real rendezvous.
 
-    Every rank deposits its piece and blocks until all have; then each gets the
-    concatenation. That is `full_tensor()` as far as the optimizer can tell --
-    including the property that matters most: a rank that skips a gather the others
-    entered, or enters them in a different order, hangs everyone (here: breaks the
-    barrier after a timeout, which fails the check).
+    Every rank deposits its contribution and blocks until all have; then each gets
+    everyone's. That is a collective as far as the optimizer can tell -- including
+    the property that matters most: a rank that skips one the others entered, or
+    enters them in a different order, hangs everyone (here: breaks the barrier after
+    a timeout, which fails the check). Ranks must also agree on *which* collective
+    they are in, or the rendezvous raises.
     """
 
-    def __init__(self, n: int):
+    def __init__(self, n: int, all_to_all: bool = True, gather_exchange: bool = True,
+                 tamper=None):
         self.n = n
-        self.pieces: list[torch.Tensor | None] = [None] * n
-        self.full: torch.Tensor | None = None
-        self.gathers = 0
+        self.all_to_all, self.gather_exchange, self.tamper = all_to_all, gather_exchange, tamper
+        self.deposits: list = [None] * n
+        self.kinds: list = [None] * n
+        self.snapshot: list = []
+        self.counts: dict[str, int] = {}
         self.barrier = threading.Barrier(n, action=self._assemble, timeout=60)
 
     def _assemble(self) -> None:
-        self.full = torch.cat([p for p in self.pieces], dim=0)
-        self.gathers += 1
+        if len(set(self.kinds)) != 1:
+            raise RuntimeError(f"ranks entered different collectives: {self.kinds}")
+        self.snapshot = list(self.deposits)
+        self.counts[self.kinds[0]] = self.counts.get(self.kinds[0], 0) + 1
+
+    def exchange(self, rank: int, deposit, kind: str) -> list:
+        self.deposits[rank], self.kinds[rank] = deposit, kind
+        self.barrier.wait()
+        return self.snapshot
 
     def gather(self, rank: int, piece: torch.Tensor) -> torch.Tensor:
-        self.pieces[rank] = piece
-        self.barrier.wait()
-        return self.full
+        return torch.cat(self.exchange(rank, piece, "full_tensor"), dim=0)
+
+    @property
+    def gathers(self) -> int:
+        return self.counts.get("full_tensor", 0)
+
+
+class ThreadComm:
+    """What `muon._GroupComm` is to a process group, for a World."""
+
+    def __init__(self, world: World, rank: int):
+        self.world, self.rank, self.size = world, rank, world.n
+
+    def all_gather(self, tensor):
+        return self.world.exchange(self.rank, tensor.clone(), "all_gather")
+
+    def all_to_all(self, send, transport):
+        if transport == "all_to_all":
+            if not self.world.all_to_all:
+                raise RuntimeError("all_to_all is not implemented by this backend")
+            rows = self.world.exchange(self.rank, send.clone(), "all_to_all")
+        else:
+            if not self.world.gather_exchange:
+                raise RuntimeError("all_gather failed")
+            rows = self.world.exchange(self.rank, send.clone(), "all_gather_exchange")
+        received = [row[self.rank] for row in rows]
+        if self.world.tamper is not None:
+            received = self.world.tamper(self.world, received)
+        return received
+
+    def agree(self, ok, device):
+        return min(self.world.exchange(self.rank, bool(ok), "agree"))
 
 
 def shard_bounds(rows: int, n: int) -> list[tuple[int, int]]:
@@ -617,12 +657,16 @@ class ShardedMuon(Muon):
         start, stop, _ = self.layout[id(param)]
         return full[start:stop]
 
+    def _make_comm(self, params):
+        return ThreadComm(self.world, self.rank), ""
 
-def run_sharded(model: nn.Module, n: int, grads: list[dict[str, torch.Tensor]], cfg: MuonSettings):
+
+def run_sharded(model: nn.Module, n: int, grads: list[dict[str, torch.Tensor]],
+                cfg: MuonSettings, world: World | None = None, ns_batch: int = 1):
     """Train `model`'s parameters as `n` dim-0 shards; return the reassembled tensors
     and the per-rank optimizers."""
     full = {name: p.detach().clone() for name, p in model.named_parameters() if p.requires_grad}
-    world = World(n)
+    world = world or World(n)
     ranks = []
     for rank in range(n):
         shards, layout = {}, {}
@@ -636,7 +680,8 @@ def run_sharded(model: nn.Module, n: int, grads: list[dict[str, torch.Tensor]], 
             groups, lr=cfg.lr, weight_decay=cfg.weight_decay, momentum=cfg.momentum,
             nesterov=cfg.nesterov, betas=(cfg.beta1, cfg.beta2), eps=cfg.eps,
             ns_steps=cfg.ns_steps, ns_coefficients=cfg.ns_coefficients,
-            ns_dtype=cfg.ns_dtype, adjust_lr=cfg.adjust_lr,
+            ns_dtype=cfg.ns_dtype, adjust_lr=cfg.adjust_lr, distributed=cfg.distributed,
+            ns_batch=ns_batch,
         )
         opt.bind(world, rank, layout)
         ranks.append((shards, layout, opt))
@@ -693,7 +738,7 @@ def random_grads(model: nn.Module, steps: int, seed: int) -> list[dict[str, torc
     ]
 
 
-@check("sharded == whole, bit for bit: 2, 3 and 8 ranks, uneven and empty shards, 3 steps")
+@check("scheme all: sharded == whole, bit for bit: 2, 3 and 8 ranks, uneven and empty shards")
 def _():
     torch.set_num_threads(1)
     try:
@@ -702,8 +747,9 @@ def _():
         model = tiny(seed=20, vocab=13, dim=24, layers=2, n_heads=4, n_kv_heads=2,
                      head_dim=5, hidden=50)
         grads = random_grads(model, steps=3, seed=21)
-        for cfg in (settings(weight_decay=0.01),
-                    settings(nesterov=True, ns_coefficients="release", adamw_lr=0.004)):
+        for cfg in (settings(weight_decay=0.01, distributed="all"),
+                    settings(nesterov=True, ns_coefficients="release", adamw_lr=0.004,
+                             distributed="all")):
             whole, _ = run_whole(model, grads, cfg)
             for n in (2, 3, 8):
                 merged, opts, world = run_sharded(model, n, grads, cfg)
@@ -714,7 +760,9 @@ def _():
                 # One round trip per matrix to verify the layout, then one gather
                 # per matrix per step, entered by every rank.
                 assert world.gathers == 14 * (1 + len(grads)), world.gathers
+                assert set(world.counts) == {"full_tensor"}, world.counts
                 assert all(o.stats["muon_updates"] == 14 * len(grads) for o in opts)
+                assert all(o.stats["scheme"] == "all" for o in opts)
     finally:
         torch.set_num_threads(min(4, os.cpu_count() or 1))
 
@@ -726,7 +774,7 @@ def _():
         model = tiny(seed=22, vocab=16, dim=16, layers=1, n_heads=2, n_kv_heads=2,
                      head_dim=8, hidden=48)
         grads = random_grads(model, steps=1, seed=23)
-        cfg = settings(momentum=0.0)
+        cfg = settings(momentum=0.0, distributed="all")
         whole, _ = run_whole(model, grads, cfg)
         merged, _, _ = run_sharded(model, 4, grads, cfg)
         name = "layers.0.feed_forward.w1.weight"          # 48 x 16; a rank holds 12 x 16
@@ -767,6 +815,280 @@ def _():
     else:
         raise AssertionError("a mis-sharded update was applied")
     assert all(torch.equal(params[n].detach(), before[n]) for n in params)
+
+
+# --- the owner scheme ----------------------------------------------------------
+
+
+def uneven_model(seed: int = 20) -> TinyQwen3:
+    # 14 hidden matrices in 5 shapes; rows 24 / 20 / 50 over 8 ranks leave short and
+    # empty shards, and 14 matrices over 3 or 8 ranks leave a remainder.
+    return tiny(seed=seed, vocab=13, dim=24, layers=2, n_heads=4, n_kv_heads=2,
+                head_dim=5, hidden=50)
+
+
+def close(a: torch.Tensor, b: torch.Tensor, atol: float = 2e-6) -> bool:
+    return a.shape == b.shape and bool(torch.allclose(a, b, atol=atol, rtol=1e-5))
+
+
+def single_threaded(fn):
+    def wrapped():
+        torch.set_num_threads(1)
+        try:
+            fn()
+        finally:
+            torch.set_num_threads(min(4, os.cpu_count() or 1))
+    return wrapped
+
+
+@check("scheme owner == scheme all: 2, 3 and 8 ranks, uneven and empty shards, remainder batch")
+@single_threaded
+def _():
+    model = uneven_model()
+    grads = random_grads(model, steps=3, seed=21)
+    for cfg in (settings(weight_decay=0.01, distributed="owner"),
+                settings(nesterov=True, ns_coefficients="release", adamw_lr=0.004,
+                         distributed="auto")):
+        whole, _ = run_whole(model, grads, cfg)
+        for n in (2, 3, 8):
+            merged, opts, world = run_sharded(model, n, grads, cfg)
+            assert all(o.stats["scheme"] == "owner" and o.stats["exchange"] == "all_to_all"
+                       for o in opts), [o.stats["scheme"] for o in opts]
+            for name in whole:
+                assert close(merged[name], whole[name]), (
+                    n, name, float((merged[name] - whole[name]).abs().max()))
+            # Two exchanges a step, plus the probe. `full_tensor` only at start-up:
+            # once per matrix for the shard round trip, once more for the self-check.
+            assert world.counts["all_to_all"] == 1 + 2 * len(grads), world.counts
+            assert world.counts["full_tensor"] == 14 * 2, world.counts
+            assert all(o.stats["muon_updates"] == 14 * len(grads) for o in opts)
+            assert all(o._self_checked for o in opts)
+            # Rank j mod n owns matrix j: with 14 matrices on 8 ranks the last two
+            # ranks own one each and the plan still gives every message one length.
+            plan = next(iter(opts[0]._plans.values()))
+            assert [len(owned) for owned in plan["owned"]] == [
+                len(range(o, 14, n)) for o in range(n)]
+
+
+@check("scheme owner: fewer matrices than ranks, and a rank that owns none")
+@single_threaded
+def _():
+    model = tiny(seed=25, vocab=11, dim=12, layers=1, n_heads=2, n_kv_heads=1, head_dim=6,
+                 hidden=18)                                  # 7 hidden matrices
+    grads = random_grads(model, steps=2, seed=26)
+    cfg = settings(distributed="owner", weight_decay=0.02)
+    whole, _ = run_whole(model, grads, cfg)
+    merged, opts, _ = run_sharded(model, 8, grads, cfg)
+    plan = next(iter(opts[0]._plans.values()))
+    assert plan["owned"][7] == [] and len(plan["owned"][0]) == 1
+    for name in whole:
+        assert close(merged[name], whole[name]), name
+
+
+@check("scheme owner: skip decisions are the every-rank scheme's -- NaN in one shard, zero gradients")
+@single_threaded
+def _():
+    model = uneven_model(seed=27)
+    grads = random_grads(model, steps=4, seed=28)
+    name = "layers.1.feed_forward.w3.weight"                 # 50 x 24
+    grads[1][name][49, 3] = float("nan")                     # the last non-empty shard only
+    # All-zero on the first step, while the momentum is still zero: nothing to
+    # orthogonalise anywhere, and the owner self-check has to stay armed through it.
+    grads[0] = {key: torch.zeros_like(value) for key, value in grads[0].items()}
+    whole, whole_opt = run_whole(model, grads, settings(weight_decay=0.01))
+    for n in (3, 8):
+        results = {}
+        for scheme in ("all", "owner"):
+            merged, opts, _ = run_sharded(
+                model, n, grads, settings(weight_decay=0.01, distributed=scheme))
+            assert all(torch.isfinite(t).all() for t in merged.values())
+            results[scheme] = (merged, opts)
+            for opt in opts:
+                for key in ("skipped_nonfinite", "skipped_zero", "muon_updates"):
+                    assert opt.stats[key] == whole_opt.stats[key], (scheme, n, key, opt.stats)
+        assert whole_opt.stats["skipped_nonfinite"] == 1, whole_opt.stats
+        assert whole_opt.stats["skipped_zero"] == 14, whole_opt.stats
+        for key in whole:
+            assert torch.equal(results["all"][0][key], whole[key]), key
+            assert close(results["owner"][0][key], whole[key]), key
+
+
+@check("scheme owner: no all_to_all -> all_gather exchange; no exchange at all -> scheme all, one warning")
+@single_threaded
+def _():
+    import logging
+
+    model = uneven_model(seed=29)
+    grads = random_grads(model, steps=2, seed=30)
+    cfg = settings(distributed="auto")
+    whole, _ = run_whole(model, grads, cfg)
+
+    merged, opts, world = run_sharded(model, 3, grads, cfg, world=World(3, all_to_all=False))
+    assert all(o.stats["scheme"] == "owner" and o.stats["exchange"] == "all_gather" for o in opts)
+    assert "all_to_all" not in world.counts and world.counts["all_gather_exchange"] == 1 + 4
+    for name in whole:
+        assert close(merged[name], whole[name]), name
+
+    records: list[logging.LogRecord] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    log = logging.getLogger("pww.titan.muon")
+    handler = Capture()
+    log.addHandler(handler)
+    try:
+        merged, opts, world = run_sharded(
+            model, 3, grads, cfg, world=World(3, all_to_all=False, gather_exchange=False))
+    finally:
+        log.removeHandler(handler)
+    assert all(o.stats["scheme"] == "all" and o.stats["exchange"] == "" for o in opts)
+    for name in whole:
+        assert torch.equal(merged[name], whole[name]), name
+    warnings = [r.getMessage() for r in records
+                if r.levelno == logging.WARNING and "scheme 'all'" in r.getMessage()]
+    assert len(warnings) == 3, warnings                      # one per rank
+    assert "all_to_all" in warnings[0] and "owner scheme was not available" in warnings[0]
+
+    # The environment wins over the config, and pins the transport.
+    previous = {k: os.environ.get(k) for k in (muon_module.DISTRIBUTED_ENV, muon_module.EXCHANGE_ENV)}
+    try:
+        os.environ[muon_module.DISTRIBUTED_ENV] = "all"
+        _, opts, world = run_sharded(model, 2, grads, settings(distributed="owner"))
+        assert all(o.stats["scheme"] == "all" for o in opts) and "all_to_all" not in world.counts
+        os.environ[muon_module.DISTRIBUTED_ENV] = "owner"
+        os.environ[muon_module.EXCHANGE_ENV] = "all_gather"
+        _, opts, world = run_sharded(model, 2, grads, settings(distributed="all"))
+        assert all(o.stats["exchange"] == "all_gather" for o in opts)
+        assert "all_to_all" not in world.counts
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+@check("scheme owner: an exchange that delivers the wrong rows fails the self-check, nothing applied")
+@single_threaded
+def _():
+    model = uneven_model(seed=31)
+    grads = random_grads(model, steps=1, seed=32)
+    before = {n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad}
+
+    def misdeliver(world, received):
+        # Leave the probe and the inbound exchange alone; rotate the results.
+        if world.counts.get("all_to_all", 0) < 3:
+            return received
+        return [message.roll(7) for message in received]
+
+    for tamper, expected in ((misdeliver, "self-check"),):
+        try:
+            run_sharded(model, 3, grads, settings(distributed="owner"),
+                        world=World(3, tamper=tamper))
+        except RuntimeError as exc:
+            assert expected in str(exc) and "PWW_MUON_DISTRIBUTED=all" in str(exc), exc
+        else:
+            raise AssertionError("a corrupted exchange was applied")
+    assert all(torch.equal(p.detach(), before[n]) for n, p in model.named_parameters()
+               if p.requires_grad)
+
+    # A probe that comes back wrong never gets that far: the scheme is not chosen.
+    def garble_probe(world, received):
+        return [message + 1 for message in received]
+
+    whole, _ = run_whole(model, grads, settings())
+    merged, opts, _ = run_sharded(model, 3, grads, settings(distributed="owner"),
+                                  world=World(3, tamper=garble_probe))
+    assert all(o.stats["scheme"] == "all" for o in opts)
+    assert all(torch.equal(merged[n], whole[n]) for n in whole)
+
+
+@check("batched newton-schulz: a stack equals matrix-by-matrix; bad matrices do not leak into good ones")
+def _():
+    from pww.titan.muon import STATUS_NONFINITE, STATUS_OK, STATUS_ZERO, orthogonalize
+
+    torch.manual_seed(33)
+    for shape in ((12, 30), (30, 12), (16, 16)):
+        stack = [torch.randn(shape) for _ in range(5)]
+        together, status = orthogonalize(stack, PAPER, torch.float32)
+        assert status.tolist() == [STATUS_OK] * 5
+        for matrix, got in zip(stack, together):
+            alone = newton_schulz(matrix, PAPER, torch.float32)
+            assert torch.allclose(got, alone, atol=2e-6), float((got - alone).abs().max())
+        assert torch.allclose(newton_schulz(torch.stack(stack), PAPER), torch.stack(together))
+
+    stack = [torch.randn(8, 20) for _ in range(4)]
+    stack[1] = torch.zeros(8, 20)
+    stack[2][3, 3] = float("nan")
+    results, status = orthogonalize(stack, PAPER, torch.float32)
+    assert status.tolist() == [STATUS_OK, STATUS_ZERO, STATUS_NONFINITE, STATUS_OK]
+    for index in (0, 3):
+        assert torch.allclose(results[index], newton_schulz(stack[index], PAPER), atol=2e-6)
+    assert float(results[1].abs().max()) == 0.0
+    single, status = orthogonalize([stack[2]], PAPER, torch.float32)
+    assert status.tolist() == [STATUS_NONFINITE]
+
+
+@check("ns_batch > 1: the optimizer takes the same steps, in both schemes")
+@single_threaded
+def _():
+    model = uneven_model(seed=34)
+    grads = random_grads(model, steps=2, seed=35)
+    cfg = settings(weight_decay=0.01)
+    whole, _ = run_whole(model, grads, cfg)
+    params = {name: nn.Parameter(p.detach().clone())
+              for name, p in model.named_parameters() if p.requires_grad}
+    batched = build_muon(list(params.items()), cfg)
+    batched.ns_batch = 4
+    for step_grads in grads:
+        for name, param in params.items():
+            param.grad = step_grads[name].clone()
+        batched.step()
+    assert all(close(params[name].detach(), whole[name]) for name in whole)
+    for scheme in ("all", "owner"):
+        merged, _, _ = run_sharded(
+            model, 3, grads, settings(weight_decay=0.01, distributed=scheme), ns_batch=4)
+        assert all(close(merged[name], whole[name]) for name in whole), scheme
+
+
+@check("step timing is split into prepare / gather / newton-schulz / exchange / apply / adamw")
+@single_threaded
+def _():
+    import logging
+
+    model = uneven_model(seed=36)
+    grads = random_grads(model, steps=4, seed=37)
+    records: list[str] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    log = logging.getLogger("pww.titan.muon")
+    handler, level = Capture(), log.level
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    try:
+        _, opts, _ = run_sharded(model, 2, grads, settings(distributed="owner"))
+        _, whole_opt = run_whole(model, grads, settings())
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(level)
+    keys = {"prepare", "gather", "newton_schulz", "exchange", "apply", "adamw"}
+    for opt in opts + [whole_opt]:
+        timing = opt.stats["timing"]
+        assert set(timing) == keys and all(v >= 0.0 for v in timing.values()), timing
+        assert sum(timing.values()) <= opt.stats["last_step_seconds"] + 1e-3
+    assert opts[0].stats["timing"]["exchange"] > 0.0 and whole_opt.stats["timing"]["exchange"] == 0.0
+    timed = [r for r in records if "optimizer step" in r and "scheme owner" in r]
+    assert len(timed) == 3 * 2, timed                         # first three steps, two ranks
+    assert "newton-schulz" in timed[0] and "exchange" in timed[0] and "gather" in timed[0]
+    assert sum("distributed scheme 'owner' over 2 ranks (exchange: all_to_all)" in r
+               for r in records) == 2
+    assert sum("owner scheme self-check passed on 14 matrices" in r for r in records) == 2
+    assert any("distributed scheme 'all'" in r and "not sharded" in r for r in records)
 
 
 # --- sharding: real DTensors over gloo ----------------------------------------
@@ -838,6 +1160,8 @@ def dtensor_worker(rank: int, world: int, port: int, scratch: str) -> int:
         got = param.full_tensor()
         assert torch.equal(got, whole[name]), (name, float((got - whole[name]).abs().max()))
     assert opt.stats["muon_updates"] == 7 * 3 and opt.stats["skipped_nonfinite"] == 0
+    # `auto` on more than one rank is the owner scheme, and gloo has an all-to-all.
+    assert (opt.stats["scheme"], opt.stats["exchange"]) == ("owner", "all_to_all"), opt.stats
 
     # A fresh model and optimizer resumed from that checkpoint must take the same
     # third step. Loading goes through the zero-gradient step DCP uses to create
@@ -863,6 +1187,128 @@ def dtensor_worker(rank: int, world: int, port: int, scratch: str) -> int:
     return 0
 
 
+def scheme_worker(rank: int, world: int, port: int, scratch: str) -> int:
+    """One rank of a gloo job comparing the distributed schemes on real DTensors:
+    `all`, `owner` over all-to-all, `owner` over all-gather, and the fallbacks."""
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Shard, distribute_tensor
+
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world
+    )
+    mesh = init_device_mesh("cpu", (world,))
+    reference = uneven_model(seed=90)
+    grads = random_grads(reference, steps=4, seed=91)
+    grads[0] = {key: torch.zeros_like(value) for key, value in grads[0].items()}
+    grads[2]["layers.1.feed_forward.w3.weight"][49, 3] = float("nan")
+    cfg = settings(weight_decay=0.01, nesterov=True)
+    whole, whole_opt = run_whole(reference, grads, cfg)
+    assert whole_opt.stats["skipped_nonfinite"] == 1 and whole_opt.stats["skipped_zero"] == 14
+
+    def run(distributed: str, exchange: str = "", ns_batch: int = 1):
+        model = copy.deepcopy(reference)
+        for module in model.modules():
+            for key, param in list(module._parameters.items()):
+                if param is None or not param.requires_grad:
+                    continue
+                module._parameters[key] = nn.Parameter(
+                    distribute_tensor(param.detach().clone(), mesh, [Shard(0)])
+                )
+        model.output.weight = model.tok_embeddings.weight
+        named_params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+        opt = build_muon(named_params, settings(
+            weight_decay=0.01, nesterov=True, distributed=distributed))
+        opt.ns_batch = ns_batch
+        os.environ.pop(muon_module.EXCHANGE_ENV, None)
+        if exchange:
+            os.environ[muon_module.EXCHANGE_ENV] = exchange
+        for step_grads in grads:
+            for name, param in named_params:
+                param.grad = distribute_tensor(step_grads[name].clone(), mesh, [Shard(0)])
+            opt.step()
+        os.environ.pop(muon_module.EXCHANGE_ENV, None)
+        return {name: param.full_tensor() for name, param in named_params}, opt
+
+    def same_skips(opt) -> None:
+        for key in ("skipped_nonfinite", "skipped_zero", "muon_updates"):
+            assert opt.stats[key] == whole_opt.stats[key], (key, opt.stats, whole_opt.stats)
+
+    every, opt = run("all")
+    assert opt.stats["scheme"] == "all"
+    same_skips(opt)
+    for name in whole:
+        assert torch.equal(every[name], whole[name]), ("all", name)
+
+    for exchange, batch in (("", 1), ("all_gather", 1), ("all_to_all", 3)):
+        owner, opt = run("owner", exchange, batch)
+        assert opt.stats["scheme"] == "owner", opt.stats
+        assert opt.stats["exchange"] == (exchange or "all_to_all"), opt.stats
+        assert opt._self_checked
+        same_skips(opt)
+        for name in whole:
+            assert close(owner[name], whole[name]), (
+                exchange, name, float((owner[name] - whole[name]).abs().max()))
+            assert bool(torch.isfinite(owner[name]).all())
+
+    # A backend without all-to-all: the probe raises on every rank, the ranks agree,
+    # and the all-gather exchange carries the owner scheme instead.
+    genuine = dist.all_to_all
+
+    def unsupported(*args, **kwargs):
+        raise RuntimeError("ProcessGroup does not support alltoall")
+
+    dist.all_to_all = unsupported
+    try:
+        owner, opt = run("auto")
+        assert (opt.stats["scheme"], opt.stats["exchange"]) == ("owner", "all_gather"), opt.stats
+        for name in whole:
+            assert close(owner[name], whole[name]), ("no all_to_all", name)
+
+        # Neither exchange usable: the every-rank scheme, bit for bit.
+        genuine_exchange = muon_module._GroupComm.all_to_all
+
+        def broken(self, send, transport):
+            raise RuntimeError(f"{transport} failed")
+
+        muon_module._GroupComm.all_to_all = broken
+        try:
+            fallback, opt = run("owner")
+        finally:
+            muon_module._GroupComm.all_to_all = genuine_exchange
+        assert (opt.stats["scheme"], opt.stats["exchange"]) == ("all", ""), opt.stats
+        for name in whole:
+            assert torch.equal(fallback[name], whole[name]), ("fallback", name)
+    finally:
+        dist.all_to_all = genuine
+
+    # An exchange that returns the wrong rank's rows must stop the first update.
+    genuine_exchange = muon_module._GroupComm.all_to_all
+    calls = {"n": 0}
+
+    def misdeliver(self, send, transport):
+        received = genuine_exchange(self, send, transport)
+        calls["n"] += 1
+        return received if calls["n"] < 5 else [message.roll(5) for message in received]
+
+    muon_module._GroupComm.all_to_all = misdeliver
+    try:
+        run("owner")
+    except RuntimeError as exc:
+        assert "self-check" in str(exc), exc
+    else:
+        raise AssertionError("a corrupted exchange was applied")
+    finally:
+        muon_module._GroupComm.all_to_all = genuine_exchange
+
+    dist.destroy_process_group()
+    return 0
+
+
+WORKERS = {"checkpoint": dtensor_worker, "schemes": scheme_worker}
+
+
 def free_port() -> int:
     import socket
 
@@ -871,7 +1317,7 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
-def run_gloo(world: int) -> None:
+def run_gloo(world: int, worker: str = "checkpoint") -> None:
     try:
         import torch.distributed.tensor  # noqa: F401
     except Exception as exc:  # noqa: BLE001
@@ -882,7 +1328,7 @@ def run_gloo(world: int) -> None:
         procs = [
             subprocess.Popen(
                 [sys.executable, str(Path(__file__).resolve()), DTENSOR_WORKER,
-                 str(rank), str(world), str(port), scratch],
+                 str(rank), str(world), str(port), scratch, worker],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             )
             for rank in range(world)
@@ -908,6 +1354,21 @@ def _():
 @check("real DTensors, 3 gloo ranks (uneven rows): sharded == whole; DCP checkpoint resumes exactly")
 def _():
     run_gloo(3)
+
+
+@check("real DTensors, 2 gloo ranks: owner (all_to_all, all_gather, batched) == all; fallbacks; self-check")
+def _():
+    run_gloo(2, "schemes")
+
+
+@check("real DTensors, 3 gloo ranks (uneven rows, remainder): owner == all; fallbacks; self-check")
+def _():
+    run_gloo(3, "schemes")
+
+
+@check("real DTensors, 8 gloo ranks (empty shards, a rank owning one matrix): owner == all; fallbacks")
+def _():
+    run_gloo(8, "schemes")
 
 
 # --- state --------------------------------------------------------------------
@@ -1086,7 +1547,7 @@ def _():
         grads = random_grads(model, steps=2, seed=54)
         name = "layers.0.feed_forward.w3.weight"            # 32 x 16
         grads[1][name][30, 2] = float("nan")                # the last rank's rows only
-        merged, opts, _ = run_sharded(model, 4, grads, settings())
+        merged, opts, _ = run_sharded(model, 4, grads, settings(distributed="all"))
         whole, whole_opt = run_whole(model, grads, settings())
         assert all(torch.isfinite(t).all() for t in merged.values())
         assert all(o.stats["skipped_nonfinite"] == 1 for o in opts), [o.stats for o in opts]
@@ -1409,6 +1870,7 @@ def _():
 
 if __name__ == "__main__":
     if IS_WORKER:
-        sys.exit(dtensor_worker(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]))
+        sys.exit(WORKERS[sys.argv[6]](
+            int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]))
     print(f"\n{len(PASSED)} passed, {len(FAILED)} failed, {len(SKIPPED)} skipped")
     sys.exit(1 if FAILED else 0)

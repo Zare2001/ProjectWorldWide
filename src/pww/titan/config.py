@@ -241,6 +241,13 @@ class Optimizer:
     """Per-matrix LR factor. 'spectral_norm': sqrt(fan_out / fan_in), the release's
     setting; 'rms_norm': 0.2 * sqrt(max(fan_out, fan_in)); 'none': 1."""
 
+    muon_distributed: str = "auto"
+    """Where a sharded hidden matrix is orthogonalised. 'all': on every rank (the
+    reference scheme). 'owner': on one rank, rows exchanged before and after -- an
+    eighth of the arithmetic per rank on eight ranks. 'auto': owner when the model is
+    sharded over more than one rank and the backend passes the start-up probe, else
+    all. $PWW_MUON_DISTRIBUTED overrides it; see muon.py."""
+
     muon_adamw_lr: float = 0.0
     """Absolute base LR of the AdamW groups. 0 (default) uses optimizer.lr, which is
     what the release does -- and at Muon's 0.02-0.09 that is a very large AdamW rate

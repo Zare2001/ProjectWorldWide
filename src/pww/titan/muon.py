@@ -59,14 +59,27 @@ skip an all-zero one) is taken on the gathered matrix, which is identical on all
 ranks, never on a local shard -- a rank that skipped a gather the others entered
 would deadlock the job.
 
-The cost is that the orthogonalisation is repeated on every rank. The release avoids
-that with an all-to-all: matrices are processed in batches of world_size, rank r
-receives all shards of matrix r, orthogonalises that one, and a second all-to-all
-sends the rows back (Dion's distributed Muon, Ahn et al. 2025). That is world_size
-times less arithmetic for the same bytes moved, but it needs `dist.all_to_all`
-(NCCL/MPI only), assumes rows divisible by world_size, and cannot be exercised
-without GPUs, so it is not what runs here. scripts/bench/muon_smoke.py measures what
-the simple scheme costs per step.
+That is the `all` scheme: the reference, and the fallback. Its cost is that the
+orthogonalisation is repeated on every rank -- measured on LUMI at 0.6B: 0.43 s of a
+2.0 s step, eight GPUs each doing the same 196 chains of matmuls.
+
+The `owner` scheme (`muon_distributed = auto | owner`) does each one once. Matrices
+are ordered by shape and matrix j belongs to rank j mod ranks. One exchange carries
+every rank's rows of every matrix to that matrix's owner, each rank orthogonalises
+the matrices it owns, and a second exchange carries every rank's rows of every
+result back, each with a status element saying whether the owner found the matrix
+usable. Two collectives a step instead of one per matrix; an eighth of the
+arithmetic per rank on eight ranks; and with an all-to-all transport each rank
+receives one copy of its share of the data rather than every matrix whole. This is
+the release's scheme (Dion's distributed Muon, Ahn et al. 2025) with two
+differences: the whole step is two exchanges rather than two per batch of
+world_size matrices, and nothing assumes rows divisible by the rank count -- the
+row layout is asked of the ranks at start-up, not derived.
+
+What keeps it honest: the transport is probed at start-up with a known pattern and
+the ranks agree on the outcome before any of them uses it (falling back to an
+all-gather transport, then to `all`); and on the first update every matrix is also
+computed by the `all` scheme and compared, on every rank, before anything is applied.
 
 Gradient clipping
 -----------------
@@ -114,6 +127,27 @@ NS_DTYPE_ENV = "PWW_MUON_NS_DTYPE"
 
 _TINY = float(torch.finfo(torch.float32).tiny)
 
+DISTRIBUTED_MODES = ("auto", "owner", "all")
+SCHEME_OWNER, SCHEME_ALL = "owner", "all"
+DISTRIBUTED_ENV = "PWW_MUON_DISTRIBUTED"
+"""Overrides `muon_distributed`: auto, owner or all."""
+
+EXCHANGE_ALL_TO_ALL, EXCHANGE_ALL_GATHER = "all_to_all", "all_gather"
+EXCHANGES = (EXCHANGE_ALL_TO_ALL, EXCHANGE_ALL_GATHER)
+EXCHANGE_ENV = "PWW_MUON_EXCHANGE"
+"""Pins the owner scheme's transport instead of probing: all_to_all or all_gather."""
+
+NS_BATCH_ENV = "PWW_MUON_NS_BATCH"
+"""Same-shape matrices per batched Newton-Schulz. 1 (default) is one 2-D chain each."""
+
+STATUS_OK, STATUS_ZERO, STATUS_NONFINITE = 0, 1, 2
+
+SELF_CHECK_TOLERANCE = 0.5
+"""Largest relative difference, on one rank's rows of one update, accepted between
+the owner scheme and the every-rank scheme at start-up. Two bfloat16 Newton-Schulz
+runs of the same matrix differ by percents, not by this; rows of the wrong matrix
+differ by about 1.4."""
+
 MUON, ADAMW = "muon", "adamw"
 GROUP_MUON, GROUP_EMBED, GROUP_1D = "muon", "adamw_embed", "adamw_1d"
 
@@ -142,6 +176,7 @@ class MuonSettings:
     ns_coefficients: str = "paper"
     ns_dtype: str = "auto"
     adjust_lr: str = "spectral_norm"
+    distributed: str = "auto"
     adamw_lr: float = 0.0
     embedding_lr_factor: float = 1.0
     scalar_lr_factor: float = 1.0
@@ -169,6 +204,10 @@ class MuonSettings:
         if self.eps <= 0.0:
             raise ValueError(f"optimizer.eps must be > 0, got {self.eps!r}")
         ns_schedule(self.ns_coefficients, self.ns_steps)
+        if self.distributed not in DISTRIBUTED_MODES:
+            raise ValueError(
+                f"muon_distributed must be one of {DISTRIBUTED_MODES}, got {self.distributed!r}"
+            )
         if self.ns_dtype not in ("auto", "bfloat16", "float32"):
             raise ValueError(
                 f"muon_ns_dtype must be auto, bfloat16 or float32, got {self.ns_dtype!r}"
@@ -201,6 +240,7 @@ def settings_from_optimizer_config(config: Any) -> MuonSettings:
         ns_coefficients=str(getattr(config, "muon_ns_coefficients", "paper")),
         ns_dtype=str(getattr(config, "muon_ns_dtype", "auto")),
         adjust_lr=str(getattr(config, "muon_adjust_lr", "spectral_norm")),
+        distributed=str(getattr(config, "muon_distributed", "auto")),
         adamw_lr=float(getattr(config, "muon_adamw_lr", 0.0)),
         embedding_lr_factor=float(getattr(config, "muon_embedding_lr_factor", 1.0)),
         scalar_lr_factor=float(getattr(config, "muon_scalar_lr_factor", 1.0)),
@@ -246,16 +286,31 @@ def resolve_ns_dtype(setting: str, device: torch.device) -> torch.dtype:
     raise ValueError(f"Newton-Schulz dtype must be auto, bfloat16 or float32, got {choice!r}")
 
 
+def _frobenius(matrices: torch.Tensor) -> torch.Tensor:
+    """Frobenius norm of each matrix of a (..., rows, cols) stack, accumulated in
+    float32 whatever the input dtype: a bfloat16 reduction over millions of elements
+    is the one step of Newton-Schulz that is not robust to precision."""
+    if matrices.dtype == torch.float32:
+        return torch.linalg.vector_norm(matrices, dim=(-2, -1))
+    try:
+        return torch.linalg.vector_norm(matrices, dim=(-2, -1), dtype=torch.float32)
+    except (RuntimeError, TypeError):
+        return torch.linalg.vector_norm(matrices.to(torch.float32), dim=(-2, -1))
+
+
 def newton_schulz(
     matrix: torch.Tensor,
     schedule: tuple[tuple[float, float, float], ...],
     dtype: torch.dtype = torch.float32,
+    norm: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Approximate the orthogonal polar factor U V^T of `matrix` = U S V^T.
 
     X <- a X + b (X X^T) X + c (X X^T)^2 X, after scaling X to Frobenius norm 1 so
     its spectral norm is at most 1. A tall matrix is transposed first so the Gram
-    matrix X X^T is the small side.
+    matrix X X^T is the small side. `matrix` may be a stack (batch, rows, cols) of
+    matrices of one shape, orthogonalised independently by batched matmul; `norm`
+    is their Frobenius norms if the caller already has them.
 
     The singular values of the result are not exactly 1: with the paper's quintic
     they land in roughly [0.68, 1.13] (the slope at zero is maximised at the cost
@@ -263,20 +318,22 @@ def newton_schulz(
     the Frobenius norm are not lifted all the way in five steps, and null
     directions stay null, so a rank-deficient input gives a partial isometry.
 
-    The norm is taken in float32 whatever `dtype` is: a bfloat16 reduction over
-    millions of elements is the one step of this that is not robust to precision.
-    A zero or non-finite input is the caller's to reject (see `Muon._step_muon`);
-    here it returns zeros or NaN respectively.
+    No additive epsilon on the norm (the references add 1e-7): it would make the
+    result depend on the scale of a small input. A zero or non-finite matrix is the
+    caller's to reject (see `orthogonalize`); here it returns zeros or NaN.
     """
-    if matrix.ndim != 2:
-        raise ValueError(f"newton_schulz takes a matrix, got shape {tuple(matrix.shape)}")
-    wide = matrix.to(torch.float32)
-    tall = wide.size(0) > wide.size(1)
+    if matrix.ndim not in (2, 3):
+        raise ValueError(
+            f"newton_schulz takes a matrix or a stack of them, got shape {tuple(matrix.shape)}"
+        )
+    x = matrix if matrix.dtype == dtype else matrix.to(dtype)
+    if norm is None:
+        norm = _frobenius(x)
+    scale = norm.clamp_min(_TINY).to(dtype)
+    x = x / (scale.reshape(-1, 1, 1) if x.ndim == 3 else scale)
+    tall = x.size(-2) > x.size(-1)
     if tall:
-        wide = wide.mT
-    # No additive epsilon (the references add 1e-7): the caller never passes zero,
-    # and an epsilon makes the result depend on the scale of a small input.
-    x = (wide / wide.norm().clamp_min(_TINY)).to(dtype)
+        x = x.mT
     for a, b, c in schedule:
         gram = x @ x.mT
         poly = b * gram + c * (gram @ gram)
@@ -447,6 +504,93 @@ def _local(tensor: torch.Tensor) -> torch.Tensor:
     return tensor if to_local is None else to_local()
 
 
+def _sync(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def orthogonalize(
+    matrices: list[torch.Tensor],
+    schedule: tuple[tuple[float, float, float], ...],
+    dtype: torch.dtype,
+) -> tuple[list[torch.Tensor], torch.Tensor]:
+    """Newton-Schulz for matrices of one shape, and whether each result is usable.
+
+    Returns the results and a status per matrix (`STATUS_OK`, `STATUS_ZERO`,
+    `STATUS_NONFINITE`) as a tensor on the matrices' device -- not synchronised
+    here, so the caller decides when to pay for reading it. More than one matrix is
+    stacked and run as a single batched chain; one matrix takes exactly the 2-D path.
+    A matrix that is zero or not finite never contaminates the others in its batch:
+    batched matmul is independent per matrix.
+    """
+    stacked = matrices[0].unsqueeze(0) if len(matrices) == 1 else torch.stack(matrices)
+    if stacked.dtype != dtype:
+        stacked = stacked.to(dtype)
+    norms = _frobenius(stacked)
+    if len(matrices) == 1:
+        results = newton_schulz(stacked[0], schedule, dtype, norm=norms[0]).unsqueeze(0)
+    else:
+        results = newton_schulz(stacked, schedule, dtype, norm=norms)
+    usable = torch.isfinite(norms) & torch.isfinite(results).flatten(1).all(dim=1)
+    status = torch.where(
+        usable,
+        torch.where(norms == 0, STATUS_ZERO, STATUS_OK),
+        STATUS_NONFINITE,
+    )
+    return list(results.unbind(0)), status
+
+
+class _GroupComm:
+    """The collectives the owner scheme needs, on one torch.distributed group.
+
+    Every message is a row of a (ranks, length) tensor: equal lengths, because that
+    is the one form of all-to-all every backend accepts (gloo refuses uneven lists)
+    and the form an all-gather can stand in for.
+    """
+
+    def __init__(self, group: Any) -> None:
+        import torch.distributed as dist
+
+        self._dist = dist
+        self.group = group
+        self.rank = int(dist.get_rank(group))
+        self.size = int(dist.get_world_size(group))
+
+    def all_gather(self, tensor: torch.Tensor) -> list[torch.Tensor]:
+        """`tensor` from every rank, in rank order."""
+        out = [torch.empty_like(tensor) for _ in range(self.size)]
+        self._dist.all_gather(out, tensor.contiguous(), group=self.group)
+        return out
+
+    def all_to_all(self, send: torch.Tensor, transport: str) -> list[torch.Tensor]:
+        """Row `d` of `send` goes to rank `d`; returns what each rank sent to this one."""
+        if transport == EXCHANGE_ALL_TO_ALL:
+            send = send.contiguous()
+            out = [torch.empty_like(send[0]) for _ in range(self.size)]
+            self._dist.all_to_all(out, list(send.unbind(0)), group=self.group)
+            return out
+        # Every rank receives every rank's whole send buffer and keeps its row:
+        # `size` times the bytes, the same result.
+        return [rows[self.rank] for rows in self.all_gather(send)]
+
+    def agree(self, ok: bool, device: torch.device) -> bool:
+        """True only if every rank passed True. Keeps the ranks on one code path."""
+        flag = torch.tensor([1 if ok else 0], dtype=torch.int64, device=device)
+        self._dist.all_reduce(flag, op=self._dist.ReduceOp.MIN, group=self.group)
+        return bool(int(flag.item()))
+
+
+class _Work:
+    """One hidden matrix inside one step."""
+
+    __slots__ = ("param", "group", "weight", "buffer", "candidate", "piece", "shape")
+
+    def __init__(self, param, group, weight, buffer, candidate, piece, shape):
+        self.param, self.group = param, group
+        self.weight, self.buffer = weight, buffer
+        self.candidate, self.piece, self.shape = candidate, piece, shape
+
+
 class Muon(Optimizer):
     """Muon on the `kind == "muon"` groups, AdamW on the `kind == "adamw"` ones.
 
@@ -465,7 +609,9 @@ class Muon(Optimizer):
     float state, and an int cannot saturate the way a low-precision 0-dim tensor
     counter does.
 
-    Memory: one buffer per hidden-matrix element against AdamW's two.
+    Memory: one buffer per hidden-matrix element against AdamW's two. Within a step
+    the owner scheme also holds a second copy of this rank's momentum rows and this
+    rank's share of the updates until they are applied.
     """
 
     def __init__(
@@ -482,9 +628,15 @@ class Muon(Optimizer):
         ns_coefficients: str = "paper",
         ns_dtype: str = "auto",
         adjust_lr: str = "spectral_norm",
+        distributed: str = "auto",
+        ns_batch: int = 1,
     ) -> None:
         if adjust_lr not in ADJUST_LR_MODES:
             raise ValueError(f"adjust_lr must be one of {ADJUST_LR_MODES}, got {adjust_lr!r}")
+        if distributed not in DISTRIBUTED_MODES:
+            raise ValueError(
+                f"muon_distributed must be one of {DISTRIBUTED_MODES}, got {distributed!r}"
+            )
         defaults = dict(
             lr=float(lr),
             weight_decay=float(weight_decay),
@@ -510,18 +662,34 @@ class Muon(Optimizer):
         self.ns_schedule = ns_schedule(ns_coefficients, ns_steps)
         self.ns_dtype = str(ns_dtype)
         self.adjust_lr = adjust_lr
-        self.stats: dict[str, float] = {
+        self.distributed = distributed
+        self.ns_batch = max(1, int(ns_batch))
+        self.profile = False
+        """Synchronise the device at phase boundaries so `stats["timing"]` is real.
+        Always on for the first three updates; the benchmark turns it on for good."""
+        self.stats: dict[str, Any] = {
             "steps": 0,
             "muon_updates": 0,
             "skipped_nonfinite": 0,
             "skipped_zero": 0,
             "last_step_seconds": 0.0,
+            "scheme": "",
+            "exchange": "",
+            "timing": {},
         }
-        self._shards_verified = False
+        self._ready = False
+        self._scheme = SCHEME_ALL
+        self._exchange = ""
+        self._comm: Any = None
+        self._rows: list[list[int]] = []
+        self._order: list[tuple[dict[str, Any], torch.Tensor]] = []
+        self._index: dict[int, int] = {}
+        self._plans: dict[tuple[int, ...], dict[str, Any]] = {}
+        self._self_checked = False
         self._timed_steps = 0
         self._warned_skips = 0
 
-    # --- sharding seams. The three places a DTensor differs from a tensor. ------
+    # --- sharding seams. The places a DTensor differs from a tensor. ------------
 
     def _is_sharded(self, param: torch.Tensor) -> bool:
         return hasattr(param, "full_tensor") and hasattr(param, "device_mesh")
@@ -577,9 +745,55 @@ class Muon(Optimizer):
             sharded = distribute_tensor(full, param.device_mesh, param.placements)
         return sharded.to_local()
 
+    def _make_comm(self, params: list[torch.Tensor]) -> tuple[Any, str]:
+        """(collectives over the ranks that share these matrices, "") or (None, why not).
+
+        The owner scheme addresses ranks and rows directly, so it takes only the
+        layout it was written for: every matrix sharded on dim 0 over the same single
+        mesh dimension. Anything else stays on the placement-agnostic path. The
+        answer depends only on placements, which are the same on every rank.
+        """
+        first = params[0]
+        mesh, placements = first.device_mesh, tuple(first.placements)
+        for param in params:
+            if param.device_mesh != mesh or tuple(param.placements) != placements:
+                return None, "hidden matrices do not all share one mesh and placement"
+        sharded = [i for i, p in enumerate(placements) if p.is_shard() and mesh.size(i) > 1]
+        if not sharded:
+            return None, "no mesh dimension shards the matrices over more than one rank"
+        if len(sharded) != 1 or placements[sharded[0]].dim != 0:
+            return None, f"placements {placements} are not a single dim-0 shard"
+        return _GroupComm(mesh.get_group(sharded[0])), ""
+
+    # --- start-up ---------------------------------------------------------------
+
+    def _setup(self) -> None:
+        """Once, on the first `step`: fix the walk order, verify the shard layout,
+        choose the distributed scheme. Collective; every rank runs it identically."""
+        self._ready = True
+        order = [
+            (group, param)
+            for group in self.param_groups if group["kind"] == MUON
+            for param in group["params"]
+        ]
+        # By shape, largest first, original (name) order within a shape. Matrix j of
+        # this list is orthogonalised by rank j mod ranks under the owner scheme, so
+        # every rank gets the same number of each shape, to within one.
+        keyed = sorted(
+            enumerate(order),
+            key=lambda item: (-math.prod(self._full_shape(item[1][1])),
+                              self._full_shape(item[1][1]), item[0]),
+        )
+        self._order = [entry for _, entry in keyed]
+        self._index = {id(param): j for j, (_, param) in enumerate(self._order)}
+        self._verify_shards()
+        self._choose_scheme()
+        self.stats["scheme"] = self._scheme
+        self.stats["exchange"] = self._exchange
+
     def _verify_shards(self) -> None:
-        """Once, before the first update: gather every sharded hidden matrix and take
-        this rank's rows back out; they must be the rows it holds.
+        """Gather every sharded hidden matrix and take this rank's rows back out;
+        they must be the rows it holds.
 
         `_gather_full` and `_local_rows` are each torch's own code, but the update is
         only right if they agree with each other about which rows are whose, on the
@@ -588,36 +802,132 @@ class Muon(Optimizer):
         raise -- the loss would just be bad. One round trip per matrix, exact
         comparison, at start-up, turns that into an error.
         """
-        self._shards_verified = True
         checked = 0
-        for group in self.param_groups:
-            if group["kind"] != MUON:
+        for _, param in self._order:
+            if not self._is_sharded(param):
                 continue
-            for param in group["params"]:
-                if not self._is_sharded(param):
-                    continue
-                mine = _local(param).detach()
-                full = self._gather_full(mine, param)
-                if tuple(full.shape) != self._full_shape(param):
-                    raise RuntimeError(
-                        f"gathered a {tuple(full.shape)} matrix for a parameter of "
-                        f"shape {self._full_shape(param)}"
-                    )
-                back = self._local_rows(full, param)
-                if back.shape != mine.shape or not torch.equal(back, mine):
-                    raise RuntimeError(
-                        f"shard round trip failed for a {self._full_shape(param)} "
-                        f"matrix: this rank holds rows of shape {tuple(mine.shape)} but "
-                        f"re-sharding the gathered matrix gave {tuple(back.shape)} with "
-                        f"different contents. Muon would apply another rank's rows; "
-                        f"refusing to train."
-                    )
-                checked += 1
+            mine = _local(param).detach()
+            full = self._gather_full(mine, param)
+            if tuple(full.shape) != self._full_shape(param):
+                raise RuntimeError(
+                    f"gathered a {tuple(full.shape)} matrix for a parameter of "
+                    f"shape {self._full_shape(param)}"
+                )
+            back = self._local_rows(full, param)
+            if back.shape != mine.shape or not torch.equal(back, mine):
+                raise RuntimeError(
+                    f"shard round trip failed for a {self._full_shape(param)} "
+                    f"matrix: this rank holds rows of shape {tuple(mine.shape)} but "
+                    f"re-sharding the gathered matrix gave {tuple(back.shape)} with "
+                    f"different contents. Muon would apply another rank's rows; "
+                    f"refusing to train."
+                )
+            checked += 1
         if checked:
             logger.info(
                 "muon: shard round trip verified for %d sharded matrices "
                 "(gather -> re-shard returns this rank's rows exactly)", checked,
             )
+
+    def _choose_scheme(self) -> None:
+        """Owner scheme if asked for and the backend can do it; every-rank otherwise.
+
+        Whatever goes wrong here -- a collective the backend lacks, a probe that
+        comes back wrong -- ends in the every-rank scheme with one warning, on all
+        ranks at once: each tentative answer is put through `agree` before anyone
+        acts on it.
+        """
+        wanted = os.environ.get(DISTRIBUTED_ENV, "").strip().lower() or self.distributed
+        if wanted not in DISTRIBUTED_MODES:
+            raise ValueError(
+                f"${DISTRIBUTED_ENV} / muon_distributed must be one of {DISTRIBUTED_MODES}, "
+                f"got {wanted!r}"
+            )
+        sharded = [param for _, param in self._order if self._is_sharded(param)]
+        if not sharded:
+            self._describe_scheme("the matrices are not sharded")
+            return
+        if len(sharded) != len(self._order):
+            self._describe_scheme("only some hidden matrices are sharded")
+            return
+        comm, reason = self._make_comm(sharded)
+        if comm is None:
+            self._describe_scheme(reason, warn=wanted == SCHEME_OWNER)
+            return
+        if comm.size <= 1:
+            self._describe_scheme("one rank holds every matrix whole")
+            return
+        if wanted == SCHEME_ALL:
+            self._describe_scheme("muon_distributed = all")
+            return
+
+        device = _local(sharded[0]).device
+        dtype = resolve_ns_dtype(self.ns_dtype, device)
+        # Rows of each matrix on each rank, asked of the ranks themselves rather than
+        # derived from a chunking rule: rows[r][j].
+        try:
+            mine = torch.tensor(
+                [int(_local(param).shape[0]) for param in sharded],
+                dtype=torch.int64, device=device,
+            )
+            rows = [counts.tolist() for counts in comm.all_gather(mine)]
+            problem = ""
+            for j, param in enumerate(sharded):
+                if sum(rows[r][j] for r in range(comm.size)) != self._full_shape(param)[0]:
+                    problem = "the ranks' row counts do not add up to the matrix"
+        except Exception as exc:  # noqa: BLE001
+            rows, problem = [], f"all_gather raised {type(exc).__name__}: {exc}"
+        if not comm.agree(not problem, device):
+            self._describe_scheme(problem or "another rank could not gather row counts", warn=True)
+            return
+
+        forced = os.environ.get(EXCHANGE_ENV, "").strip().lower()
+        if forced and forced not in EXCHANGES:
+            raise ValueError(f"${EXCHANGE_ENV} must be one of {EXCHANGES}, got {forced!r}")
+        failures = []
+        for transport in ([forced] if forced else list(EXCHANGES)):
+            error = self._probe_exchange(comm, transport, dtype, device)
+            if comm.agree(not error, device):
+                self._comm, self._rows = comm, rows
+                self._scheme, self._exchange = SCHEME_OWNER, transport
+                self._describe_scheme("")
+                return
+            failures.append(f"{transport}: {error or 'failed on another rank'}")
+        self._describe_scheme("no usable exchange -- " + "; ".join(failures), warn=True)
+
+    def _probe_exchange(self, comm: Any, transport: str, dtype: torch.dtype,
+                        device: torch.device) -> str:
+        """A tiny exchange with known contents, in the dtype and on the device the
+        real ones use. Returns "" if every message arrived where it should."""
+        try:
+            send = torch.empty((comm.size, 3), dtype=dtype, device=device)
+            for dst in range(comm.size):
+                send[dst] = float(comm.rank * comm.size + dst)
+            received = comm.all_to_all(send, transport)
+            for src in range(comm.size):
+                expected = float(src * comm.size + comm.rank)
+                got = received[src].to(torch.float32)
+                if tuple(got.shape) != (3,) or not bool((got == expected).all()):
+                    return f"message from rank {src} arrived as {got.tolist()}, expected {expected}"
+            return ""
+        except Exception as exc:  # noqa: BLE001
+            return f"{type(exc).__name__}: {exc}"
+
+    def _describe_scheme(self, reason: str, warn: bool = False) -> None:
+        if self._scheme == SCHEME_OWNER:
+            logger.info(
+                "muon: distributed scheme 'owner' over %d ranks (exchange: %s): each of "
+                "the %d hidden matrices is orthogonalised on one rank, matrix j on rank "
+                "j mod %d, and every rank receives its own rows of every result",
+                self._comm.size, self._exchange, len(self._order), self._comm.size,
+            )
+            return
+        text = ("muon: distributed scheme 'all': every rank orthogonalises every "
+                "hidden matrix (%s)")
+        if warn:
+            logger.warning(text + " -- the owner scheme was not available", reason)
+        else:
+            logger.info(text, reason)
 
     # --- step -------------------------------------------------------------------
 
@@ -629,102 +939,351 @@ class Muon(Optimizer):
                 loss = closure()
 
         started = time.perf_counter()
-        if not self._shards_verified:
-            self._verify_shards()
+        if not self._ready:
+            self._setup()
 
-        applied = 0
+        self._timing = dict.fromkeys(
+            ("prepare", "gather", "newton_schulz", "exchange", "apply", "adamw"), 0.0)
+        self._profiling = self.profile or self._timed_steps < 3
+        first = self.param_groups[0]["params"][0] if self.param_groups[0]["params"] else None
+        self._mark: tuple[float, torch.device | None] = (
+            time.perf_counter(), _local(first).device if first is not None else None)
+
         for group in self.param_groups:
-            if group["kind"] == MUON:
-                applied += self._step_muon(group)
-            else:
+            if group["kind"] == ADAMW:
                 self._step_adamw(group)
+        self._lap("adamw")
+
+        active = [
+            (group, param) for group, param in self._order if param.grad is not None
+        ]
+        applied = 0
+        if active:
+            if self._scheme == SCHEME_OWNER:
+                applied = self._step_muon_owner(active)
+            else:
+                applied = self._step_muon_all(active)
 
         elapsed = time.perf_counter() - started
         self.stats["steps"] += 1
         self.stats["muon_updates"] += applied
         self.stats["last_step_seconds"] = elapsed
+        self.stats["timing"] = dict(self._timing)
         # The first few real steps only: enough to see the optimizer's share of a
         # step in the log without a line per step. `applied` is zero for the
         # zero-gradient step DCP takes to materialise state before a checkpoint load.
         if applied and self._timed_steps < 3:
             self._timed_steps += 1
+            t = self._timing
             logger.info(
-                "muon: optimizer step %d took %.3fs for %d hidden matrices "
-                "(host wall time; includes waiting on the device)",
-                self._timed_steps, elapsed, applied,
+                "muon: optimizer step %d took %.3fs for %d hidden matrices, scheme %s "
+                "[prepare %.3f, gather %.3f, newton-schulz %.3f, exchange %.3f, "
+                "apply %.3f, adamw groups %.3f]",
+                self._timed_steps, elapsed, applied, self._scheme, t["prepare"],
+                t["gather"], t["newton_schulz"], t["exchange"], t["apply"], t["adamw"],
             )
         return loss
 
-    def _step_muon(self, group: dict[str, Any]) -> int:
-        lr = float(group["lr"])
-        weight_decay = float(group["weight_decay"])
+    def _lap(self, phase: str, device: torch.device | None = None) -> None:
+        """Charge the time since the previous lap to `phase`. With profiling on, the
+        device is drained first, so the figure is the phase's own work and not
+        whatever was still queued."""
+        if device is not None:
+            self._mark = (self._mark[0], device)
+        if self._profiling and self._mark[1] is not None:
+            _sync(self._mark[1])
+        now = time.perf_counter()
+        self._timing[phase] += now - self._mark[0]
+        self._mark = (now, self._mark[1])
+
+    def _prepare(self, group: dict[str, Any], param: torch.Tensor) -> _Work:
+        """Momentum and update direction for one matrix, on this rank's rows.
+
+        Out of place: the buffer is only overwritten once the whole matrix is known
+        to be usable, and that is known on every rank at once (`_apply`).
+        """
+        state = self.state[param]
+        if "momentum_buffer" not in state:
+            state["momentum_buffer"] = torch.zeros_like(param)
+        weight = _local(param)
+        buffer = _local(state["momentum_buffer"])
+        grad = _local(param.grad)
+        if grad.dtype != buffer.dtype:
+            grad = grad.to(buffer.dtype)
         momentum = float(group["momentum"])
-        nesterov = bool(group["nesterov"])
+        candidate = buffer.mul(momentum).add_(grad)
+        direction = candidate.mul(momentum).add_(grad) if group["nesterov"] else candidate
+        ns_dtype = resolve_ns_dtype(self.ns_dtype, weight.device)
+        piece = direction if direction.dtype == ns_dtype else direction.to(ns_dtype)
+        return _Work(param, group, weight, buffer, candidate, piece, self._full_shape(param))
+
+    def _apply(self, work: _Work, status: int, rows: torch.Tensor | None) -> int:
+        """Commit one matrix: momentum, decoupled decay, this rank's rows of the update.
+
+        `status` is the same number on every rank -- it was computed from the whole
+        matrix -- so either all ranks apply this update or none does.
+        """
+        lr = float(work.group["lr"])
+        weight_decay = float(work.group["weight_decay"])
+        if status == STATUS_NONFINITE:
+            # A non-finite gradient somewhere in this matrix, on some rank. Drop the
+            # gradient everywhere -- momentum and weights keep their values -- rather
+            # than write NaN into the weights. The trainer still reports the
+            # non-finite loss that caused it.
+            self._count_skip("skipped_nonfinite", work.shape,
+                             "non-finite gradient, momentum or Newton-Schulz output")
+            return 0
+        work.buffer.copy_(work.candidate)
+        # Decay with the group LR, step with the shape-adjusted one, as the release
+        # does (muon_update_post_orthogonalize).
+        if weight_decay != 0.0:
+            work.weight.mul_(1.0 - lr * weight_decay)
+        if status == STATUS_ZERO:
+            # Nothing to orthogonalise. Not an error: it is what the zero-gradient
+            # step DCP takes before loading a checkpoint looks like. Decoupled weight
+            # decay does not depend on the gradient.
+            self.stats["skipped_zero"] += 1
+            return 0
+        if rows.shape != work.weight.shape:
+            raise RuntimeError(
+                f"this rank holds {tuple(work.weight.shape)} of a {work.shape} matrix "
+                f"but its share of the update is {tuple(rows.shape)}"
+            )
+        if rows.dtype != work.weight.dtype:
+            rows = rows.to(work.weight.dtype)
+        # Scale, then subtract, as two elementwise operations rather than one fused
+        # `add_(alpha=)`: each is correctly rounded on its own, so a row gets the
+        # same bits whether it is updated as part of the whole matrix or as part of
+        # one rank's shard.
+        work.weight.sub_(rows * (lr * lr_adjust_factor(self.adjust_lr, work.shape)))
+        return 1
+
+    def _batches(self, count: int, shape_of) -> list[list[int]]:
+        """Indices 0..count-1 cut into runs of one shape, at most `ns_batch` long."""
+        runs: list[list[int]] = []
+        for index in range(count):
+            if runs and len(runs[-1]) < self.ns_batch and shape_of(runs[-1][0]) == shape_of(index):
+                runs[-1].append(index)
+            else:
+                runs.append([index])
+        return runs
+
+    def _step_muon_all(self, active: list[tuple[dict[str, Any], torch.Tensor]]) -> int:
+        """Every rank gathers every matrix and orthogonalises it; each keeps its rows.
+
+        The reference scheme: only `full_tensor()` and `distribute_tensor`, valid for
+        any placement. Walked in runs of one shape so `ns_batch` matrices can share a
+        batched Newton-Schulz; at the default of 1 it is one matrix at a time.
+        """
         applied = 0
-        for param in group["params"]:
-            if param.grad is None:
-                continue
-            state = self.state[param]
-            if "momentum_buffer" not in state:
-                state["momentum_buffer"] = torch.zeros_like(param)
-            weight = _local(param)
-            buffer = _local(state["momentum_buffer"])
-            grad = _local(param.grad).to(buffer.dtype)
-
-            # Out of place: the buffer is only overwritten once the gathered matrix
-            # is known to be usable, and that is known on every rank at once.
-            candidate = buffer.mul(momentum).add_(grad)
-            direction = candidate.mul(momentum).add_(grad) if nesterov else candidate
-
-            ns_dtype = resolve_ns_dtype(self.ns_dtype, weight.device)
-            full = self._gather_full(direction.to(ns_dtype), param)
-            shape = self._full_shape(param)
-            if tuple(full.shape) != shape:
-                raise RuntimeError(
-                    f"gathered a {tuple(full.shape)} update for a parameter of shape {shape}"
-                )
-
-            norm = float(full.to(torch.float32).norm())
-            if not math.isfinite(norm):
-                # A non-finite gradient somewhere in this matrix, on some rank. Drop
-                # the gradient everywhere -- momentum and weights keep their values --
-                # rather than write NaN into the weights. The trainer still reports
-                # the non-finite loss that caused it.
-                self._count_skip("skipped_nonfinite", shape, "non-finite gradient or momentum")
-                continue
-            if norm == 0.0:
-                # Nothing to orthogonalise. Not an error: it is what the
-                # zero-gradient step DCP takes before loading a checkpoint looks
-                # like. Decoupled weight decay does not depend on the gradient.
-                buffer.copy_(candidate)
-                if weight_decay != 0.0:
-                    weight.mul_(1.0 - lr * weight_decay)
-                self.stats["skipped_zero"] += 1
-                continue
-
-            update = newton_schulz(full, self.ns_schedule, ns_dtype)
-            rows = self._local_rows(update, param)
-            if rows.shape != weight.shape:
-                raise RuntimeError(
-                    f"this rank holds {tuple(weight.shape)} of a {shape} matrix but its "
-                    f"share of the update is {tuple(rows.shape)}"
-                )
-            if not bool(torch.isfinite(rows).all()):
-                self._count_skip("skipped_nonfinite", shape, "non-finite Newton-Schulz output")
-                continue
-
-            buffer.copy_(candidate)
-            # Decay with the group LR, step with the shape-adjusted one, as the
-            # release does (muon_update_post_orthogonalize).
-            if weight_decay != 0.0:
-                weight.mul_(1.0 - lr * weight_decay)
-            # Scale, then subtract, as two elementwise operations rather than one
-            # fused `add_(alpha=)`: each is correctly rounded on its own, so a row
-            # gets the same bits whether it is updated as part of the whole matrix
-            # or as part of one rank's shard.
-            weight.sub_(rows.to(weight.dtype) * (lr * lr_adjust_factor(self.adjust_lr, shape)))
-            applied += 1
+        for run in self._batches(len(active), lambda i: self._full_shape(active[i][1])):
+            works = [self._prepare(*active[i]) for i in run]
+            device = works[0].weight.device
+            self._lap("prepare", device)
+            fulls = []
+            for work in works:
+                full = self._gather_full(work.piece, work.param)
+                if tuple(full.shape) != work.shape:
+                    raise RuntimeError(
+                        f"gathered a {tuple(full.shape)} update for a parameter of "
+                        f"shape {work.shape}"
+                    )
+                fulls.append(full)
+            self._lap("gather")
+            updates, status = orthogonalize(fulls, self.ns_schedule, fulls[0].dtype)
+            statuses = [int(s) for s in status.tolist()]
+            self._lap("newton_schulz")
+            for work, update, state in zip(works, updates, statuses):
+                rows = self._local_rows(update, work.param) if state == STATUS_OK else None
+                applied += self._apply(work, state, rows)
+            self._lap("apply")
         return applied
+
+    # --- the owner scheme ---------------------------------------------------------
+
+    def _plan(self, active: list[tuple[dict[str, Any], torch.Tensor]]) -> dict[str, Any]:
+        """Who orthogonalises what, and where every row sits in every message.
+
+        Matrix k of `active` belongs to rank k mod ranks. Two exchanges per step:
+
+            in    rank s -> owner o   s's rows of every matrix o owns, concatenated
+            out   owner o -> rank d   d's rows of every result o computed, each
+                                      followed by one element: that matrix's status
+
+        All messages of an exchange are padded to one length (see `_GroupComm`). The
+        plan is pure arithmetic on the row table gathered at start-up, identical on
+        every rank, and cached per set of active matrices.
+        """
+        key = tuple(self._index[id(param)] for _, param in active)
+        plan = self._plans.get(key)
+        if plan is not None:
+            return plan
+        ranks = self._comm.size
+        rows = [[self._rows[r][j] for j in key] for r in range(ranks)]
+        cols = [self._full_shape(param)[1] for _, param in active]
+        owned = [[k for k in range(len(active)) if k % ranks == o] for o in range(ranks)]
+        in_length = max(
+            [sum(rows[s][k] * cols[k] for k in owned[o])
+             for s in range(ranks) for o in range(ranks)] + [1]
+        )
+        out_length = max(
+            [sum(rows[d][k] * cols[k] + 1 for k in owned[o])
+             for d in range(ranks) for o in range(ranks)] + [1]
+        )
+        starts = [[sum(rows[q][k] for q in range(r)) for k in range(len(active))]
+                  for r in range(ranks)]
+        plan = dict(rows=rows, cols=cols, owned=owned, starts=starts,
+                    in_length=in_length, out_length=out_length)
+        self._plans[key] = plan
+        return plan
+
+    def _step_muon_owner(self, active: list[tuple[dict[str, Any], torch.Tensor]]) -> int:
+        """Each matrix is orthogonalised on one rank; rows travel there and back."""
+        comm, me = self._comm, self._comm.rank
+        plan = self._plan(active)
+        rows, cols, owned = plan["rows"], plan["cols"], plan["owned"]
+
+        works = [self._prepare(group, param) for group, param in active]
+        device, dtype = works[0].weight.device, works[0].piece.dtype
+        for k, work in enumerate(works):
+            if work.piece.shape != (rows[me][k], cols[k]):
+                raise RuntimeError(
+                    f"this rank's rows of a {work.shape} matrix changed shape since "
+                    f"start-up: {tuple(work.piece.shape)}, expected {(rows[me][k], cols[k])}"
+                )
+        self._lap("prepare", device)
+
+        reference = None
+        if not self._self_checked:
+            reference = self._reference_rows(works)
+
+        # in: this rank's rows of every matrix, to that matrix's owner.
+        send = torch.zeros((comm.size, plan["in_length"]), dtype=dtype, device=device)
+        for owner in range(comm.size):
+            at = 0
+            for k in owned[owner]:
+                n = rows[me][k] * cols[k]
+                send[owner, at:at + n] = works[k].piece.reshape(-1)
+                at += n
+        received = comm.all_to_all(send, self._exchange)
+        fulls = []
+        offsets = [0] * comm.size
+        for k in owned[me]:
+            parts = []
+            for src in range(comm.size):
+                n = rows[src][k] * cols[k]
+                parts.append(received[src][offsets[src]:offsets[src] + n].view(rows[src][k], cols[k]))
+                offsets[src] += n
+            fulls.append(torch.cat(parts, dim=0))
+        del send, received
+        self._lap("gather")
+
+        # Newton-Schulz on the matrices this rank owns. Statuses stay on the device:
+        # they are read once, after the second exchange, by every rank alike.
+        updates: list[torch.Tensor | None] = [None] * len(fulls)
+        status: list[torch.Tensor | None] = [None] * len(fulls)
+        for run in self._batches(len(fulls), lambda i: tuple(fulls[i].shape)):
+            outs, flags = orthogonalize([fulls[i] for i in run], self.ns_schedule, dtype)
+            for position, i in enumerate(run):
+                updates[i], status[i] = outs[position], flags[position]
+        del fulls
+        self._lap("newton_schulz")
+
+        # out: every rank's rows of every result, each followed by its status.
+        send = torch.zeros((comm.size, plan["out_length"]), dtype=dtype, device=device)
+        for dst in range(comm.size):
+            at = 0
+            for position, k in enumerate(owned[me]):
+                start = plan["starts"][dst][k]
+                n = rows[dst][k] * cols[k]
+                send[dst, at:at + n] = updates[position][start:start + rows[dst][k]].reshape(-1)
+                send[dst, at + n] = status[position].to(dtype)
+                at += n + 1
+        received = comm.all_to_all(send, self._exchange)
+        mine: list[torch.Tensor | None] = [None] * len(works)
+        flags = []
+        for owner in range(comm.size):
+            at = 0
+            for k in owned[owner]:
+                n = rows[me][k] * cols[k]
+                mine[k] = received[owner][at:at + n].view(rows[me][k], cols[k])
+                flags.append((k, received[owner][at + n]))
+                at += n + 1
+        statuses = [STATUS_NONFINITE] * len(works)
+        if flags:
+            values = torch.stack([flag for _, flag in flags]).to(torch.float32).tolist()
+            for (k, _), value in zip(flags, values):
+                # Anything that is not exactly one of the codes is treated as unusable.
+                statuses[k] = int(value) if value in (0.0, 1.0, 2.0) else STATUS_NONFINITE
+        del send, updates
+        self._lap("exchange")
+
+        if reference is not None:
+            self._self_check(works, statuses, mine, reference)
+
+        applied = 0
+        for k, work in enumerate(works):
+            applied += self._apply(work, statuses[k], mine[k] if statuses[k] == STATUS_OK else None)
+        self._lap("apply")
+        return applied
+
+    def _reference_rows(self, works: list[_Work]) -> list[tuple[int, torch.Tensor | None]]:
+        """What the every-rank scheme would apply for these matrices: (status, rows)."""
+        out = []
+        for work in works:
+            full = self._gather_full(work.piece, work.param)
+            updates, status = orthogonalize([full], self.ns_schedule, full.dtype)
+            state = int(status.tolist()[0])
+            rows = self._local_rows(updates[0], work.param) if state == STATUS_OK else None
+            out.append((state, rows))
+        return out
+
+    def _self_check(self, works, statuses, mine, reference) -> None:
+        """First update only: the owner scheme against the every-rank scheme, on every
+        matrix, before anything is applied.
+
+        The two must agree on which matrices are usable, exactly, and on the rows
+        this rank applies, to within what low-precision Newton-Schulz on another
+        device can differ by. A wrong owner, a wrong offset or rows from the wrong
+        rank give unrelated near-orthogonal matrices -- a relative difference near
+        sqrt(2) -- so the threshold does not need to be tight to be decisive.
+        """
+        worst, compared = 0.0, 0
+        for k, work in enumerate(works):
+            want_status, want = reference[k]
+            if statuses[k] != want_status:
+                raise RuntimeError(
+                    f"muon self-check: the owner scheme reports status {statuses[k]} for "
+                    f"a {work.shape} matrix where the every-rank scheme reports "
+                    f"{want_status} (0 usable, 1 zero, 2 non-finite). Set "
+                    f"${DISTRIBUTED_ENV}=all to run without the owner scheme."
+                )
+            if want is None or want.numel() == 0:
+                continue
+            got = mine[k].to(torch.float32)
+            want = want.to(torch.float32)
+            scale = float(want.norm())
+            gap = float((got - want).norm()) / scale if scale > 0 else float(got.norm())
+            worst, compared = max(worst, gap), compared + 1
+            if not gap <= SELF_CHECK_TOLERANCE:
+                raise RuntimeError(
+                    f"muon self-check: this rank's rows of a {work.shape} update differ "
+                    f"between the owner scheme and the every-rank scheme by {gap:.3f} "
+                    f"(relative; tolerance {SELF_CHECK_TOLERANCE}). The exchange is "
+                    f"delivering the wrong rows; refusing to train. Set "
+                    f"${DISTRIBUTED_ENV}=all to run without the owner scheme."
+                )
+        # Decided on the statuses, which every rank has alike -- not on whether this
+        # rank happened to hold rows to compare -- so all ranks stop checking on the
+        # same step. An all-zero step (DCP materialising state) proves nothing and
+        # leaves the check armed.
+        if any(state == STATUS_OK for state in statuses):
+            self._self_checked = True
+            logger.info(
+                "muon: owner scheme self-check passed on %d matrices: this rank's rows "
+                "match the every-rank scheme, largest relative difference %.2e",
+                compared, worst,
+            )
 
     def _step_adamw(self, group: dict[str, Any]) -> None:
         """torch.optim.AdamW's update, on this rank's piece of each tensor.
@@ -735,6 +1294,7 @@ class Muon(Optimizer):
         lr = float(group["lr"])
         weight_decay = float(group["weight_decay"])
         beta1, beta2, eps = float(group["beta1"]), float(group["beta2"]), float(group["eps"])
+        todo = []
         for param in group["params"]:
             if param.grad is None:
                 continue
@@ -743,16 +1303,23 @@ class Muon(Optimizer):
                 state["step"] = 0
                 state["exp_avg"] = torch.zeros_like(param)
                 state["exp_avg_sq"] = torch.zeros_like(param)
-            weight = _local(param)
             exp_avg = _local(state["exp_avg"])
-            exp_avg_sq = _local(state["exp_avg_sq"])
-            grad = _local(param.grad).to(exp_avg.dtype)
-            if not bool(torch.isfinite(grad).all()):
+            grad = _local(param.grad)
+            if grad.dtype != exp_avg.dtype:
+                grad = grad.to(exp_avg.dtype)
+            todo.append((param, state, exp_avg, grad))
+        if not todo:
+            return
+        # One read of the device for the whole group, not one per tensor.
+        finite = torch.stack([torch.isfinite(grad).all() for _, _, _, grad in todo]).tolist()
+        for (param, state, exp_avg, grad), usable in zip(todo, finite):
+            if not usable:
                 self._count_skip(
                     "skipped_nonfinite", tuple(param.shape), "non-finite gradient (AdamW group)"
                 )
                 continue
-
+            weight = _local(param)
+            exp_avg_sq = _local(state["exp_avg_sq"])
             state["step"] = int(state["step"]) + 1
             step = state["step"]
             exp_avg.lerp_(grad, 1.0 - beta1)
@@ -795,6 +1362,8 @@ def build_muon(
         ns_coefficients=settings.ns_coefficients,
         ns_dtype=settings.ns_dtype,
         adjust_lr=settings.adjust_lr,
+        distributed=settings.distributed,
+        ns_batch=int(os.environ.get(NS_BATCH_ENV, "1") or 1),
     )
 
 
