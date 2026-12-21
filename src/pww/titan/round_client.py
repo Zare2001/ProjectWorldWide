@@ -720,7 +720,14 @@ class DiLoCoRoundClient:
             # Settled before the phase rather than after it: the previous round's
             # residual is either promoted or gone by the time this one is written,
             # so scratch never holds three of them.
-            instance = str(config.get(RUN_INSTANCE, "") or self._run_identity)
+            # The same value whichever way it arrives: the round config (under its
+            # own key, or the one sparse rounds carry) or `GET /run`, whose `run_id`
+            # is "<run id>:<instance>". A residual must not be dropped because two
+            # rounds named the same run through different keys.
+            instance = str(
+                config.get(RUN_INSTANCE, "")
+                or config.get(getattr(proto, "SPARSE_INSTANCE", "pww_sparse_instance"), "")
+                or self._run_identity.rpartition(":")[2])
             self._ef_identity = ef_identity(
                 self.trainer.model_parts, run=f"{run_id}|{instance}",
                 cluster=self.cluster_id, block=self.sparse_block, k=self.sparse_k)

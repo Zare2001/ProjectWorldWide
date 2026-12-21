@@ -1732,7 +1732,16 @@ def stream_gather_delta(
         )
         try:
             if ef_target is not None and ef_target.is_file():
-                ef_in = TensorFile(ef_target)
+                try:
+                    ef_in = TensorFile(ef_target)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    # Damaged since the round began (`ErrorFeedbackState.begin_round`
+                    # had read it). Losing the residual costs one round's remainder;
+                    # raising here cost the whole phase that had just been trained.
+                    logger.error("the error-feedback residual at %s cannot be opened "
+                                 "(%s); encoding this round without it", ef_target, exc)
+                    ef_in = None
+            if ef_in is not None:
                 try:
                     age = int(base_round) - int(ef_in.meta["round"])
                 except (KeyError, TypeError, ValueError):

@@ -258,6 +258,22 @@ def _():
         assert all(torch.equal(got[k], want[k]) for k in want), "an unreadable residual was added"
 
 
+@check("residual: a committed file damaged during the phase costs its residual, not the round")
+def _():
+    with scratch() as td:
+        td = Path(td)
+        net = Net()
+        ref = zero_reference(net, td / "ref.pww")
+        set_delta(net, 0.01, 1)
+        ef = td / "ef.pww"
+        one_round(net, ref, td, 1, ef)
+        ef.write_bytes(ef.read_bytes()[: ef.stat().st_size // 2])      # cut in half
+        set_delta(net, 0.01, 2)
+        path, _ = one_round(net, ref, td, 2, ef)
+        assert path is not None and path.is_file()
+        assert meta_of(ef)["round"] == 2, "this round's own residual should be there"
+
+
 # ---------------------------------------------------------------------------
 # Bounding the residual
 # ---------------------------------------------------------------------------
@@ -630,6 +646,10 @@ def _():
         again.fit(round_config(3, **{rc.DELTA_MERGED_ROUND: 2}))
         assert not state.path.exists(), "the old run's committed residual survived"
         assert "run-two" in meta_of(again._last_feedback.pending)["run"]
+        # The run named by the round config instead of GET /run is the same run.
+        shutil.copyfile(blob.root / proto.init_blob("t"), blob.root / proto.global_blob("t", 4))
+        again.fit(round_config(4, **{rc.DELTA_MERGED_ROUND: 3, rc.RUN_INSTANCE: "run-two"}))
+        assert meta_of(again._last_feedback.path)["round"] == 3, "same run, residual dropped"
         again.stop_workers()
 
         # The central node naming the run in the round config does the same job.
