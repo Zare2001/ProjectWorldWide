@@ -160,7 +160,8 @@ class Flower:
     """Factor in [0.0, 1.0] multiplying AdamW's first moment (`exp_avg`) after
     applying new global weights at an outer boundary, while preserving `exp_avg_sq`.
     1.0 (default) leaves `exp_avg` untouched; 0.5 or 0.0 damps stale inner direction
-    after an outer Nesterov jump."""
+    after an outer Nesterov jump. Under Muon the same factor is applied to the Muon
+    momentum buffer as well as to `exp_avg` of the AdamW groups."""
 
     rejoin_warmup_steps: int = 0
     """Local linear LR ramp (steps) applied when a cluster starts a phase at
@@ -188,7 +189,68 @@ class Titan:
     exclude_1d_weight_decay: bool = False
     """Exclude 1D parameters (RMSNorm scales and biases, ndim < 2) from AdamW's
     inner weight decay. torchtitan's stock build_optimizers puts all parameters in
-    a single group with weight_decay=0.1, decaying RMSNorm weights too."""
+    a single group with weight_decay=0.1, decaying RMSNorm weights too. Under Muon
+    the 1D tensors already have a group of their own, and this zeroes its decay."""
+
+
+@dataclass
+class Optimizer:
+    """Fields added to torchtitan's own `[optimizer]` section, for `name = "Muon"`.
+
+    torchtitan merges a section that exists on both sides field by field
+    (`ConfigManager._merge_configs` recurses when both types are dataclasses), so
+    these sit next to `name`, `lr`, `beta1`, `beta2`, `eps` and `weight_decay` and are
+    overridden the same way: `--optimizer.muon_momentum 0.95`. They live here rather
+    than in a section of their own because `build_optimizers_fn` is handed
+    `job_config.optimizer` and nothing else.
+
+    `name` is a plain `str` upstream, so `name = "Muon"` passes config validation; it
+    is `pww.titan.optimizers.build_optimizers` that understands it. With any other
+    name every field below is ignored.
+
+    What the torchtitan fields mean under Muon:
+
+        lr            Muon learning rate (before the per-matrix shape factor)
+        weight_decay  decoupled weight decay, all groups (see titan.exclude_1d_weight_decay)
+        beta1, beta2  AdamW betas for the embedding / head / 1-D groups only
+        eps           AdamW epsilon for those groups
+
+    `beta2` is also how the pure-AdamW baseline gets the paper's 0.99: torchtitan's
+    default is 0.95 and no shipped AdamW config sets it.
+    """
+
+    muon_momentum: float = 0.9
+    """Muon momentum mu in m <- mu * m + g. Separate from beta1, as in the release."""
+
+    muon_nesterov: bool = False
+    """Orthogonalise mu * m + g instead of m."""
+
+    muon_ns_steps: int = 5
+    """Newton-Schulz iterations."""
+
+    muon_ns_coefficients: str = "paper"
+    """'paper': (3.4445, -4.7750, 2.0315) every iteration, as the paper states.
+    'release': the five per-iteration triples the MuLoCo code release actually runs
+    (requires muon_ns_steps = 5)."""
+
+    muon_ns_dtype: str = "auto"
+    """Dtype Newton-Schulz runs in: 'bfloat16', 'float32', or 'auto' (bfloat16 on an
+    accelerator, float32 on CPU). $PWW_MUON_NS_DTYPE overrides it."""
+
+    muon_adjust_lr: str = "spectral_norm"
+    """Per-matrix LR factor. 'spectral_norm': sqrt(fan_out / fan_in), the release's
+    setting; 'rms_norm': 0.2 * sqrt(max(fan_out, fan_in)); 'none': 1."""
+
+    muon_adamw_lr: float = 0.0
+    """Absolute base LR of the AdamW groups. 0 (default) uses optimizer.lr, which is
+    what the release does -- and at Muon's 0.02-0.09 that is a very large AdamW rate
+    for an embedding, so this is the first thing to sweep."""
+
+    muon_embedding_lr_factor: float = 1.0
+    """Multiplier on the AdamW base LR for the embedding / output head."""
+
+    muon_scalar_lr_factor: float = 1.0
+    """Multiplier on the AdamW base LR for 1-D tensors (norm scales)."""
 
 
 @dataclass
@@ -196,3 +258,4 @@ class JobConfig:
     darl: DARL = field(default_factory=DARL)
     flower: Flower = field(default_factory=Flower)
     titan: Titan = field(default_factory=Titan)
+    optimizer: Optimizer = field(default_factory=Optimizer)
