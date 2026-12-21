@@ -171,6 +171,24 @@ class Flower:
     """`wire_dtype = "sparseloco"` only: a remainder older than this many merges is
     dropped instead of being added to a model that has moved on."""
 
+    ef_max_ratio: float = 64.0
+    """`wire_dtype = "sparseloco"` only: a carried remainder whose norm exceeds this
+    many times the median delta norm of the last 8 rounds is scaled down to that
+    before it is added. A healthy run stays near 5-20x. 0 disables."""
+
+    ef_outlier_factor: float = 10.0
+    """`wire_dtype = "sparseloco"` only: a round whose delta norm exceeds this many
+    times that median is uploaded but its unsent remainder is not carried forward
+    (one diverged phase is then one bad upload, not thirty). 0 disables."""
+
+    staging_lock_stale_s: float = 120.0
+    """Seconds without a refresh after which another host's lock on the staging
+    directory (`<dump_folder>/blob-staging/owner.lock`) is taken over; a second job
+    started in a directory whose lock is kept fresh fails at start-up."""
+
+    staging_lock_beat_s: float = 20.0
+    """How often the owner of the staging directory refreshes its lock."""
+
     inner_momentum_decay: float = 1.0
     """Factor in [0.0, 1.0] multiplying AdamW's first moment (`exp_avg`) after
     applying new global weights at an outer boundary, while preserving `exp_avg_sq`.

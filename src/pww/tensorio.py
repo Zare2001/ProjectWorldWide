@@ -161,10 +161,18 @@ class TensorWriter:
         """
         if tensor.numel() < min_numel:
             stored = tensor.to(fallback_dtype)
+            if not bool(torch.isfinite(stored).all()):
+                raise ValueError(f"tensor {key!r} has non-finite values; not encoded")
             self.add(key, stored)
             return stored.to(torch.float32)
         t_f32 = tensor.detach().to(torch.float32)
         absmax = float(t_f32.abs().max())
+        # max() propagates NaN and is +inf for an infinity, so one comparison covers
+        # both. A NaN used to fail `absmax > 0.0` and fall into the all-zero branch
+        # below: a diverged tensor was written as "no change" and merged, and an
+        # infinity produced scale = inf, which decodes to NaN on the other side.
+        if not math.isfinite(absmax):
+            raise ValueError(f"tensor {key!r} has non-finite values; not encoded")
         if absmax > 0.0:
             scale = absmax / 127.0
             quantized = torch.clamp(torch.round(t_f32 / scale), -127, 127).to(torch.int8)

@@ -227,6 +227,29 @@ def build_parser() -> argparse.ArgumentParser:
              "random initialization. 0 disables.",
     )
     g.add_argument(
+        "--sparse-rounds", action="store_true",
+        help="Record a round of plain averaging (eta=1, no momentum, no outer weight "
+             "decay) whose uploads are all sparse as a sparse round: nothing is "
+             "rewritten on the central node and the sites receive the other sites' "
+             "uploads instead of a model or an int8 delta. Sites then hold the "
+             "model in float32. Other rounds are merged and sent as before.",
+    )
+    g.add_argument(
+        "--sparse-compact-every", type=int, default=8,
+        help="Fold the log of sparse rounds into a new base model after this many "
+             "rounds, in the background. 0: only when the size bound is reached or "
+             "a full model is needed.",
+    )
+    g.add_argument(
+        "--sparse-compact-gib", type=float, default=0.0,
+        help="Also fold the log when its uploads exceed this many GiB. 0: no bound.",
+    )
+    g.add_argument(
+        "--sparse-keep-rounds", type=int, default=8,
+        help="Sparse rounds kept in the blob store after the base has moved past "
+             "them, for sites that are a few rounds behind.",
+    )
+    g.add_argument(
         "--max-outer-rel", type=float, default=0.0,
         help="Per-tensor relative outer pseudo-gradient clip: rescale any tensor whose "
              "averaged delta exceeds max_outer_rel * ||w|| before applying FedMom. "
@@ -859,6 +882,9 @@ def main() -> None:
             storage_dtype=dtypes[args.storage_dtype],
             wire_dtype=torch.bfloat16 if wire_is_int8_delta else dtypes[args.global_wire_dtype],
             global_delta_wire=wire_is_int8_delta,
+            sparse_rounds=args.sparse_rounds,
+            sparse_compact_every=args.sparse_compact_every,
+            sparse_compact_bytes=int(args.sparse_compact_gib * (1 << 30)),
         )
 
     missing = [
@@ -992,6 +1018,7 @@ def main() -> None:
         blob_url=args.blob_url,
         run_id=args.run_id,
         keep_rounds=args.keep_rounds,
+        sparse_keep_rounds=args.sparse_keep_rounds,
         solo_full_step=args.solo_full_step,
         solo_momentum=args.solo_momentum,
         momentum_warmup_rounds=args.momentum_warmup_rounds,

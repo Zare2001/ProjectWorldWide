@@ -188,13 +188,32 @@ class HttpRoundClient:
         return self._post("/poll", {"cluster": self.cluster_id}, timeout=45.0,
                           budget=self.budget)
 
-    def report(self, server_round: int, kind: str, payload: dict) -> None:
+    def report(self, server_round: int, kind: str, payload: dict) -> bool:
+        """Send a round's result. Returns whether the central node took it.
+
+        False means the round had already closed (or this cluster was no longer in
+        it): the result is dropped there, and whatever was uploaded for it will not
+        be merged. The reply used to be thrown away, so a site could not know.
+        """
         message = {"cluster": self.cluster_id, "round": server_round, "kind": kind}
         message.update(payload)
         # A whole round of training rides on this one call, so it gets the same
         # budget as poll. Resending is safe: the server keeps the latest result for
         # the open round and drops one for a round that has already closed.
-        self._post("/result", message, budget=self.budget)
+        reply = self._post("/result", message, budget=self.budget)
+        return bool((reply or {}).get("accepted", True))
+
+    def run_identity(self) -> str:
+        """`run_id` from `GET /run` (run id plus the global state's instance id), or
+        '' if the server does not say. One attempt: it is an extra safeguard for the
+        error-feedback residual, not something to hold a job's start for."""
+        headers = {"X-DARL-Token": self.token} if self.token else {}
+        request = urllib.request.Request(f"{self.url}/run", headers=headers, method="GET")
+        try:
+            with self._opener.open(request, timeout=15.0) as response:
+                return str((json.loads(response.read() or b"{}") or {}).get("run_id", ""))
+        except Exception:                                              # noqa: BLE001
+            return ""
 
 
 def _scalars(metrics: dict) -> dict:
@@ -220,6 +239,9 @@ def run_http_client(client, *, url: str, cluster_id: str, ranks: int,
     session.join(ranks)
     session.start_heartbeat(ranks)
     logger.info("joined the HTTP round protocol at %s as %r", url, cluster_id)
+    set_identity = getattr(client, "set_run_identity", None)
+    if set_identity is not None:
+        set_identity(session.run_identity())
 
     idle_since = time.monotonic()
     while True:
@@ -246,11 +268,19 @@ def run_http_client(client, *, url: str, cluster_id: str, ranks: int,
         try:
             if action == "fit":
                 num_examples, metrics = client.fit(config)
-                session.report(server_round, "fit", {
+                accepted = session.report(server_round, "fit", {
                     "status": "ok",
                     "num_examples": int(num_examples),
                     "metrics": _scalars(metrics),
                 })
+                if not accepted:
+                    logger.warning(
+                        "round %d: the central node did not accept this result (the "
+                        "round had closed); this phase's update is not merged",
+                        server_round)
+                    rejected = getattr(client, "result_not_accepted", None)
+                    if rejected is not None:
+                        rejected(server_round)
             elif action == "evaluate":
                 loss, num_examples, metrics = client.evaluate(config)
                 session.report(server_round, "evaluate", {

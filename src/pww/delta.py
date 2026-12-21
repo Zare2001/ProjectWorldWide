@@ -1431,9 +1431,19 @@ class ErrorFeedbackState:
 
     Every file carries the base round of the delta it came from, and the state is
     nothing but these files, so a restarted site process resolves it the same way.
+
+    Identity. A residual is only meaningful to the run, cluster, model and encoding
+    that produced it, and a file name says none of that reliably: production leaves
+    the run id at its default, so a new run started in a dump folder an older one
+    used found that run's residual under its own name and added it to its first
+    delta. `identity` is what this process is (see `ef_identity`); every file is
+    stamped with it by `stream_gather_delta` and one that does not carry exactly
+    the same values is deleted, never added -- a pending one counts as not merged.
     """
 
-    def __init__(self, path: str | os.PathLike[str], *, max_age: int = 8):
+    def __init__(self, path: str | os.PathLike[str], *, max_age: int = 8,
+                 identity: dict[str, Any] | None = None):
+        self.identity = dict(identity or {})
         self.path = Path(path)
         self.staged = self.path.with_suffix(self.path.suffix + EF_STAGED_SUFFIX)
         self.pending = self.path.with_suffix(self.path.suffix + EF_PENDING_SUFFIX)
@@ -1452,6 +1462,23 @@ class ErrorFeedbackState:
                 return int(handle.meta["round"])
         except (OSError, ValueError, KeyError, TypeError):
             return None
+
+    def foreign(self, path: Path) -> str:
+        """Why the residual at `path` is not this process's to use; '' if it is."""
+        if not self.identity:
+            return ""
+        try:
+            with TensorFile(path) as handle:
+                meta = dict(handle.meta)
+        except (OSError, ValueError, KeyError, TypeError):
+            return "unreadable"
+        if meta.get("kind") != "error_feedback":
+            return f"kind is {meta.get('kind')!r}"
+        for key, want in self.identity.items():
+            got = meta.get(key)
+            if got != want:
+                return f"its {key} is {got!r}, this process has {want!r}"
+        return ""
 
     def begin_round(self, base_round: int, merged_round: int | None = None) -> int | None:
         """Settle what the previous round left behind. Returns the base round of the
@@ -1473,6 +1500,9 @@ class ErrorFeedbackState:
             if pending_round is None or pending_round >= base_round:
                 # Unreadable, or the round it was uploaded for is being trained
                 # again (or the merge counter went backwards): it was not merged.
+                merged = False
+            elif self.foreign(self.pending):
+                # Another run's, cluster's or model's upload: not ours, so not merged.
                 merged = False
             elif merged_round is not None:
                 merged = int(merged_round) == pending_round
@@ -1496,6 +1526,14 @@ class ErrorFeedbackState:
                 f"it is from round {committed_round}, not before round {base_round}")
             self.path.unlink(missing_ok=True)
             return None
+        why = self.foreign(self.path)
+        if why:
+            logger.warning(
+                "discarding the error-feedback residual at %s: %s. It belongs to "
+                "another run, cluster, model or encoding and is not added.",
+                self.path, why)
+            self.path.unlink(missing_ok=True)
+            return None
         if self.max_age > 0 and base_round - committed_round > self.max_age:
             logger.warning(
                 "discarding the error-feedback residual from round %d: %d merges old "
@@ -1513,6 +1551,54 @@ class ErrorFeedbackState:
     def discard_staged(self) -> None:
         """This round's delta is not being uploaded; its residual never applies."""
         self.staged.unlink(missing_ok=True)
+
+    def discard_pending(self) -> None:
+        """The central node said the uploaded delta will not be merged (the result
+        arrived after its round closed): its residual never applies either."""
+        if self.pending.is_file():
+            logger.warning(
+                "the uploaded delta was not accepted for merging; dropping its "
+                "residual and keeping the previous one")
+            self.pending.unlink(missing_ok=True)
+
+
+def ef_identity(model_parts: list[nn.Module], *, run: str, cluster: str,
+                block: int, k: int, beta: float = 1.0,
+                ef_dtype: torch.dtype = torch.bfloat16) -> dict[str, Any]:
+    """What a residual file must say about itself to be added to a delta here.
+
+    `model` is a hash over every parameter's canonical name and full shape, so a
+    residual left by another model flavor, vocabulary or layer count is refused as
+    a whole rather than tensor by tensor (a tensor that merely broadcasts, or a
+    file that lacks half the keys, used to be taken). Shapes come from the
+    parameter objects; nothing is gathered.
+    """
+    import hashlib
+
+    digest = hashlib.blake2b(digest_size=12)
+    for key, param in _named_parameters(model_parts):
+        digest.update(f"{key}:{tuple(int(d) for d in param.shape)};".encode())
+    return {
+        "format": "sparseloco_2bit",
+        "run": str(run),
+        "cluster": str(cluster),
+        "model": digest.hexdigest(),
+        "block": int(block),
+        "k": int(k),
+        "ef_dtype": str(ef_dtype).replace("torch.", ""),
+    }
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else 0.5 * (ordered[mid - 1] + ordered[mid])
+
+
+EF_HISTORY = 8
+"""How many recent delta norms a residual file remembers."""
+EF_MIN_HISTORY = 3
+"""Fewer than this and the bounds below have nothing to compare with; they are off."""
 
 
 def _sum_sq(tensor: torch.Tensor) -> float:
@@ -1558,6 +1644,9 @@ def stream_gather_delta(
     sparse_k: int = 8,
     ef_out_path: str | os.PathLike[str] | None = None,
     ef_dtype: torch.dtype = torch.bfloat16,
+    ef_meta: dict[str, Any] | None = None,
+    ef_max_ratio: float = 0.0,
+    ef_outlier_factor: float = 0.0,
     is_writer: bool = True,
 ) -> tuple[Path | None, dict[str, float]]:
     """Write `local - reference` per tensor. Returns (path on the writer, drift stats).
@@ -1582,11 +1671,35 @@ def stream_gather_delta(
     was merged -- see `ErrorFeedbackState`. Committing it here, before the upload,
     loses the sent part of the update whenever the delta is then not merged.
 
-    A non-finite delta is never sparse-encoded: nothing is written, no residual is
-    produced, and the path returned is None. The walk still visits every parameter,
-    because the other ranks are in the same collectives. A residual with a NaN in it
-    would be added to every later delta, which is the end of that site's
-    contribution for the rest of the run.
+    A non-finite delta is never encoded, in any format: nothing is written, no
+    residual is produced, and the path returned is None. The walk still visits every
+    parameter, because the other ranks are in the same collectives. A residual with
+    a NaN in it would be added to every later delta, which is the end of that site's
+    contribution for the rest of the run; and the int8 encoder used to turn a tensor
+    holding a NaN into all zeros (`absmax > 0` is false for NaN), which the central
+    node then merged as "this site did not move that tensor".
+
+    Bounding the residual (`"sparseloco"` only; both off at 0, the default here --
+    the round client turns them on). The residual holds 97% of every delta, and
+    with nothing to bound it one bad round is not one bad upload as it is for a
+    dense delta: it is banked whole and re-sent, largest entries first, for tens of
+    rounds (measured: a site with one diverged phase uploaded 50x a normal delta's
+    norm 4 rounds later and 14x 18 rounds later). Each residual file remembers the
+    norms of the last `EF_HISTORY` deltas that were banked, and against their median:
+
+      `ef_outlier_factor`  a delta whose norm is more than this many times the median
+                           is still uploaded -- whether to merge it is the central
+                           node's decision, as for any format -- but its residual is
+                           not banked: the file written for this round is empty.
+      `ef_max_ratio`       a carried residual whose norm is more than this many
+                           times the median is scaled down to that before it is
+                           added (a damaged file with finite values, or one that
+                           grew past anything a healthy run produces).
+
+    Neither does anything until `EF_MIN_HISTORY` norms are known, and in a healthy
+    run neither ever fires: the residual settles at a few times the delta norm and
+    consecutive delta norms differ by a small factor. `stats` says when one did.
+    `ef_meta` is stamped into the residual file; see `ErrorFeedbackState`.
     """
     reshard_fsdp_modules(model_parts)
     use_int8 = dtype == "int8"
@@ -1595,6 +1708,9 @@ def stream_gather_delta(
     ef_in: TensorFile | None = None
     ef_out: TensorWriter | None = None
     ef_scale = float(ef_beta)
+    ef_history: list[float] = []
+    ef_capped = 0.0
+    ef_carried_norm = 0.0
     ef_target = Path(ef_path) if (use_sparseloco and ef_path is not None and is_writer) else None
     if ef_target is not None and ef_out_path is None:
         ef_out_path = ef_target.with_suffix(ef_target.suffix + EF_STAGED_SUFFIX)
@@ -1622,12 +1738,31 @@ def stream_gather_delta(
                 except (KeyError, TypeError, ValueError):
                     age = 1
                 ef_scale = float(ef_beta) ** max(1, age)
+                try:
+                    ef_history = [float(x) for x in ef_in.meta.get("delta_norms", [])
+                                  if math.isfinite(float(x)) and float(x) > 0.0][-EF_HISTORY:]
+                    ef_carried_norm = float(ef_in.meta.get("norm", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    ef_history, ef_carried_norm = [], 0.0
+                if (ef_max_ratio > 0.0 and len(ef_history) >= EF_MIN_HISTORY
+                        and math.isfinite(ef_carried_norm)):
+                    limit = float(ef_max_ratio) * _median(ef_history)
+                    if ef_carried_norm * ef_scale > limit > 0.0:
+                        logger.warning(
+                            "the error-feedback residual of round %s has norm %.4g, "
+                            "more than %gx the median delta norm of the last %d "
+                            "rounds (%.4g); scaling it to that before adding it",
+                            ef_in.meta.get("round"), ef_carried_norm * ef_scale,
+                            ef_max_ratio, len(ef_history), _median(ef_history))
+                        ef_scale *= limit / (ef_carried_norm * ef_scale)
+                        ef_capped = 1.0
             if ef_out_path is not None:
                 ef_out = TensorWriter(
                     ef_out_path,
                     meta={"kind": "error_feedback", "round": int(base_round),
                           "cluster": cluster, "block": int(sparse_block),
-                          "k": int(sparse_k), "beta": float(ef_beta)},
+                          "k": int(sparse_k), "beta": float(ef_beta),
+                          **(ef_meta or {})},
                 )
         except BaseException:
             writer.abort()
@@ -1636,6 +1771,7 @@ def stream_gather_delta(
             raise
     delta_sq = 0.0
     base_sq = 0.0
+    residual_sq = 0.0
     nonfinite_key: str | None = None
     try:
         with TensorFile(reference_path) as reference:
@@ -1654,17 +1790,27 @@ def stream_gather_delta(
                 del base
                 tensor_sq = _sum_sq(difference)
                 delta_sq += tensor_sq
+                if nonfinite_key is not None:
+                    continue
+                if not math.isfinite(tensor_sq):
+                    nonfinite_key = key
+                    writer.abort()
+                    if ef_out is not None:
+                        ef_out.abort()
+                    continue
                 if use_sparseloco:
-                    if nonfinite_key is not None:
-                        continue
-                    if not math.isfinite(tensor_sq):
-                        nonfinite_key = key
-                        writer.abort()
-                        if ef_out is not None:
-                            ef_out.abort()
-                        continue
+                    carried = None
                     if ef_in is not None and key in ef_in:
-                        carried = ef_in.get(key)
+                        try:
+                            carried = ef_in.get(key)
+                        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+                            # A file whose footer is whole and whose data is not. It
+                            # raised here every round, after the phase had trained,
+                            # until someone deleted the file by hand.
+                            logger.error(
+                                "error-feedback residual for %r cannot be read (%s); "
+                                "ignoring it", key, exc)
+                    if carried is not None:
                         if tuple(carried.shape) != tuple(difference.shape):
                             logger.warning(
                                 "error-feedback residual for %r has shape %s, the "
@@ -1681,7 +1827,10 @@ def stream_gather_delta(
                         key, difference, block=sparse_block, k=sparse_k, inplace=True,
                     )
                     if ef_out is not None:
-                        ef_out.add(key, residual.to(ef_dtype))
+                        stored = residual.to(ef_dtype)
+                        residual_sq += _sum_sq(stored)
+                        ef_out.add(key, stored)
+                        del stored
                 elif use_int8:
                     writer.add_quantized_int8(key, difference)
                 else:
@@ -1707,12 +1856,37 @@ def stream_gather_delta(
         return None, stats
     if nonfinite_key is not None:
         logger.error(
-            "the delta is non-finite (first at %r); no sparse delta and no residual "
+            "the delta is non-finite (first at %r); no delta and no residual "
             "were written", nonfinite_key)
         return None, stats
     path = writer.close()
     if ef_out is not None:
+        outlier = (
+            ef_outlier_factor > 0.0 and len(ef_history) >= EF_MIN_HISTORY
+            and delta_norm > float(ef_outlier_factor) * _median(ef_history))
+        if outlier:
+            # Uploaded like any delta; not banked. The file still exists, empty, so
+            # the history the next rounds are judged against survives this one.
+            logger.error(
+                "this round's delta has norm %.4g, more than %gx the median of the "
+                "last %d rounds (%.4g): its unsent remainder is NOT carried into "
+                "later rounds, and the remainder carried so far is dropped with it",
+                delta_norm, ef_outlier_factor, len(ef_history), _median(ef_history))
+            meta = dict(ef_out.meta)
+            ef_out.abort()
+            ef_out = TensorWriter(ef_out_path, meta=meta)
+            ef_out.meta.update({"delta_norms": ef_history, "norm": 0.0,
+                                "outlier_round": int(base_round)})
+            stats["ef_outlier"] = 1.0
+        else:
+            ef_out.meta.update({
+                "delta_norms": (ef_history + [delta_norm])[-EF_HISTORY:],
+                "norm": residual_sq**0.5})
         ef_out.close()
+        stats["ef_norm"] = 0.0 if outlier else residual_sq**0.5
+        stats["ef_carried_norm"] = ef_carried_norm * ef_scale if ef_in is not None else 0.0
+        if ef_capped:
+            stats["ef_capped"] = 1.0
     return path, stats
 
 

@@ -33,7 +33,14 @@ dry, so FedMom kept averaging untouched weights while the log showed zero failur
 
 from __future__ import annotations
 
+import atexit
+import json
 import math
+import os
+import socket
+import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -41,15 +48,17 @@ import torch
 import torch.distributed as dist
 
 from .. import fedproto as proto
+from .. import sparseround
 from ..delta import (
     BlobClient,
     ErrorFeedbackState,
+    ef_identity,
     stream_apply_global,
     stream_gather_delta,
     stream_write_full,
 )
 from ..logging_utils import get_logger
-from ..tensorio import apply_delta_file
+from ..tensorio import TensorFile, TensorWriter, apply_delta_file
 from .trainer import FederatedTrainer
 
 logger = get_logger("pww.titan.round_client")
@@ -67,6 +76,173 @@ that included THIS cluster's delta (negative if none). It is what tells a site u
 sparse uploads whether the residual of its previous delta may be carried forward; see
 `delta.ErrorFeedbackState`. A central node that does not send it leaves the site to
 infer the answer from the merge counter."""
+
+
+RUN_INSTANCE = getattr(proto, "RUN_INSTANCE", "pww_run_instance")
+"""Round-config key, central node -> cluster: the identity of the global state this
+round belongs to (a new one for every fresh model, kept across a server restart).
+Used to tell a residual of this run from one a previous run left in the same dump
+folder. A central node that does not send it is asked once over `GET /run` instead
+(`set_run_identity`)."""
+
+
+class StagingBusy(RuntimeError):
+    """Another live process owns this staging directory."""
+
+
+class StagingLock:
+    """One process per staging directory, enforced.
+
+    The staging directory holds the cached global model, the outgoing delta and the
+    error-feedback residual, all under names fixed by run, round and cluster. Two
+    processes in it -- two replicas given one dump folder, or one job launched twice
+    -- write the same `.tmp` files and rename over each other's results. Measured:
+    one of them applied a global delta to a half-written model, trained from that,
+    and uploaded a finite delta 350 times the normal norm, which was merged (held-out
+    loss 1.5 -> 8.0); with one cluster id the two also consumed each other's
+    residual. Nothing failed at the time.
+
+    `owner.lock` names the owner: host, pid, cluster and a token unique to this
+    object. A second process finds it and refuses to start, at once when the owner is
+    a live pid on this host, and otherwise after waiting out `stale_s` for a lock that
+    is still being refreshed (the owner touches it every `beat_s`). A lock whose
+    owner is gone -- dead pid here, or not refreshed for `stale_s` from another host,
+    which is what a requeued job finds -- is taken over. `check` is called before
+    anything is written each round: an owner that finds another token there stops
+    instead of writing into a directory that is no longer its own.
+    """
+
+    NAME = "owner.lock"
+
+    def __init__(self, directory: Path, cluster: str, *, beat_s: float = 20.0,
+                 stale_s: float = 120.0):
+        self.path = Path(directory) / self.NAME
+        self.beat_s, self.stale_s = float(beat_s), float(stale_s)
+        self.record = {"token": uuid.uuid4().hex, "pid": os.getpid(),
+                       "host": socket.gethostname(), "cluster": cluster,
+                       "started": time.time()}
+        self._held = False
+        self._stop = threading.Event()
+
+    def _read(self) -> dict | None:
+        try:
+            raw = json.loads(self.path.read_text())
+            return raw if isinstance(raw, dict) else {}
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            return {}
+
+    def _write_new(self) -> bool:
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            return False
+        with os.fdopen(fd, "w") as handle:
+            handle.write(json.dumps(self.record))
+        return True
+
+    def _take_over(self) -> bool:
+        staging = self.path.with_name(f"{self.NAME}.{self.record['token']}")
+        staging.write_text(json.dumps(self.record))
+        os.replace(staging, self.path)
+        # Two processes can both decide the old owner is gone; the later rename wins
+        # and the earlier one has to notice.
+        time.sleep(0.2)
+        return (self._read() or {}).get("token") == self.record["token"]
+
+    def _owner_alive_here(self, holder: dict) -> bool | None:
+        """True/False for a holder on this host; None when it is on another one."""
+        if holder.get("host") != self.record["host"]:
+            return None
+        try:
+            pid = int(holder.get("pid", -1))
+        except (TypeError, ValueError):
+            return False
+        if pid == os.getpid():
+            return False              # an earlier client of this same process
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except (PermissionError, OSError):
+            return True
+        return True
+
+    def acquire(self) -> "StagingLock":
+        deadline = time.monotonic() + self.stale_s + 2 * self.beat_s
+        announced = False
+        while True:
+            if self._write_new():
+                break
+            holder = self._read()
+            if holder is None:
+                continue
+            alive = self._owner_alive_here(holder)
+            try:
+                age = time.time() - self.path.stat().st_mtime
+            except OSError:
+                continue
+            who = (f"pid {holder.get('pid')} on {holder.get('host')} "
+                   f"(cluster {holder.get('cluster')!r})")
+            if alive is True:
+                raise StagingBusy(
+                    f"{self.path.parent} is in use by {who}, which is running. Two "
+                    f"processes in one staging directory overwrite each other's "
+                    f"model, delta and residual files. Give every job its own "
+                    f"job.dump_folder (and its own cluster id: --replica a / b).")
+            if alive is False or age > self.stale_s:
+                if self._take_over():
+                    logger.warning("took over the staging directory lock left by %s "
+                                   "(%.0fs old)", who, age)
+                    break
+                continue
+            if time.monotonic() >= deadline:
+                raise StagingBusy(
+                    f"{self.path.parent} is in use by {who}: its lock was refreshed "
+                    f"{age:.0f}s ago and has been kept fresh for {self.stale_s:.0f}s. "
+                    f"Give every job its own job.dump_folder.")
+            if not announced:
+                announced = True
+                logger.warning(
+                    "%s holds the staging directory lock (refreshed %.0fs ago); "
+                    "waiting up to %.0fs for it to go stale, as it does when that "
+                    "job has ended", who, age, self.stale_s)
+            time.sleep(min(2.0, self.beat_s))
+        self._held = True
+        threading.Thread(target=self._beat, daemon=True).start()
+        atexit.register(self.release)
+        return self
+
+    def _beat(self) -> None:
+        while not self._stop.wait(self.beat_s):
+            try:
+                if (self._read() or {}).get("token") != self.record["token"]:
+                    return
+                os.utime(self.path)
+            except OSError:
+                pass
+
+    def check(self) -> None:
+        holder = self._read()
+        if not self._held or (holder or {}).get("token") != self.record["token"]:
+            self._held = False
+            raise StagingBusy(
+                f"{self.path.parent} is no longer this process's: owner.lock now names "
+                f"pid {(holder or {}).get('pid')} on {(holder or {}).get('host')} "
+                f"(cluster {(holder or {}).get('cluster')!r}). Stopping before "
+                f"writing into a staging directory another process is using.")
+
+    def release(self) -> None:
+        self._stop.set()
+        if not self._held:
+            return
+        self._held = False
+        try:
+            if (self._read() or {}).get("token") == self.record["token"]:
+                self.path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class DiLoCoRoundClient:
@@ -105,6 +281,14 @@ class DiLoCoRoundClient:
                 f"got {self.sparse_k}")
         if not 0.0 <= self.ef_beta <= 1.0:
             raise ValueError(f"ef_beta must be in [0, 1], got {self.ef_beta}")
+        # Bounds on the residual; see `delta.stream_gather_delta`. 0 turns one off.
+        self.ef_max_ratio = float(getattr(cfg, "ef_max_ratio", 64.0))
+        self.ef_outlier_factor = float(getattr(cfg, "ef_outlier_factor", 10.0))
+        if self.ef_max_ratio < 0.0 or self.ef_outlier_factor < 0.0:
+            raise ValueError("ef_max_ratio and ef_outlier_factor must be >= 0")
+        self._run_identity = ""
+        self._ef_identity: dict[str, Any] = {}
+        self._last_feedback: ErrorFeedbackState | None = None
         self.cluster_id = (
             federated.job_config.darl.cluster_id or federated.job_config.darl.site or "pww"
         )
@@ -115,6 +299,13 @@ class DiLoCoRoundClient:
         self._cached_round = -1
         self._marks_pending = False
         self.done = False
+        # Before anything is staged: a second process in this directory must fail
+        # here, at start-up, not after it has trained a phase from a damaged file.
+        self._staging_lock = StagingLock(
+            self._staging_dir(), self.cluster_id,
+            beat_s=float(getattr(cfg, "staging_lock_beat_s", 20.0)),
+            stale_s=float(getattr(cfg, "staging_lock_stale_s", 120.0)),
+        ).acquire()
         logger.info(
             "cluster %r (weights move out of band; the model is never gathered whole)",
             self.cluster_id,
@@ -157,10 +348,31 @@ class DiLoCoRoundClient:
         # A central node that settles DARL commits sends a tag with every round. This
         # round's blocks are then marked pending, and the central node commits them
         # when it merges the update. Without the tag the commit is final, as before.
+        self._staging_lock.check()
         tag = config.get(proto.DARL_TAG)
         self._marks_pending = tag is not None
         self.federated.set_pending_tag(None if tag is None else int(tag))
-        return self._fit_blob(config)
+        tokens, metrics = self._fit_blob(config)
+        self._sparse_metrics(metrics)
+        return tokens, metrics
+
+    def set_run_identity(self, identity: str) -> None:
+        """What `GET /run` says this run is; see `RUN_INSTANCE`."""
+        self._run_identity = str(identity or "")
+
+    def result_not_accepted(self, server_round: int) -> None:
+        """The central node refused this round's result (it arrived after the round
+        had closed), so the uploaded delta will not be merged.
+
+        The round config of the next round says the same thing when the central
+        node sends `pww_delta_merged_round`; one that does not would leave the site
+        to infer "merged" from the merge counter having moved, which is exactly
+        wrong here: the round merged, without this site.
+        """
+        logger.warning("round %d: the central node did not accept this cluster's "
+                       "result; its delta counts as not merged", server_round)
+        if self._last_feedback is not None:
+            self._last_feedback.discard_pending()
 
     def _apply_round_length(self, config: dict) -> int:
         """Adopt the server's per-round H, if it sent one. Returns what was applied.
@@ -289,7 +501,25 @@ class DiLoCoRoundClient:
         sharing a dump folder cannot read each other's.
         """
         name = f"{proto.sanitise(run_id, 'run')}-ef-{proto.sanitise(self.cluster_id, 'cluster')}.pww"
-        return ErrorFeedbackState(self._staging_dir() / name, max_age=self.ef_max_age)
+        return ErrorFeedbackState(self._staging_dir() / name, max_age=self.ef_max_age,
+                                  identity=self._ef_identity)
+
+    def _wire_copy(self, source: Path, target: Path, round_index: int) -> None:
+        """`source` as the central node publishes it: every tensor in bfloat16.
+
+        The seeding cluster used to keep its own float32 initial weights as "global
+        round 0" and apply the round-1 global delta to that. The central node takes
+        that delta against the model the sites hold, which is bf16(init), so the
+        seeder was off by the rounding of every weight from then on -- and stayed
+        off, drifting further each round, because the closed-loop delta re-sends the
+        rounding remainder of the central node's own bf16 file every round: a site
+        in step rounds it away again, a site out of step accumulates it (measured
+        4.5% of the model norm after 320 rounds, until the process was restarted).
+        """
+        with TensorFile(source) as reader, TensorWriter(
+                target, meta={"round": int(round_index), "kind": "global"}) as writer:
+            for key in reader.keys:
+                writer.add(key, reader.get(key, torch.float32).to(torch.bfloat16))
 
     @staticmethod
     def _merged_round(config: dict) -> int | None:
@@ -311,6 +541,10 @@ class DiLoCoRoundClient:
             raise RuntimeError("blob transport round carried no global blob name")
         target_round = int(config.get(proto.ROUND, -1))
         staging = self._staging_dir()
+        followed = self._fetch_sparse(config, staging, target_round)
+        self._drop_own_uploads(config, staging, target_round)
+        if followed is not None:
+            return followed
         target = staging / name
         if name == self._cached_global and target.is_file():
             logger.info("reusing %s already staged at %s", name, target)
@@ -358,6 +592,119 @@ class DiLoCoRoundClient:
         self._cached_round = target_round
         return target
 
+    # --- following the model by sparse rounds ----------------------------------
+
+    _sparse_reference: "sparseround.SiteReference | None" = None
+
+    def _own_upload(self, run_id: str, base_round: int) -> Path:
+        return self._staging_dir() / proto.delta_blob(run_id, base_round, self.cluster_id)
+
+    def _drop_own_uploads(self, config: dict, staging: Path, target_round: int) -> None:
+        """Remove this cluster's kept uploads once the model of `target_round` has
+        been reached: every round they were part of has been applied by now."""
+        run_id = str(config.get(proto.RUN_ID, "pww"))
+        marker = f"{proto.sanitise(run_id, 'run')}-delta-r"
+        suffix = f"-{proto.sanitise(self.cluster_id, 'cluster')}.pww"
+        for entry in staging.glob(f"{marker}*{suffix}"):
+            number = entry.name[len(marker):-len(suffix)]
+            if number.isdigit() and int(number) < target_round:
+                entry.unlink(missing_ok=True)
+
+    def _fetch_sparse(self, config: dict, staging: Path, target_round: int) -> Path | None:
+        """Reach the round's model by applying sparse rounds to this site's float32
+        copy, when the central node holds the model that way. None when it does
+        not, or when that failed and the full model is to be downloaded instead.
+
+        The copy is one file in the staging directory, updated where it lies, and
+        it is what every rank then reads (`pww.sparseround.SiteReference`). What
+        is downloaded per round is the other sites' uploads and a manifest; this
+        cluster's own part of the round is applied from the upload it kept.
+        """
+        self._sparse_reference = None
+        try:
+            if int(config.get(proto.SPARSE_ROUND, -1)) != target_round or target_round < 0:
+                return None
+            base_round = int(config[proto.SPARSE_BASE])
+            log_from = int(config[proto.SPARSE_LOG_FROM])
+        except (KeyError, TypeError, ValueError):
+            return None
+        run_id = str(config.get(proto.RUN_ID, "pww"))
+        instance = str(config.get(proto.SPARSE_INSTANCE, ""))
+        stem = (f"{proto.sanitise(run_id, 'run')}-sref-"
+                f"{proto.sanitise(self.cluster_id, 'cluster')}")
+        reference = sparseround.SiteReference(staging, stem)
+        if (reference.path.name == self._cached_global and self._cached_round == target_round
+                and reference.load() and reference.round == target_round):
+            logger.info("reusing %s already at round %d", reference.path.name, target_round)
+            self._sparse_reference = reference
+            return reference.path
+
+        announced = None
+        round_text, _, digest = str(config.get(proto.SPARSE_DIGEST, "")).partition(":")
+        if digest and round_text.lstrip("-").isdigit():
+            announced = (int(round_text), digest)
+        dense = None
+        if self._cached_global and self._cached_global != reference.path.name \
+                and (staging / self._cached_global).is_file():
+            # After a dense round the file this site holds is the base itself.
+            dense = (staging / self._cached_global, self._cached_round)
+        client = self._client_for(config)
+        started = time.monotonic()
+        try:
+            info = sparseround.sync_reference(
+                reference,
+                target_round=target_round, base_round=base_round, log_from=log_from,
+                instance=instance, fetch=client.get,
+                base_blob=proto.global_blob(run_id, base_round),
+                manifest_blob=lambda n: proto.sparse_manifest_blob(run_id, n),
+                upload_blob=lambda n, c: proto.sparse_upload_blob(run_id, n, c),
+                workdir=staging, cluster=self.cluster_id,
+                own_upload=lambda base: self._own_upload(run_id, base),
+                local_model=dense, announced=announced,
+                force=str(config.get(proto.SPARSE_RESYNC, "")) == "1",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "could not follow round %d by sparse rounds (%s: %s); falling back to "
+                "the full model", target_round, type(exc).__name__, exc)
+            for leftover in staging.glob("*.part-sync"):
+                leftover.unlink(missing_ok=True)
+            return None
+        if dense is not None and dense[0] != reference.path:
+            dense[0].unlink(missing_ok=True)
+        self._cached_global = reference.path.name
+        self._cached_round = target_round
+        self._sparse_reference = reference
+        if info.get("resynced"):
+            logger.warning(
+                "rebuilt the model copy from the base (%s)",
+                info.get("problem", "no usable copy"))
+        merged = self._merged_round(config)
+        if info["rounds"] and merged is not None:
+            # The manifest names the clusters of a round, and the central node says
+            # per cluster which of its deltas was merged last. The error-feedback
+            # residual is settled by the second; the two must tell the same story.
+            in_last = info.get("merged_base_round") == target_round - 1
+            if in_last != (merged == target_round - 1):
+                logger.error(
+                    "round %d: the manifest %s this cluster's delta, the central "
+                    "node says its last merged delta is of round %d",
+                    target_round, "includes" if in_last else "does not include", merged)
+        logger.info(
+            "reached round %d by %d sparse round(s) in %.1fs: %s downloaded, %d of "
+            "this cluster's own uploads applied from disk",
+            target_round, info["rounds"], time.monotonic() - started,
+            f"{info['bytes']:,} bytes", info["own_reused"])
+        return reference.path
+
+    def _sparse_metrics(self, metrics: dict) -> None:
+        """Tell the central node this site follows sparse rounds, and which model
+        it trained from (see `fedproto.REF_DIGEST`)."""
+        metrics[proto.SPARSE_OK] = 1
+        reference = self._sparse_reference
+        if reference is not None and reference.round is not None:
+            metrics[proto.REF_DIGEST] = f"{reference.round}:{reference.digest()}"
+
     def _fit_blob(self, config: dict) -> tuple[int, dict]:
         base_round = int(config.get(proto.ROUND, 0))
         run_id = str(config.get(proto.RUN_ID, "pww"))
@@ -373,7 +720,12 @@ class DiLoCoRoundClient:
             # Settled before the phase rather than after it: the previous round's
             # residual is either promoted or gone by the time this one is written,
             # so scratch never holds three of them.
+            instance = str(config.get(RUN_INSTANCE, "") or self._run_identity)
+            self._ef_identity = ef_identity(
+                self.trainer.model_parts, run=f"{run_id}|{instance}",
+                cluster=self.cluster_id, block=self.sparse_block, k=self.sparse_k)
             error_feedback = self._error_feedback(run_id)
+            self._last_feedback = error_feedback
             carried = error_feedback.begin_round(base_round, self._merged_round(config))
             if carried is not None:
                 logger.info("carrying the error-feedback residual of round %d into "
@@ -394,7 +746,11 @@ class DiLoCoRoundClient:
                 meta={"cluster": self.cluster_id, "round": base_round},
             )
             self._client_for(config).put(init_name, reference)
-            self._cached_global = init_name
+            # What the other sites will download as round 0, not the float32 file
+            # itself: the base the next round's global delta is applied to.
+            held_name = f"{init_name}.wire"
+            self._wire_copy(reference, staging / held_name, base_round)
+            self._cached_global = held_name
             self._cached_round = base_round
             seeded = True
             logger.info("seeded the global model from this cluster's initial weights")
@@ -422,7 +778,13 @@ class DiLoCoRoundClient:
             ef_beta=self.ef_beta,
             sparse_block=self.sparse_block,
             sparse_k=self.sparse_k,
+            ef_meta=self._ef_identity if error_feedback is not None else None,
+            ef_max_ratio=self.ef_max_ratio,
+            ef_outlier_factor=self.ef_outlier_factor,
         )
+        if seeded:
+            # The float32 seed was this round's reference and nothing reads it again.
+            Path(reference).unlink(missing_ok=True)
 
         metrics = self._round_metrics(result, drift, base_round)
         if local_eval:
@@ -446,8 +808,8 @@ class DiLoCoRoundClient:
             return 0, metrics
 
         if written is None:
-            # The sparse encoder refused a non-finite delta although the phase's loss
-            # was finite. Same answer as a diverged phase: nothing to merge.
+            # The encoder refused a non-finite delta although the phase's loss was
+            # finite. Same answer as a diverged phase: nothing to merge.
             logger.warning(
                 "round %d produced a non-finite delta; reporting 0 tokens and not "
                 "uploading it", base_round)
@@ -455,20 +817,26 @@ class DiLoCoRoundClient:
                 error_feedback.discard_staged()
             return 0, metrics
 
+        self._staging_lock.check()
         try:
             self._client_for(config).put(delta_name, delta_path)
         except BaseException:
-            # Not uploaded, so its residual must never be carried forward.
+            # Not uploaded, so its residual must never be carried forward -- and the
+            # delta itself is of no further use: a model-sized file per failed
+            # upload was left in staging.
             if error_feedback is not None:
                 error_feedback.discard_staged()
+            delta_path.unlink(missing_ok=True)
             raise
         if error_feedback is not None:
             # Uploaded, not yet merged: the next round's config decides.
             error_feedback.mark_uploaded()
         metrics[proto.DELTA_BLOB] = delta_name
         # The staged delta is the server's now; keeping it would grow the site's
-        # scratch by one model per round.
-        delta_path.unlink(missing_ok=True)
+        # scratch by one model per round. Where rounds can be sparse it is kept
+        # until the next one, which applies it from here (`_fetch_sparse`).
+        if str(config.get(proto.SPARSE, "")) != "1":
+            delta_path.unlink(missing_ok=True)
 
         self._log_round(result, drift["drift_ratio"], base_round)
         return int(result["tokens"]), metrics
@@ -588,6 +956,7 @@ class DiLoCoRoundClient:
             )
 
     def stop_workers(self) -> None:
+        self._staging_lock.release()
         self._broadcast(CMD_STOP)
 
     def keepalive(self) -> None:

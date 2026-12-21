@@ -60,6 +60,37 @@ DELTA_MERGED_ROUND = "pww_delta_merged_round"
 if none has been. A cluster whose delta for round N was left out of the merge (late,
 stale, refused) keeps the value it had, so it can tell its delta was not applied."""
 
+SPARSE = "pww_sparse"
+"""'1' when the central node may record rounds as sparse rounds (`central.sparselog`).
+A site that understands them keeps its last upload until the next round, to apply
+its own part of that round without downloading it."""
+
+SPARSE_ROUND = "pww_sparse_round"
+"""Present, and equal to ROUND, when the global model is held as a base plus a log
+of sparse rounds. A site that knows how reaches ROUND by applying the manifests of
+the rounds it is missing to its own float32 copy; GLOBAL_BLOB is then only there
+for sites that do not, and exists only when one of them is in the round."""
+
+SPARSE_BASE = "pww_sparse_base"
+"""The round of the base model, published as `global_blob(run, SPARSE_BASE)`. A
+site with no usable copy downloads it and applies the rounds after it."""
+
+SPARSE_LOG_FROM = "pww_sparse_log_from"
+"""The oldest round whose manifest and uploads are still published. A site whose
+copy is at SPARSE_LOG_FROM - 1 or later catches up from where it is."""
+
+SPARSE_INSTANCE = "pww_sparse_instance"
+"""Identity of the global state the manifests belong to (`GlobalState.instance_id`)."""
+
+SPARSE_DIGEST = "pww_sparse_digest"
+"""'<round>:<digest>': the newest model digest the central node has computed
+(`sparseround.model_digest`). A site whose copy had another digest at that round
+discards it and builds it again from the base."""
+
+SPARSE_RESYNC = "pww_sparse_resync"
+"""Per cluster, '1': the digest this cluster reported was not the global model's;
+discard the copy and build it again from the base."""
+
 NEED_INIT = "pww_need_init"
 """'1' when the central node has no global model yet and this cluster should upload
 its freshly initialised weights to `INIT_BLOB` to become the starting point."""
@@ -120,6 +151,15 @@ BASE_ROUND = "pww_base_round"
 CLUSTER = "pww_cluster"
 """Which cluster produced it -- used for the membership record and for log lines."""
 
+SPARSE_OK = "pww_sparse_ok"
+"""1 from a site that can follow sparse rounds. A cluster that has never sent it is
+given a full model every round."""
+
+REF_DIGEST = "pww_ref_digest"
+"""'<round>:<digest>' of the float32 copy this site trained from, when it follows
+the model by sparse rounds. The central node merges only uploads whose digest is
+the global model's."""
+
 UPLOADED_INIT = "pww_uploaded_init"
 """'1' if this cluster wrote INIT_BLOB during a cold start."""
 
@@ -177,6 +217,21 @@ def global_blob(run_id: str, round_index: int) -> str:
 
 def global_delta_blob(run_id: str, round_index: int) -> str:
     return f"{sanitise(run_id, 'run')}-gdelta-r{int(round_index)}.pww"
+
+
+def sparse_manifest_blob(run_id: str, round_index: int) -> str:
+    """The manifest of the sparse round that produced model `round_index`."""
+    return f"{sanitise(run_id, 'run')}-sround-r{int(round_index)}.json"
+
+
+def sparse_upload_blob(run_id: str, round_index: int, cluster: str) -> str:
+    """One cluster's upload as merged into sparse round `round_index`. A name of
+    the central node's own: the cluster's `delta_blob` can be overwritten by a
+    late retry, and a manifest names exact bytes."""
+    return (
+        f"{sanitise(run_id, 'run')}-sround-r{int(round_index)}-"
+        f"{sanitise(cluster, 'cluster')}.pww"
+    )
 
 
 def init_blob(run_id: str) -> str:

@@ -550,7 +550,7 @@ def _transfer_allowance(strategy, config: dict, *, upload: bool) -> float:
     travel through a blob store this process can see.
     """
     blob_root = getattr(strategy, "blob_root", None)
-    name = str(config.get(proto.GLOBAL_BLOB, "") or "")
+    name = _model_blob(blob_root, config)
     if blob_root is None or not name:
         return 0.0
     try:
@@ -572,6 +572,25 @@ def _transfer_allowance(strategy, config: dict, *, upload: bool) -> float:
     return size * (2 if upload else 1) / rate
 
 
+def _model_blob(blob_root, config: dict) -> str:
+    """The model-sized blob a site of this round may have to download.
+
+    The round's global model; or, while the model is held as a base and a log of
+    sparse rounds and no full model of the round is published, the base, which
+    a joining site and one told to start over download.
+    """
+    name = str(config.get(proto.GLOBAL_BLOB, "") or "")
+    if blob_root is None or proto.SPARSE_ROUND not in config:
+        return name
+    try:
+        if name and (Path(blob_root) / name).is_file():
+            return name
+        return proto.global_blob(str(config.get(proto.RUN_ID, "") or ""),
+                                 int(config[proto.SPARSE_BASE]))
+    except (KeyError, OSError, TypeError, ValueError):
+        return name
+
+
 def _transferring(strategy, config: dict, outstanding) -> bool:
     """Whether a blob of this round is moving for a cluster still to report.
 
@@ -587,8 +606,10 @@ def _transferring(strategy, config: dict, outstanding) -> bool:
         return age is not None and age < TRANSFER_PROGRESS_S
 
     try:
-        for key in (proto.GLOBAL_BLOB, proto.GLOBAL_DELTA_BLOB):
-            name = str(config.get(key, "") or "")
+        names = [str(config.get(key, "") or "")
+                 for key in (proto.GLOBAL_BLOB, proto.GLOBAL_DELTA_BLOB)]
+        names.append(_model_blob(blob_root, config))
+        for name in names:
             if name and recent(seconds_since_read(blob_root, name)):
                 return True
         run_id = str(config.get(proto.RUN_ID, "") or "")
@@ -622,6 +643,12 @@ def _resync(strategy) -> None:
     try:
         state._recover()
         state._load_meta()
+        sparse = getattr(state, "sparse", None)
+        if sparse is not None:
+            # A sparse round is committed by its manifest; one that got that far
+            # is finished here, one that did not leaves nothing.
+            sparse.pause()
+            sparse.recover()
     except Exception:                                      # noqa: BLE001
         logger.exception("could not put the global state back after a failed merge; "
                          "a restart of this server will")

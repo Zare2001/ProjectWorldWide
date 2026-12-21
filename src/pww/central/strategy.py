@@ -59,6 +59,11 @@ base class and a few container types, and those are now local (`roundtypes.py`).
 from __future__ import annotations
 
 import math
+import os
+import re
+import shutil
+import threading
+import time
 from collections.abc import Callable
 from logging import ERROR, INFO, WARNING
 from pathlib import Path
@@ -133,6 +138,10 @@ class PWWFedMom:
         blob_url: str = "",
         run_id: str = "pww",
         keep_rounds: int = 1,
+        # Sparse rounds whose manifest and uploads stay published after the base
+        # has moved past them, so a site a few rounds behind catches up without
+        # downloading a model.
+        sparse_keep_rounds: int = 8,
         # eta = 1 for a round with a single contributor. See `_aggregate_blob`.
         solo_full_step: bool = True,
         # Outer momentum (beta) to apply on solo rounds when solo_full_step is True.
@@ -215,6 +224,8 @@ class PWWFedMom:
         self.blob_url = blob_url
         self.run_id = run_id
         self.keep_rounds = max(0, int(keep_rounds))
+        self.sparse_keep_rounds = max(1, int(sparse_keep_rounds))
+        self._sparse_publish_lock = threading.Lock()
 
         if state is None or self.blob_root is None or not blob_url:
             raise ValueError(
@@ -367,6 +378,10 @@ class PWWFedMom:
         Needs no client, so a run can start with zero live sites: the architecture
         arrives with the init blob the first cluster uploads.
         """
+        sparse = getattr(self.state, "sparse", None)
+        if sparse is not None:
+            # A new base is published from the thread that wrote it.
+            sparse.on_compacted = self._publish_sparse_base
         if self._has_global:
             logger.info("resuming at merge round %d from durable state", self.merge_round)
             # Ensure the resumed global blob is published in blob_root in case
@@ -481,7 +496,89 @@ class PWWFedMom:
         else:
             config[proto.NEED_INIT] = "1"
             config[proto.INIT_BLOB] = proto.init_blob(self.run_id)
+        self._attach_sparse(config)
         return config
+
+    def _attach_sparse(self, config: dict[str, Scalar]) -> None:
+        """Say how the model of this round can be reached by sparse rounds."""
+        sparse = getattr(self.state, "sparse", None)
+        if sparse is None or not self._has_global:
+            return
+        if sparse.enabled:
+            config[proto.SPARSE] = "1"
+        if not sparse.active:
+            return
+        current = self.merge_round
+        with sparse.lock:
+            base_round, since = sparse.base_round, sparse.since
+            newest = sparse.latest_digest()
+        # The oldest round a site can catch up from: every manifest from there to
+        # the current round is still in the store.
+        log_from = current + 1
+        floor = max(since, min(base_round + 1, current - self.sparse_keep_rounds + 1), 1)
+        while log_from - 1 >= floor and (
+                self.blob_root / proto.sparse_manifest_blob(self.run_id, log_from - 1)
+        ).is_file():
+            log_from -= 1
+        if log_from > base_round + 1 or not (
+                self.blob_root / proto.global_blob(self.run_id, base_round)).is_file():
+            # Not publishable as base + log right now (a base still being hashed
+            # into the store): sites take the full model this round.
+            return
+        config[proto.SPARSE_ROUND] = current
+        config[proto.SPARSE_BASE] = base_round
+        config[proto.SPARSE_LOG_FROM] = log_from
+        config[proto.SPARSE_INSTANCE] = self.state.instance_id
+        if newest is not None:
+            config[proto.SPARSE_DIGEST] = f"{newest[0]}:{newest[1]}"
+
+    def _note_sparse_failures(self, failures) -> None:
+        """A cluster whose round failed on its side is served a full model next.
+
+        It may have failed because it could not follow the sparse rounds, and the
+        full model is published only for clusters not known to follow them. A
+        cluster that just went quiet (killed at walltime) keeps its standing: when
+        it returns it catches up from the log or the base like any other.
+        """
+        sparse = getattr(self.state, "sparse", None)
+        if sparse is None or not sparse.capable:
+            return
+        for failure in failures:
+            cluster, _, reason = str(failure).partition(": ")
+            if cluster in sparse.capable and not reason.startswith(
+                    ("stopped heartbeating", "no result within")):
+                sparse.capable.discard(cluster)
+                logger.log(WARNING,
+                    "cluster %r reported a failed round; it is given the full model "
+                    "next round instead of sparse rounds", cluster)
+
+    def _ensure_full_model(self, clients) -> None:
+        """Publish the whole model of this round if a client in it needs one.
+
+        While the model is held as base + log, `global_blob(run, round)` does not
+        exist: nobody who follows sparse rounds asks for it. A cluster that has
+        never said it can follow them (older code, or its first round here) is
+        served the old way, which means folding the log into the base now. The
+        cost is that compaction, on this round's path, every round such a cluster
+        takes part in.
+        """
+        sparse = getattr(self.state, "sparse", None)
+        if sparse is None or not sparse.active:
+            return
+        name = proto.global_blob(self.run_id, self.merge_round)
+        if (self.blob_root / name).is_file():
+            return
+        needy = [c.cid for c in clients if c.cid not in sparse.capable]
+        started = time.monotonic()
+        if needy:
+            sparse.compact(wait=True)
+        # Also when nobody needs the full model: a base a compaction has just
+        # written may not be in the store yet, and a joining site downloads it.
+        self._publish_sparse_base(sparse.base_round)
+        if needy:
+            logger.log(INFO,
+                "materialised the full model of round %d in %.1fs for %s",
+                self.merge_round, time.monotonic() - started, needy)
 
     def _attach_global_delta(self, config: dict[str, Scalar]) -> None:
         if self.blob_root is None or self.merge_round <= 0:
@@ -666,12 +763,19 @@ class PWWFedMom:
             )
 
         accums = self._dynamic_grad_accums(clients, server_round)
+        if self._has_global:
+            self._ensure_full_model(clients)
+            if proto.SPARSE_ROUND not in config:
+                self._attach_sparse(config)
+        sparse = getattr(self.state, "sparse", None)
         instructions = []
         for client in clients:
             # Per cluster, from the durable record: whether ITS last delta was merged.
             record = self.state.clusters.get(client.cid)
             own = {**config, proto.DELTA_MERGED_ROUND: (
                 record.last_merged_base_round if record is not None else -1)}
+            if sparse is not None and sparse.take_resync(client.cid):
+                own[proto.SPARSE_RESYNC] = "1"
             if client.cid in accums:
                 own[proto.GRAD_ACCUM] = accums[client.cid]
             instructions.append((client, FitIns(own)))
@@ -705,6 +809,8 @@ class PWWFedMom:
         )
         if self._eval_scheduled and self.eval_single_site and len(clients) > 1:
             clients = [self._fastest_client(clients)]
+        self._ensure_full_model(clients)
+        self._attach_sparse(config)
         logger.log(INFO, "Round %s: evaluating global model (merge %d, %s tokens) on %s",
             server_round, self.merge_round, f"{self.total_tokens:,}",
             [self._cid_to_cluster.get(c.cid, c.cid) for c in clients])
@@ -866,6 +972,7 @@ class PWWFedMom:
         self.all_exhausted = False
         if failures:
             self._log_failures(server_round, failures)
+            self._note_sparse_failures(failures)
         if not results:
             self._last_local_eval = None
             logger.log(WARNING,
@@ -1219,9 +1326,12 @@ class PWWFedMom:
             if not self._seed_from_results(results):
                 return metrics
 
+        sparse = getattr(self.state, "sparse", None)
         contributions: list[Contribution] = []
         for _, res in results:
             cluster = str(res.metrics.get(proto.CLUSTER, "unknown"))
+            if sparse is not None and str(res.metrics.get(proto.SPARSE_OK, "")) in ("1", "1.0"):
+                sparse.capable.add(cluster)
             blob = str(res.metrics.get(proto.DELTA_BLOB, ""))
             if not blob:
                 logger.log(WARNING, "cluster %r returned no delta blob; skipping", cluster)
@@ -1247,6 +1357,8 @@ class PWWFedMom:
                     steps=int(res.metrics.get(proto.STEPS, 0)),
                     base_round=int(res.metrics.get(proto.BASE_ROUND, -1)),
                     blob=blob,
+                    digest=self._recorded_digest(blob, path),
+                    ref_digest=str(res.metrics.get(proto.REF_DIGEST, "")),
                 )
             )
 
@@ -1369,9 +1481,95 @@ class PWWFedMom:
 
         publish_blob(target.parent, name, source)
 
+    def _recorded_digest(self, blob: str, path: Path) -> str:
+        """The digest the blob store recorded for an upload, '' if it has none."""
+        from .blobstore import read_sidecar
+
+        try:
+            found = read_sidecar(self.blob_root, blob, path.stat())
+        except OSError:
+            return ""
+        return found[0].digest if found is not None else ""
+
+    def _publish_sparse(self) -> None:
+        """Expose the rounds of the sparse log: each manifest, and each upload
+        under the name the manifest's round gives it. The uploads are the files
+        the sites sent, linked, never re-encoded."""
+        from .blobstore import read_sidecar, write_sidecar
+
+        sparse = self.state.sparse
+        with sparse.lock:
+            rounds = {number: manifest for number, (manifest, _) in sparse.rounds.items()}
+        for number in sorted(rounds):
+            manifest = rounds[number]
+            for site in manifest["sites"]:
+                cluster = site["cluster"]
+                name = proto.sparse_upload_blob(self.run_id, number, cluster)
+                target = self.blob_root / name
+                if target.is_file():
+                    continue
+                source = sparse.upload_path(number, cluster)
+                # The same file the cluster uploaded, so the digest the store
+                # took while receiving it is this blob's digest too.
+                uploaded = proto.delta_blob(self.run_id, number - 1, cluster)
+                known = None
+                try:
+                    if os.path.samefile(self.blob_root / uploaded, source):
+                        known = read_sidecar(self.blob_root, uploaded, source.stat())
+                except OSError:
+                    known = None
+                if known is not None:
+                    try:
+                        os.link(source, target)
+                        write_sidecar(self.blob_root, name, target.stat(), known[0], known[1])
+                        continue
+                    except OSError:
+                        target.unlink(missing_ok=True)
+                self._link_or_copy(source, target, name)
+            name = proto.sparse_manifest_blob(self.run_id, number)
+            if not (self.blob_root / name).is_file():
+                self._link_or_copy(sparse.manifest_path(number), self.blob_root / name, name)
+
+    def _publish_sparse_base(self, round_index: int) -> None:
+        """Expose the base of the sparse log as the full model of its round.
+
+        Called when a compaction has replaced the base, from its thread, and when
+        a full model is needed on the spot. The link is taken first and checked to
+        be the model of `round_index`, because the base can be replaced again
+        while this runs.
+        """
+        from ..tensorio import TensorFile
+
+        name = proto.global_blob(self.run_id, round_index)
+        with self._sparse_publish_lock:
+            if (self.blob_root / name).is_file():
+                return
+            held = self.blob_root / f".base-{round_index}.{os.getpid()}"
+            held.unlink(missing_ok=True)
+            try:
+                try:
+                    os.link(self.state.global_path, held)
+                except OSError:
+                    shutil.copyfile(self.state.global_path, held)
+                with TensorFile(held) as model:
+                    if int(model.meta.get("round", -1)) != int(round_index):
+                        return
+                self._link_or_copy(held, self.blob_root / name, name)
+            finally:
+                held.unlink(missing_ok=True)
+
     def _publish_global(self, round_index: int) -> None:
         """Expose the current global model (and optional int8 global delta) under
         this round's blob name(s), hard-linked rather than copied."""
+        sparse = getattr(self.state, "sparse", None)
+        if sparse is not None and sparse.active:
+            # Held as base + log: the rounds are published, and the base under the
+            # name of its own round. No full model of `round_index` exists unless
+            # the log is empty.
+            self._publish_sparse()
+            self._publish_sparse_base(sparse.base_round)
+            self._note_merge_reserve()
+            return
         name = proto.global_blob(self.run_id, round_index)
         self._link_or_copy(self.state.publish_path, self.blob_root / name, name)
         if (
@@ -1409,6 +1607,11 @@ class PWWFedMom:
             # merge wrote it.
             detail["momentum"] = size(state.momentum_path) or detail["global"]
         detail["wire"] = size(state.global_wire_path)
+        sparse = getattr(state, "sparse", None)
+        if sparse is not None and sparse.active:
+            # A compaction writes one new float32 model beside the base, and a
+            # dense round after sparse ones writes the wire copy again.
+            detail["wire"] = detail["wire"] or detail["global"] // 2
         if state.global_delta_wire:
             detail["global_delta"] = (size(state.global_delta_path)
                                       or int(getattr(state, "model_numel", 0)))
@@ -1443,6 +1646,16 @@ class PWWFedMom:
                 keep.add(proto.global_delta_blob(self.run_id, r))
         from .blobstore import forget_blob, seconds_since_read
 
+        sparse = getattr(self.state, "sparse", None)
+        sparse_from = None
+        if sparse is not None and sparse.active:
+            # The base, and every round after it or recent enough for a site a
+            # few rounds behind to catch up from.
+            keep.add(proto.global_blob(self.run_id, sparse.base_round))
+            sparse_from = min(sparse.base_round + 1,
+                              current_round - self.sparse_keep_rounds + 1)
+        sparse_name = re.compile(
+            "^" + re.escape(proto.sanitise(self.run_id, "run")) + r"-sround-r(\d+)[.-]")
         # A global model a site is still downloading stays for up to two more
         # rounds. The download is a request per part, so unlike a single GET it
         # does not survive the file being unlinked under it, and at 64 GB it
@@ -1465,6 +1678,14 @@ class PWWFedMom:
                 continue
             if entry.name in keep or entry.name in in_use:
                 continue
+            match = sparse_name.match(entry.name)
+            if match and sparse_from is not None and int(match.group(1)) >= sparse_from:
+                continue
+            if sparse_from is not None and "-global-r" in entry.name:
+                # A base a joining site may still be downloading.
+                idle = seconds_since_read(self.blob_root, entry.name)
+                if idle is not None and idle < self.PRUNE_READ_GRACE_S:
+                    continue
             try:
                 entry.unlink()
                 forget_blob(self.blob_root, entry.name)

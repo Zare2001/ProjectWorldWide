@@ -52,7 +52,9 @@ from typing import Any, Iterable
 import torch
 
 from ..logging_utils import get_logger
+from ..sparseround import apply_rounds
 from ..tensorio import TensorFile, TensorWriter, dtype_name, DTYPES
+from .sparselog import SparseLog
 
 logger = get_logger("pww.central.globalstate")
 
@@ -78,6 +80,12 @@ class Contribution:
     steps: int = 0
     base_round: int = -1
     blob: str = ""
+    # The chunked digest of the upload, when the caller already has it (the blob
+    # store records one for every upload); computed otherwise where it is needed.
+    digest: str = ""
+    # "<round>:<digest>" of the model the site trained from, as the site reports
+    # it when it follows the model by sparse rounds. See `sparselog`.
+    ref_digest: str = ""
 
 
 @dataclass
@@ -149,6 +157,9 @@ class GlobalState:
         storage_dtype: torch.dtype = torch.float32,
         wire_dtype: torch.dtype | None = None,
         global_delta_wire: bool = False,
+        sparse_rounds: bool = False,
+        sparse_compact_every: int = 8,
+        sparse_compact_bytes: int = 0,
     ):
         self.dir = Path(directory)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -168,8 +179,15 @@ class GlobalState:
         # last trained in, so "same run, resumed" and "a new run on the same
         # --run-id" are told apart (production leaves --run-id at "pww").
         self.instance_id = uuid.uuid4().hex[:12]
+        # Rounds of plain averaging over sparse uploads are recorded, not
+        # computed; see `sparselog`. Off unless asked for: with it a site holds
+        # the float32 model.
+        self.sparse = SparseLog(self, enabled=sparse_rounds,
+                                compact_every=sparse_compact_every,
+                                compact_bytes=sparse_compact_bytes)
         self._recover()
         self._load_meta()
+        self.sparse.recover()
 
     # --- paths ------------------------------------------------------------
 
@@ -193,6 +211,10 @@ class GlobalState:
         authoritative state), serves the half-size wire file while keeping full
         float32 precision in `global.pww` and `momentum.pww`.
         """
+        if self.sparse.active:
+            # The sites hold the float32 model, and this file is it only when
+            # the log is empty; `SparseLog.base_round` says which round it is.
+            return self.global_path
         if self.wire_dtype != self.storage_dtype and self.global_wire_path.is_file():
             return self.global_wire_path
         return self.global_path
@@ -266,6 +288,7 @@ class GlobalState:
             name: ClusterRecord.from_dict(record)
             for name, record in (raw.get("clusters") or {}).items()
         }
+        self.sparse.load_meta(raw.get("sparse"))
         logger.info(
             "resumed global state from %s: round %d, %d tensors, %s tokens, "
             "clusters %s",
@@ -274,6 +297,12 @@ class GlobalState:
         )
 
     def _meta_payload(self) -> dict:
+        payload = self._counters_payload()
+        if self.sparse.enabled or self.sparse.active:
+            payload["sparse"] = self.sparse.to_meta()
+        return payload
+
+    def _counters_payload(self) -> dict:
         return {
             "round": self.round,
             "global_step": self.global_step,
@@ -379,6 +408,7 @@ class GlobalState:
         do not correspond.
         """
         write_wire = self.wire_dtype != self.storage_dtype
+        self.sparse.forget()
         with TensorFile(path) as source, TensorWriter(
             self.global_path, meta={"round": 0, "kind": "global"}
         ) as out:
@@ -499,7 +529,13 @@ class GlobalState:
 
         admitted = self._admit(fresh)
         deltas = [handle for _, handle in admitted]
+        plan = None
         try:
+            admitted = self.sparse.check_references(admitted)
+            if not admitted:
+                raise MalformedContribution(
+                    f"no delta for round {self.round} was trained from the "
+                    f"published model; global model unchanged")
             started = time.monotonic()
             active_pairs: list[tuple[Contribution, TensorFile]] = list(admitted)
 
@@ -521,6 +557,23 @@ class GlobalState:
                         step_policy(cur_items))
 
                 try:
+                    if self.sparse.wants(
+                            cur_items, cur_deltas, eta=float(server_learning_rate),
+                            beta=float(server_momentum),
+                            outer_wd=float(outer_wd_factor),
+                            max_outer_rel=max_outer_rel):
+                        # Plain averaging over sparse uploads: nothing is
+                        # computed here, the round is its manifest.
+                        plan = self.sparse.plan(
+                            cur_items, cur_deltas, shares,
+                            max_outer_rel=max_outer_rel,
+                            max_weight_growth=max_weight_growth)
+                        clipped_tensors, peak_bytes = plan.clipped, 0
+                        fresh = cur_items
+                        break
+                    # A dense merge reads the base and the log and replaces both;
+                    # a compaction must not be doing the same underneath it.
+                    self.sparse.pause()
                     clipped_tensors, peak_bytes = self._merge_pass(
                         cur_items, cur_deltas, shares,
                         server_learning_rate=server_learning_rate,
@@ -592,10 +645,24 @@ class GlobalState:
             self.global_step += step_increment
 
         self.round += 1
-        # Commit point. Everything above only changed this object; the record makes
-        # the new round durable before any file is renamed (see `commit_path`).
-        self._write_json(self.commit_path, self._meta_payload())
-        self._promote()
+        if plan is not None:
+            # Commit point of a sparse round: its manifest (`SparseLog.commit`).
+            self.sparse.commit(plan)
+            logger.info(
+                "round %d recorded as a sparse round of %d cluster(s) in %.2fs "
+                "(base round %d + %d in the log, global_step=%d)",
+                self.round, len(fresh), time.monotonic() - started,
+                self.sparse.base_round, len(self.sparse.rounds), self.global_step)
+            self.sparse.maybe_compact()
+            return self.round
+        with self.sparse.lock:
+            self.sparse.before_dense_commit()
+            # Commit point. Everything above only changed this object; the record
+            # makes the new round durable before any file is renamed (see
+            # `commit_path`).
+            self._write_json(self.commit_path, self._meta_payload())
+            self._promote()
+            self.sparse.after_dense_commit()
 
         logger.info(
             "round %d merged from %d cluster(s) in %.1fs (peak ~%s, lr=%g, momentum=%g, "
@@ -722,10 +789,16 @@ class GlobalState:
                 readers.append(previous)
             # The model the sites hold now; see the closed loop below.
             held = (TensorFile(self.global_wire_path, direct=direct_io)
-                    if write_wire and write_gdelta
+                    if write_wire and write_gdelta and not self.sparse.active
                     and self.global_wire_path.is_file() else None)
             if held is not None:
                 readers.append(held)
+            # After sparse rounds the current model is the base with the log
+            # applied, and it is the model the sites hold, in float32.
+            replay = self.sparse.open_updates() if self.sparse.active else []
+            readers.extend(replay)
+            sites_hold_global = self.sparse.active
+            note_stats = self.sparse.enabled
 
             def open_sink(name: str, meta: dict[str, Any]) -> None:
                 writer = TensorWriter(staged[name], meta=meta)
@@ -745,6 +818,10 @@ class GlobalState:
 
             def merge_one(key: str) -> list[tuple[str, torch.Tensor, dict | None]] | None:
                 w_t = current.get(key, torch.float32)
+                if replay:
+                    if not w_t.is_contiguous():
+                        w_t = w_t.contiguous()
+                    apply_rounds(replay, key, w_t.reshape(-1))
 
                 # One accumulator for all contributors. A sparse delta is added
                 # entry by entry, never built as a dense tensor of its own.
@@ -831,11 +908,20 @@ class GlobalState:
                         f"{self.round} without modifying global state"
                     )
 
+                if note_stats:
+                    self.sparse.note_dense_stats(key, w_next)
                 outputs: list[tuple[str, torch.Tensor, dict | None]] = [
                     (GLOBAL_NAME, w_next.to(self.storage_dtype), None)]
                 if not share_momentum:
                     outputs.append((MOMENTUM_NAME, v_next.to(self.storage_dtype), None))
-                if write_gdelta and write_wire and held is not None:
+                if write_gdelta and write_wire and sites_hold_global:
+                    # The same closed loop as below, against the float32 model the
+                    # sites reached by sparse rounds: `w_t`, exactly.
+                    stored, extra, sent = _quantize_int8(torch.sub(w_next, w_t))
+                    outputs.append((GLOBAL_DELTA_WIRE_NAME, stored, extra))
+                    outputs.append(
+                        (GLOBAL_WIRE_NAME, w_t.add_(sent).to(self.wire_dtype), None))
+                elif write_gdelta and write_wire and held is not None:
                     # Closed loop. `held` is the model every site has:
                     # the wire file, which a new site downloads whole
                     # and a running site reaches by applying deltas.
