@@ -345,7 +345,8 @@ class RoundState:
             return True
 
     def wait_for_all(self, deadline: float, still_live=None, *,
-                     straggler_factor: float = 0.0, straggler_slack: float = 90.0) -> None:
+                     straggler_factor: float = 0.0, straggler_slack: float = 90.0,
+                     transferring=None) -> None:
         """Wait for every expected cluster, the deadline, or the last one going silent.
 
         `still_live` is what stops a dead site costing a full round_timeout: clients
@@ -361,6 +362,10 @@ class RoundState:
         reported, the rest get until `factor` times the round's duration so far for
         the slowest reporter, plus `slack` seconds; then the round closes without
         them, and their late result is refused like any other.
+
+        `transferring(outstanding)` exempts from that a cluster whose weights are
+        moving right now: a site on a slower link than the others, an hour into a
+        64 GB upload that is still advancing, is not hung.
         """
         opened = self.opened_at
         with self.lock:
@@ -376,7 +381,8 @@ class RoundState:
                     slowest = max((self.arrived.get(c, opened) for c in answered),
                                   default=opened) - opened
                     limit = opened + straggler_factor * slowest + straggler_slack
-                    if time.monotonic() >= limit:
+                    if time.monotonic() >= limit and not (
+                            transferring is not None and transferring(outstanding)):
                         for cluster in sorted(outstanding):
                             self.failures[cluster] = (
                                 f"no result {time.monotonic() - opened:.0f}s into the "
@@ -520,6 +526,80 @@ RESULTS_JOURNAL = "round-results.json"
 HOLD_FILE = "hold-clusters"
 """In the state directory: cluster ids, one per line, that get no new rounds."""
 EVAL_TIMEOUT_S = 600.0
+"""The work of an evaluation. Moving the model to the site is allowed for on top."""
+
+TRANSFER_FLOOR_RATE = 20.0 * 2**20
+"""Bytes/s a site's link is assumed to manage until the blob store has measured one:
+the rate below which the blob client itself calls a connection slow."""
+TRANSFER_PROGRESS_S = 60.0
+"""A transfer that moved bytes within this long is alive."""
+TRANSFER_EXTEND_S = 30.0
+"""How far a round's deadline moves each time it finds a live transfer."""
+
+
+def _transfer_allowance(strategy, config: dict, *, upload: bool) -> float:
+    """Seconds this round is given for moving its blobs, on top of its timeout.
+
+    The timeouts were constants sized for a 1.2 GB model, where the transfer is a
+    rounding error. At 32B the model alone is 64 GB -- 55 minutes at 20 MiB/s, twice
+    over for a fit round that also uploads -- against a round timeout of 30. So the
+    allowance is the bytes this round moves (the published global model down, and at
+    most as much again up) over half the rate of the slowest upload the blob store
+    has recently completed, or TRANSFER_FLOOR_RATE before it has seen one.
+    PWW_TRANSFER_RATE (bytes/s) overrides the rate. Zero when the weights do not
+    travel through a blob store this process can see.
+    """
+    blob_root = getattr(strategy, "blob_root", None)
+    name = str(config.get(proto.GLOBAL_BLOB, "") or "")
+    if blob_root is None or not name:
+        return 0.0
+    try:
+        size = (Path(blob_root) / name).stat().st_size
+    except (OSError, ValueError):
+        return 0.0
+    from .blobstore import observed_upload_rate
+
+    try:
+        rate = float(os.environ.get("PWW_TRANSFER_RATE", "") or 0.0)
+    except ValueError:
+        rate = 0.0
+    if rate <= 0:
+        observed = observed_upload_rate(blob_root)
+        rate = 0.5 * observed if observed else TRANSFER_FLOOR_RATE
+    # Under 2 MiB/s a site cannot take part at this model size at all; do not let
+    # one such measurement stretch every round to days.
+    rate = max(rate, 2.0 * 2**20)
+    return size * (2 if upload else 1) / rate
+
+
+def _transferring(strategy, config: dict, outstanding) -> bool:
+    """Whether a blob of this round is moving for a cluster still to report.
+
+    Read off the blob store's own files: the mark it refreshes while it serves the
+    round's global model, and the journal of each outstanding cluster's upload.
+    """
+    blob_root = getattr(strategy, "blob_root", None)
+    if blob_root is None:
+        return False
+    from .blobstore import seconds_since_read, seconds_since_upload_progress
+
+    def recent(age: float | None) -> bool:
+        return age is not None and age < TRANSFER_PROGRESS_S
+
+    try:
+        for key in (proto.GLOBAL_BLOB, proto.GLOBAL_DELTA_BLOB):
+            name = str(config.get(key, "") or "")
+            if name and recent(seconds_since_read(blob_root, name)):
+                return True
+        run_id = str(config.get(proto.RUN_ID, "") or "")
+        if not run_id:
+            return False
+        base_round = int(config.get(proto.ROUND, 0) or 0)
+        names = [proto.delta_blob(run_id, base_round, c) for c in outstanding]
+        names.append(proto.init_blob(run_id))
+        return any(recent(seconds_since_upload_progress(blob_root, n)) for n in names)
+    except (OSError, ValueError, TypeError):
+        return False
 
 REJOIN_GRACE_S = 45.0
 """How long a resumed server waits for the clusters of the last merge to reappear.
@@ -588,9 +668,28 @@ def run_rounds(strategy, manager: HttpClientManager, state: RoundState, *,
             clusters = sorted(state.expected)
         # An evaluation is seconds of work on one or a few sites with every other
         # site idle behind it, so it does not get the training round's timeout.
-        limit = round_timeout if kind == "fit" else min(round_timeout, EVAL_TIMEOUT_S)
-        state.wait_for_all(time.monotonic() + limit, still_live=manager.live,
-                           straggler_factor=straggler_factor)
+        # The timeout is for the work; the time to move the weights is added from
+        # their size, and a transfer still advancing at the deadline extends it.
+        allowance = _transfer_allowance(strategy, first, upload=kind == "fit")
+        limit = (round_timeout if kind == "fit"
+                 else min(round_timeout, EVAL_TIMEOUT_S)) + allowance
+
+        def moving(outstanding) -> bool:
+            return _transferring(strategy, first, outstanding)
+
+        deadline = time.monotonic() + limit
+        while True:
+            state.wait_for_all(deadline, still_live=manager.live,
+                               straggler_factor=straggler_factor,
+                               straggler_slack=90.0 + allowance, transferring=moving)
+            if time.monotonic() < deadline:
+                break
+            with state.lock:
+                outstanding = state.expected - set(state.results) - set(state.failures)
+            if not outstanding or not moving(outstanding):
+                break
+            deadline = time.monotonic() + TRANSFER_EXTEND_S
+            limit += TRANSFER_EXTEND_S
         with state.lock:
             got, bad = dict(state.results), dict(state.failures)
             missing = [c for c in clusters if c not in got and c not in bad]

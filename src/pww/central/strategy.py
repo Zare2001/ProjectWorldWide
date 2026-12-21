@@ -1357,20 +1357,17 @@ class PWWFedMom:
         return False
 
     def _link_or_copy(self, source: Path, target: Path, name: str) -> None:
-        if target.exists():
-            return
-        try:
-            import os
+        """Make `source` visible in the blob store as `name`, with its digest.
 
-            os.link(source, target)
-        except OSError:
-            import shutil
+        The digest is computed here, on several threads, and recorded before the
+        name exists. The store used to hash a published blob on the first request
+        for it, inside that request, on one core: 20 s for a 9 GB model and 2.5
+        minutes for a 64 GB one, behind a client that waits 15 s for a HEAD and then
+        asks again, starting the hash again.
+        """
+        from .blobstore import publish_blob
 
-            logger.log(WARNING,
-                "could not hard-link %s into the blob store; copying instead. "
-                "Put --state-dir and --blob-root on the same filesystem to avoid this.",
-                name)
-            shutil.copyfile(source, target)
+        publish_blob(target.parent, name, source)
 
     def _publish_global(self, round_index: int) -> None:
         """Expose the current global model (and optional int8 global delta) under
@@ -1384,6 +1381,45 @@ class PWWFedMom:
         ):
             dname = proto.global_delta_blob(self.run_id, round_index)
             self._link_or_copy(self.state.global_delta_path, self.blob_root / dname, dname)
+        self._note_merge_reserve()
+
+    def _note_merge_reserve(self) -> None:
+        """Tell the blob store how much of the volume the next merge needs.
+
+        A merge writes a new copy of every state file beside the old one before it
+        promotes any of them: the global model, the momentum buffer, the wire copy
+        and the int8 global delta. The store admitted uploads until 1 GiB was left,
+        so at scale the deltas took that room and every merge ended in ENOSPC. The
+        sizes are read off the files the last merge produced, so they are right for
+        whatever dtype and model this run uses.
+        """
+        from .blobstore import write_merge_reserve
+
+        state = self.state
+
+        def size(path: Path) -> int:
+            try:
+                return path.stat().st_size
+            except OSError:
+                return 0
+
+        detail = {"global": size(state.global_path)}
+        if self.server_momentum:
+            # Same shape and dtype as the global model, and absent until the first
+            # merge wrote it.
+            detail["momentum"] = size(state.momentum_path) or detail["global"]
+        detail["wire"] = size(state.global_wire_path)
+        if state.global_delta_wire:
+            detail["global_delta"] = (size(state.global_delta_path)
+                                      or int(getattr(state, "model_numel", 0)))
+        try:
+            write_merge_reserve(self.blob_root, sum(detail.values()), detail)
+        except OSError as exc:
+            logger.log(WARNING, "could not record the merge's disk reserve for the "
+                                "blob store: %s", exc)
+
+    # A blob the store served part of this recently is being downloaded.
+    PRUNE_READ_GRACE_S = 120.0
 
     def _prune(self, current_round: int) -> None:
         """Drop blobs from finished rounds.
@@ -1405,6 +1441,21 @@ class PWWFedMom:
                 keep.add(proto.global_blob(self.run_id, r))
             if r > 0:
                 keep.add(proto.global_delta_blob(self.run_id, r))
+        from .blobstore import forget_blob, seconds_since_read
+
+        # A global model a site is still downloading stays for up to two more
+        # rounds. The download is a request per part, so unlike a single GET it
+        # does not survive the file being unlinked under it, and at 64 GB it
+        # outlasts a short round. Bounded, so a site that never finishes cannot
+        # pin the volume.
+        in_use: set[str] = set()
+        for offset in range(self.keep_rounds + 1, self.keep_rounds + 3):
+            r = current_round - offset
+            for name in ((proto.global_blob(self.run_id, r),
+                          proto.global_delta_blob(self.run_id, r)) if r >= 0 else ()):
+                idle = seconds_since_read(self.blob_root, name)
+                if idle is not None and idle < self.PRUNE_READ_GRACE_S:
+                    in_use.add(name)
         prefix = f"{self.run_id}-"
         removed = 0
         for entry in self.blob_root.iterdir():
@@ -1412,10 +1463,11 @@ class PWWFedMom:
                 continue
             if not entry.name.startswith(prefix):
                 continue
-            if entry.name in keep:
+            if entry.name in keep or entry.name in in_use:
                 continue
             try:
                 entry.unlink()
+                forget_blob(self.blob_root, entry.name)
                 removed += 1
             except OSError as exc:
                 logger.log(WARNING, "could not prune %s: %s", entry.name, exc)

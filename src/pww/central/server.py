@@ -104,8 +104,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--round-timeout", type=float, default=1800.0,
-        help="Seconds to wait for a round's results. One round is H inner steps plus "
-             "a weight exchange, so minutes, not seconds.",
+        help="Seconds to wait for a round's results: the time for H inner steps. The "
+             "time to move the weights is added to it from the size of the published "
+             "model and the upload rate the blob store has measured, and a transfer "
+             "still advancing at the deadline extends it (see httpround.py).",
     )
     parser.add_argument(
         "--straggler-factor", type=float, default=1.5,

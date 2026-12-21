@@ -368,9 +368,20 @@ if [[ -f "${BLOB_PID_FILE}" ]] && kill -0 "$(cat "${BLOB_PID_FILE}")" 2>/dev/nul
     echo "Blob store already running (PID $(cat "${BLOB_PID_FILE}"))."
 else
     echo "Starting blob store on port ${BLOB_PORT} (root ${BLOB_ROOT})..."
+    # How much of the volume uploads must leave free. By default the store follows
+    # what the aggregator records after each merge (the size of its state files), so
+    # nothing has to be set; before the FIRST merge of a large model that record
+    # does not exist yet, and BLOB_MODEL_PARAMS (e.g. 32e9) reserves 11 bytes per
+    # parameter from the start. BLOB_MERGE_RESERVE_BYTES sets the reserve outright.
+    BLOB_EXTRA=()
+    [[ -n "${BLOB_MIN_FREE_BYTES:-}" ]] && BLOB_EXTRA+=(--min-free-bytes "${BLOB_MIN_FREE_BYTES}")
+    [[ -n "${BLOB_MERGE_RESERVE_BYTES:-}" ]] && BLOB_EXTRA+=(--merge-reserve-bytes "${BLOB_MERGE_RESERVE_BYTES}")
+    [[ -n "${BLOB_MODEL_PARAMS:-}" ]] && BLOB_EXTRA+=(--model-params "${BLOB_MODEL_PARAMS}")
+    [[ -n "${BLOB_HASH_THREADS:-}" ]] && BLOB_EXTRA+=(--hash-threads "${BLOB_HASH_THREADS}")
     nohup "${PYTHON_BIN}" -P -m pww.central.blobstore \
         --port "${BLOB_PORT}" \
-        --root "${BLOB_ROOT}" > "${STATE_DIR}/blob.log" 2>&1 &
+        --root "${BLOB_ROOT}" \
+        ${BLOB_EXTRA[@]+"${BLOB_EXTRA[@]}"} > "${STATE_DIR}/blob.log" 2>&1 &
     echo $! > "${BLOB_PID_FILE}"
     echo "Blob store started (PID $(cat "${BLOB_PID_FILE}"))."
     sleep 1

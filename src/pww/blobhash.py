@@ -121,11 +121,11 @@ def hash_threads() -> int:
     return max(1, min(8, cores))
 
 
-def part_count(size: int, part_size: int = PART_SIZE) -> int:
+def part_count(size: int, part_size: int) -> int:
     return -(-int(size) // int(part_size))
 
 
-def part_span(index: int, size: int, part_size: int = PART_SIZE) -> tuple[int, int]:
+def part_span(index: int, size: int, part_size: int) -> tuple[int, int]:
     """(offset, length) of part `index`."""
     offset = index * part_size
     return offset, max(0, min(part_size, size - offset))
@@ -232,7 +232,7 @@ def hash_span(fd: int, offset: int, length: int, algo: str,
 
 
 def hash_parts(path: str | os.PathLike[str], size: int, *, algo: str,
-               part_size: int = PART_SIZE, indices: Iterable[int] | None = None,
+               part_size: int, indices: Iterable[int] | None = None,
                threads: int | None = None,
                progress: Callable[[int], None] | None = None) -> dict[int, bytes]:
     """Part digests of the file at `path`, hashed on `threads` threads.
@@ -260,10 +260,11 @@ def hash_parts(path: str | os.PathLike[str], size: int, *, algo: str,
 
 
 def manifest_of(path: str | os.PathLike[str], *, algo: str | None = None,
-                part_size: int = PART_SIZE, threads: int | None = None,
+                part_size: int | None = None, threads: int | None = None,
                 progress: Callable[[int], None] | None = None) -> Manifest:
     """Hash the file at `path` into a manifest."""
     algo = algo or preferred_algo()
+    part_size = part_size or PART_SIZE
     size = os.stat(path).st_size
     parts = hash_parts(path, size, algo=algo, part_size=part_size, threads=threads,
                        progress=progress)

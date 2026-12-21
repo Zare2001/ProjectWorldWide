@@ -458,7 +458,7 @@ class GlobalState:
 
         Streams tensor by tensor, `workers` of them at a time (default: see
         `_default_workers`), holding at most about `memory_budget` bytes of tensors
-        (default 8 GiB, and never less than one tensor needs). `direct_io` writes
+        (default: see `_default_memory`; never less than one tensor needs). `direct_io` writes
         the new files past the page cache; left None it is decided by
         `_direct_io_wanted`. `contributions` weights must already be normalised to
         sum to 1 -- see `normalise`.
@@ -691,7 +691,7 @@ class GlobalState:
         workers = max(1, int(workers) if workers else _default_workers())
         all_threads = max(1, torch.get_num_threads())
         inner_threads = max(1, all_threads // workers)
-        budget = _Budget(memory_budget if memory_budget else DEFAULT_MERGE_MEMORY)
+        budget = _Budget(memory_budget if memory_budget else _default_memory())
         abort = threading.Event()
         lock = threading.Lock()
         bad: set[int] = set()
@@ -1035,8 +1035,27 @@ outputs on their way to disk. Sizes the memory budget; a little over the true
 figure."""
 
 DEFAULT_MERGE_MEMORY = 8 << 30
-"""Bytes of tensors in progress at once unless `merge` is told otherwise. One
-tensor is always allowed, so the floor is MERGE_COPIES times the largest tensor."""
+"""Least the merge allows itself for tensors in progress; see `_default_memory`."""
+
+
+def _default_memory() -> int:
+    """Bytes of tensors in progress at once unless `merge` is told otherwise.
+
+    PWW_MERGE_MEMORY_GIB, or an eighth of this machine's memory and at least
+    8 GiB. One tensor is always allowed whatever this says, so the real floor is
+    MERGE_COPIES times the largest tensor.
+    """
+    try:
+        chosen = float(os.environ.get("PWW_MERGE_MEMORY_GIB", "0"))
+    except ValueError:
+        chosen = 0.0
+    if chosen > 0:
+        return int(chosen * (1 << 30))
+    try:
+        memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (ValueError, OSError, AttributeError):
+        memory = 0
+    return max(DEFAULT_MERGE_MEMORY, memory // 8)
 
 
 def _default_workers() -> int:
