@@ -60,6 +60,51 @@ DELTA_MERGED_ROUND = "pww_delta_merged_round"
 if none has been. A cluster whose delta for round N was left out of the merge (late,
 stale, refused) keeps the value it had, so it can tell its delta was not applied."""
 
+SPARSE_K = "pww_sparse_k"
+"""Entries per block a cluster uploading `sparseloco` sends THIS round. Decided by the
+central node from the run's token count (`--sparse-k-schedule`), so every cluster
+changes at the same merge and a restarted one is told the current value. Absent: the
+cluster uses its own `flower.sparse_k`. The unsent remainder a cluster carries is a
+dense tensor and stays valid across a change."""
+
+WIRE_DTYPE = "pww_wire_dtype"
+"""Upload format for THIS round, announced by the central node (`--sparse-after-tokens`):
+'int8' during a dense warm-up. Honoured only by a cluster whose own `flower.wire_dtype`
+is `sparseloco`; it uploads int8 and keeps no remainder until the key is gone."""
+
+
+def parse_k_schedule(text: str, block: int = 256) -> list[tuple[int, int]]:
+    """'0:64,250000000:32,...' -> [(tokens, k), ...]: from that many cumulative tokens
+    on, upload k entries per block. '' -> []. Tokens strictly ascending from 0, k in
+    1..block; anything else is an error at start-up, not a surprise mid-run."""
+    steps: list[tuple[int, int]] = []
+    for item in (text or "").replace(" ", "").split(","):
+        if not item:
+            continue
+        tokens_text, sep, k_text = item.partition(":")
+        try:
+            tokens, k = int(float(tokens_text)), int(k_text)
+        except ValueError:
+            raise ValueError(f"sparse k schedule: {item!r} is not <tokens>:<k>") from None
+        if not sep or not 1 <= k <= block:
+            raise ValueError(f"sparse k schedule: k must be in 1..{block} in {item!r}")
+        if tokens < 0 or (steps and tokens <= steps[-1][0]):
+            raise ValueError(f"sparse k schedule: token counts must ascend ({item!r})")
+        steps.append((tokens, k))
+    if steps and steps[0][0] != 0:
+        raise ValueError("sparse k schedule: the first entry must start at 0 tokens")
+    return steps
+
+
+def scheduled_k(steps: list[tuple[int, int]], tokens: int) -> int | None:
+    """k in force at `tokens` cumulative tokens; None without a schedule."""
+    current = None
+    for start, k in steps:
+        if tokens >= start:
+            current = k
+    return current
+
+
 SPARSE = "pww_sparse"
 """'1' when the central node may record rounds as sparse rounds (`central.sparselog`).
 A site that understands them keeps its last upload until the next round, to apply
@@ -87,9 +132,21 @@ SPARSE_DIGEST = "pww_sparse_digest"
 (`sparseround.model_digest`). A site whose copy had another digest at that round
 discards it and builds it again from the base."""
 
+SPARSE_STATE_DIGEST = "pww_sparse_state_digest"
+"""'<round>:<digest>' like SPARSE_DIGEST and of the same round, but of the model
+and the outer step's look-ahead iterate together (`sparseround.state_digest`).
+Sent only for a round whose iterate is a tensor of its own; a site that holds
+both compares this one."""
+
 SPARSE_RESYNC = "pww_sparse_resync"
 """Per cluster, '1': the digest this cluster reported was not the global model's;
 discard the copy and build it again from the base."""
+
+SPARSE_BASE_MOMENTUM = "pww_sparse_base_momentum"
+"""'1' when the base round's look-ahead iterate of the outer step is a tensor of
+its own, published as `sparse_momentum_blob(run, SPARSE_BASE)`. A site that
+replicates outer steps downloads it with the base; absent, the iterate of the
+base round is the base."""
 
 NEED_INIT = "pww_need_init"
 """'1' when the central node has no global model yet and this cluster should upload
@@ -159,6 +216,11 @@ REF_DIGEST = "pww_ref_digest"
 """'<round>:<digest>' of the float32 copy this site trained from, when it follows
 the model by sparse rounds. The central node merges only uploads whose digest is
 the global model's."""
+
+SPARSE_OUTER_OK = "pww_sparse_outer_ok"
+"""1 from a site that keeps the outer step's state and can follow a round with
+outer momentum from its sparse aggregate (`sparseround.OuterStep`). The central
+node records such a round only when every cluster in it has said so."""
 
 UPLOADED_INIT = "pww_uploaded_init"
 """'1' if this cluster wrote INIT_BLOB during a cold start."""
@@ -232,6 +294,11 @@ def sparse_upload_blob(run_id: str, round_index: int, cluster: str) -> str:
         f"{sanitise(run_id, 'run')}-sround-r{int(round_index)}-"
         f"{sanitise(cluster, 'cluster')}.pww"
     )
+
+
+def sparse_momentum_blob(run_id: str, round_index: int) -> str:
+    """The outer step's look-ahead iterate at the base round `round_index`."""
+    return f"{sanitise(run_id, 'run')}-smomentum-r{int(round_index)}.pww"
 
 
 def init_blob(run_id: str) -> str:

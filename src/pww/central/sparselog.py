@@ -52,6 +52,30 @@ has beta = 0, for which v is w, so a later round with momentum starts from
 v_prev = the model after the last sparse round -- exactly what a dense round with
 beta = 0 leaves in momentum.pww.
 
+Rounds with an outer step (`replicated_outer`)
+---------------------------------------------
+With `replicated_outer` a round with a step size, outer momentum or outer weight
+decay is recorded too, when every cluster in it keeps the outer step's state
+(`fedproto.SPARSE_OUTER_OK`). Its manifest carries the step
+(`sparseround.OuterStep`) and the state is then a pair: the model, and the
+look-ahead iterate v of the Nesterov step. The pair after a round is
+`sparseround.advance_state` of the pair before it -- the one function this node
+uses to fold and replay such rounds and the sites use on their shards, so both
+hold the same bits without the model, which momentum changes at every entry,
+being sent.
+
+    <state>/momentum.pww               the iterate at round B, present only while
+                                       it is a tensor of its own: after a round
+                                       without momentum v is the model and no
+                                       file is kept
+
+The base says which (`momentum` in its own metadata, written with it), so the
+two files are never read as a pair they are not: a compaction renames the
+iterate first and the base second, and a process killed in between finds a
+complete `global.pww.compact` and finishes. A site that joins, or is told to
+rebuild, downloads the base and, when the base has one, its iterate, and
+replays the log; a site already following needs neither.
+
 While the log is in use the sites hold the float32 model, not the bfloat16 wire
 copy. Entering that state from a dense round, the wire copy -- what every site
 holds at that moment -- becomes the base: the central node gives up the part of
@@ -87,6 +111,7 @@ logger = get_logger("pww.central.sparselog")
 
 LOG_DIR = "sparse-log"
 COMPACT_NAME = "global.pww.compact"
+COMPACT_MOMENTUM_NAME = "momentum.pww.compact"
 ADOPT_NAME = "global.pww.adopt"
 BASE_RECORD = "base.json"
 DIGEST_RECORD = "digests.json"
@@ -109,6 +134,11 @@ class SparsePlan:
     scales: dict[str, float] = field(default_factory=dict)
     clipped: int = 0
     adopt_wire: bool = False
+    # None for plain averaging; see `sparseround.OuterStep`.
+    outer: Any = None
+    # The first round of a log whose base has a look-ahead iterate of its own
+    # (the dense round before it had momentum).
+    momentum_entry: bool = False
 
 
 @dataclass
@@ -118,6 +148,8 @@ class _Snapshot:
     target: int
     rounds: list[int]
     base_digests: dict[str, int] | None
+    base_momentum: bool = False
+    momentum_digests: dict[str, int] | None = None
 
 
 def _fsync_dir(path: Path) -> None:
@@ -150,9 +182,20 @@ class SparseLog:
     """The log of sparse rounds on top of `state`'s global model. See the module."""
 
     def __init__(self, state: Any, *, enabled: bool = False, compact_every: int = 8,
-                 compact_bytes: int = 0):
+                 compact_bytes: int = 0, replicated_outer: bool = False):
         self.state = state
         self.enabled = bool(enabled)
+        # Rounds with an outer step are recorded as well, for sites that
+        # reproduce it; see the module docstring.
+        self.replicated = bool(replicated_outer) and self.enabled
+        # The base round's look-ahead iterate is `state.momentum_path`; False
+        # when it is the base itself.
+        self.base_momentum = False
+        self.momentum_entry = False
+        self.base_momentum_digests: dict[str, int] | None = None
+        # Per round whose iterate is a tensor of its own: the digest of the pair.
+        self.state_digests: dict[int, str] = {}
+        self.outer_capable: set[str] = set()
         self.compact_every = max(0, int(compact_every))
         self.compact_bytes = max(0, int(compact_bytes))
         self.dir = Path(state.dir) / LOG_DIR
@@ -182,8 +225,12 @@ class SparseLog:
     # --- metadata ---------------------------------------------------------
 
     def to_meta(self) -> dict[str, Any]:
-        return {"active": self.active, "since": self.since,
+        meta = {"active": self.active, "since": self.since,
                 "capable": sorted(self.capable), "resync": sorted(self.resync)}
+        if self.replicated or self.momentum_entry:
+            meta["outer_capable"] = sorted(self.outer_capable)
+            meta["momentum_entry"] = bool(self.momentum_entry)
+        return meta
 
     def load_meta(self, raw: Any) -> None:
         raw = raw if isinstance(raw, dict) else {}
@@ -191,6 +238,23 @@ class SparseLog:
         self.since = int(raw.get("since", 0))
         self.capable = {str(name) for name in raw.get("capable", ())}
         self.resync = {str(name) for name in raw.get("resync", ())}
+        self.outer_capable = {str(name) for name in raw.get("outer_capable", ())}
+        self.momentum_entry = bool(raw.get("momentum_entry", False))
+
+    def momentum_at(self, round_index: int) -> bool:
+        """Whether the look-ahead iterate of `round_index` (the base round or a
+        round of the log) is a tensor of its own."""
+        entry = self.rounds.get(int(round_index))
+        if entry is None:
+            return self.base_momentum
+        outer = entry[0].get("outer")
+        return outer is not None and outer["beta"] != 0.0
+
+    @property
+    def outer_in_log(self) -> bool:
+        """Whether following the log from the base takes the outer-step state."""
+        return self.base_momentum or any(
+            manifest.get("outer") is not None for manifest, _ in self.rounds.values())
 
     def manifest_path(self, round_index: int) -> Path:
         return self.dir / f"r{int(round_index)}.json"
@@ -217,6 +281,44 @@ class SparseLog:
                 return int(base.meta.get("round", self.state.round))
         except (OSError, ValueError, TypeError):
             return int(self.state.round)
+
+    @staticmethod
+    def _file_round(path: Path) -> int | None:
+        try:
+            with TensorFile(path) as handle:
+                return int(handle.meta["round"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def _base_momentum_on_disk(self, base_round: int) -> bool:
+        """Whether the base on disk has a look-ahead iterate of its own.
+
+        A base a compaction wrote says so itself. One that does not is the
+        base the log started from, for which the first round's record holds
+        the answer (`momentum_entry`). Either way the file must then be there
+        and be of the base's round: the pair is the state, and the model
+        without its iterate is another state.
+
+        Asked of the files, not of `replicated`: a server started without the
+        flag over a state that holds such rounds still reads that state as
+        what it is, and only stops recording new ones.
+        """
+        if not self.active:
+            return False
+        try:
+            with TensorFile(self.state.global_path) as base:
+                marked = base.meta.get("momentum")
+        except (OSError, ValueError):
+            marked = None
+        wanted = bool(self.momentum_entry if marked is None else marked)
+        if wanted and self._file_round(self.state.momentum_path) != base_round:
+            raise RuntimeError(
+                f"{self.state.dir}: the base of round {base_round} has an outer-step "
+                f"iterate of its own and {self.state.momentum_path.name} is not it "
+                f"(round {self._file_round(self.state.momentum_path)}). Restore the "
+                f"directory from a backup, or start with --fresh-model to begin a "
+                f"new run knowingly.")
+        return wanted
 
     def recover(self) -> None:
         """Bring memory and disk to one consistent round after a restart.
@@ -265,23 +367,35 @@ class SparseLog:
             state._load_meta()
 
         base_round = self._base_round_on_disk()
+        compact_momentum = state.dir / COMPACT_MOMENTUM_NAME
         if compact.is_file():
+            with_momentum = False
             try:
                 with TensorFile(compact) as staged:
                     folded = int(staged.meta["round"])
+                    with_momentum = bool(staged.meta.get("momentum", False))
             except (OSError, ValueError, KeyError, TypeError):
                 folded = -1
             usable = (self.active and base_round < folded <= state.round
                       and all(n in found for n in range(base_round + 1, folded + 1)))
+            if usable and with_momentum:
+                # The iterate goes into place before the base does: it is
+                # either still staged, whole, or already there.
+                usable = folded in (self._file_round(compact_momentum),
+                                    self._file_round(state.momentum_path))
             if usable:
                 logger.warning(
                     "a previous server stopped while replacing the base with the "
                     "model of round %d; finishing that", folded)
+                if with_momentum and self._file_round(compact_momentum) == folded:
+                    os.replace(compact_momentum, state.momentum_path)
                 os.replace(compact, state.global_path)
                 _fsync_dir(state.dir)
                 base_round = folded
             else:
                 compact.unlink(missing_ok=True)
+        compact_momentum.unlink(missing_ok=True)
+        self.base_momentum = self._base_momentum_on_disk(base_round)
 
         self.base_round = base_round
         self.rounds = {}
@@ -310,9 +424,10 @@ class SparseLog:
         self._sweep(keep=set(self.rounds))
         self._load_records()
         if self.active:
-            for stale in (state.global_wire_path, state.global_delta_path,
-                          state.momentum_path):
+            for stale in (state.global_wire_path, state.global_delta_path):
                 stale.unlink(missing_ok=True)
+            if not self.base_momentum:
+                state.momentum_path.unlink(missing_ok=True)
 
     def _sweep(self, keep: set[int]) -> None:
         """Remove every file of the log directory that is not of a round in `keep`."""
@@ -331,12 +446,16 @@ class SparseLog:
 
     def _load_records(self) -> None:
         self.base_digests = None
+        self.base_momentum_digests = None
         try:
             raw = json.loads((self.dir / BASE_RECORD).read_text())
             if int(raw["round"]) == self.base_round and self.active:
                 self.base_digests = {str(k): int(v) for k, v in raw["digests"].items()}
                 self.stats = {str(k): (float(v[0]), float(v[1]))
                               for k, v in raw.get("stats", {}).items()}
+                held = raw.get("momentum_digests")
+                self.base_momentum_digests = None if held is None else {
+                    str(k): int(v) for k, v in held.items()}
         except (OSError, ValueError, KeyError, TypeError, IndexError):
             pass
         try:
@@ -344,16 +463,22 @@ class SparseLog:
             if raw.get("instance") == self.state.instance_id:
                 self.digests = {int(k): str(v) for k, v in raw["digests"].items()
                                 if int(k) <= self.state.round}
+                self.state_digests = {
+                    int(k): str(v) for k, v in raw.get("state_digests", {}).items()
+                    if int(k) <= self.state.round}
         except (OSError, ValueError, KeyError, TypeError):
             pass
 
     def _save_digests(self) -> None:
         kept = dict(sorted(self.digests.items())[-DIGESTS_KEPT:])
         self.digests = kept
+        self.state_digests = {k: v for k, v in self.state_digests.items() if k in kept}
         self.dir.mkdir(exist_ok=True)
-        self.state._write_json(self.dir / DIGEST_RECORD, {
-            "instance": self.state.instance_id,
-            "digests": {str(k): v for k, v in kept.items()}})
+        record = {"instance": self.state.instance_id,
+                  "digests": {str(k): v for k, v in kept.items()}}
+        if self.state_digests:
+            record["state_digests"] = {str(k): v for k, v in self.state_digests.items()}
+        self.state._write_json(self.dir / DIGEST_RECORD, record)
 
     def forget(self) -> None:
         """A new model replaces everything (`initialise_from_file`)."""
@@ -365,12 +490,16 @@ class SparseLog:
             self.rounds = {}
             self.last_id = ""
             self.digests = {}
+            self.state_digests = {}
             self.base_digests = None
+            self.base_momentum_digests = None
+            self.base_momentum = self.momentum_entry = False
             self.stats = {}
             self.reported = {}
             self.resync = set()
             self.base_round = 0
             (self.state.dir / COMPACT_NAME).unlink(missing_ok=True)
+            (self.state.dir / COMPACT_MOMENTUM_NAME).unlink(missing_ok=True)
             if self.dir.is_dir():
                 shutil.rmtree(self.dir, ignore_errors=True)
 
@@ -414,9 +543,12 @@ class SparseLog:
             return admitted
         self.reported.pop(current, None)
         kept = []
+        # A site that keeps the outer step's state reports the digest of the
+        # pair; one that holds the model alone, the model's.
+        accepted = (expected, self.state_digests.get(current, expected))
         for item, handle in admitted:
             claim = claims.get(item.cluster)
-            if claim is not None and claim != expected:
+            if claim is not None and claim not in accepted:
                 logger.error(
                     "rejecting delta from %r: it was trained from a model with "
                     "digest %s, the global model of round %d has %s. The site is "
@@ -435,7 +567,8 @@ class SparseLog:
             if expected is None:
                 continue
             for cluster, claim in claims.items():
-                if claim != expected and cluster not in self.resync:
+                if claim not in (expected, self.state_digests.get(round_index, expected)) \
+                        and cluster not in self.resync:
                     logger.error(
                         "site %r trained round %d from a model with digest %s, the "
                         "global model had %s; it is told to download the model again",
@@ -456,8 +589,20 @@ class SparseLog:
     def wants(self, items: list[Any], deltas: list[TensorFile], *, eta: float,
               beta: float, outer_wd: float, max_outer_rel: float) -> bool:
         """Whether this merge can be recorded as a sparse round."""
-        if not self.enabled or eta != 1.0 or beta != 0.0 or outer_wd != 0.0:
+        plain = eta == 1.0 and beta == 0.0 and outer_wd == 0.0
+        if not self.enabled or not (plain or self.replicated):
             return False
+        if not plain:
+            # Recorded only if every site in the round can reproduce the step,
+            # and the step is one a manifest may carry.
+            without = sorted(item.cluster for item in items
+                             if item.cluster not in self.outer_capable)
+            if without:
+                logger.info("round %d is merged densely: %s do(es) not keep the "
+                            "outer step's state", self.state.round + 1, without)
+                return False
+            if not (0.0 < eta <= 16.0 and 0.0 <= beta < 1.0 and outer_wd >= 0.0):
+                return False
         state = self.state
         if state.storage_dtype != torch.float32:
             return False
@@ -482,7 +627,8 @@ class SparseLog:
         return True
 
     def plan(self, items: list[Any], deltas: list[TensorFile], shares: list[float], *,
-             max_outer_rel: float, max_weight_growth: float) -> SparsePlan:
+             max_outer_rel: float, max_weight_growth: float, eta: float = 1.0,
+             beta: float = 0.0, outer_wd: float = 0.0) -> SparsePlan:
         """Check the uploads of a sparse round and work out what its manifest says.
 
         Reads the index of every upload and the tensors sent dense (norm gains);
@@ -544,6 +690,11 @@ class SparseLog:
         plan.adopt_wire = (not self.active
                            and state.wire_dtype != state.storage_dtype
                            and state.global_wire_path.is_file())
+        # The decay as the dense merge takes it: at most a quarter a round.
+        step = sparseround.OuterStep(
+            eta, beta, 1.0 - min(0.25, outer_wd) if outer_wd > 0.0 else 1.0)
+        plan.outer = None if step.plain else step
+        plan.momentum_entry = not self.active and self._dense_momentum()
 
         if max_outer_rel > 0.0:
             probe = sparseround.build_manifest(
@@ -567,6 +718,19 @@ class SparseLog:
             plan.clipped = len(plan.scales)
         return plan
 
+    def _dense_momentum(self) -> bool:
+        """Whether the dense round the log starts from left a look-ahead iterate
+        that is not the model: a momentum file of this round that is not the
+        model's own file under a second name (which it is after a round with
+        beta = 0)."""
+        state = self.state
+        if not self.replicated or self._file_round(state.momentum_path) != state.round:
+            return False
+        try:
+            return not os.path.samefile(state.momentum_path, state.global_path)
+        except OSError:
+            return False
+
     # --- recording a round ---------------------------------------------------
 
     def commit(self, plan: SparsePlan) -> None:
@@ -575,20 +739,28 @@ class SparseLog:
         number = state.round
         with self.lock:
             was = (self.active, self.since)
+            momentum_was = (self.base_momentum, self.momentum_entry)
             self.active = True
             if not was[0]:
                 self.since = number
                 self.digests = {}
+                self.state_digests = {}
                 self.base_digests = None
+                self.base_momentum_digests = None
+                self.base_momentum = self.momentum_entry = bool(plan.momentum_entry)
             try:
                 self.dir.mkdir(exist_ok=True)
                 for cluster, source in plan.sources.items():
                     _link_or_copy(source, self.upload_path(number, cluster))
+                server = {"meta": state._meta_payload(),
+                          "adopt_wire": bool(plan.adopt_wire)}
+                if self.base_momentum:
+                    # `momentum.pww` is the base's iterate and stays.
+                    server["keep_momentum"] = True
                 manifest = sparseround.build_manifest(
                     round_index=number, instance=state.instance_id, prev=self.last_id,
-                    sites=plan.sites, scales=plan.scales,
-                    server={"meta": state._meta_payload(),
-                            "adopt_wire": bool(plan.adopt_wire)})
+                    sites=plan.sites, scales=plan.scales, server=server,
+                    outer=plan.outer)
                 raw = sparseround.encode_manifest(manifest)
                 target = self.manifest_path(number)
                 staging = target.with_name(target.name + ".tmp")
@@ -602,6 +774,7 @@ class SparseLog:
                 _fsync_dir(self.dir)
             except BaseException:
                 self.active, self.since = was
+                self.base_momentum, self.momentum_entry = momentum_was
                 raise
             self.rounds[number] = (manifest, raw)
             self.last_id = sparseround.manifest_id(raw)
@@ -623,8 +796,10 @@ class SparseLog:
         state._write_json(state.meta_path, server["meta"])
         # Copies of a model the sites no longer hold. The momentum buffer of a
         # round without momentum is the model itself; see the module docstring.
-        for stale in (wire, state.global_delta_path, state.momentum_path):
+        for stale in (wire, state.global_delta_path):
             stale.unlink(missing_ok=True)
+        if not server.get("keep_momentum"):
+            state.momentum_path.unlink(missing_ok=True)
 
     def note_dense_stats(self, key: str, tensor: torch.Tensor) -> None:
         self._dense_stats[key] = (float(tensor.norm()), _peak(tensor))
@@ -634,17 +809,21 @@ class SparseLog:
         self.generation += 1
         self.active = False
         self.since = 0
+        self.base_momentum = self.momentum_entry = False
 
     def after_dense_commit(self) -> None:
         self.rounds = {}
         self.last_id = ""
         self.base_round = self.state.round
         self.base_digests = None
+        self.base_momentum_digests = None
         self.digests = {}
+        self.state_digests = {}
         self.reported = {}
         if self._dense_stats:
             self.stats, self._dense_stats = self._dense_stats, {}
         (self.state.dir / COMPACT_NAME).unlink(missing_ok=True)
+        (self.state.dir / COMPACT_MOMENTUM_NAME).unlink(missing_ok=True)
         self._sweep(keep=set())
         for record in (BASE_RECORD, DIGEST_RECORD):
             (self.dir / record).unlink(missing_ok=True)
@@ -744,13 +923,24 @@ class SparseLog:
             snapshot = _Snapshot(
                 generation=self.generation, base_round=self.base_round,
                 target=rounds[-1] if rounds else self.base_round, rounds=rounds,
-                base_digests=dict(self.base_digests) if self.base_digests else None)
-            if not rounds and snapshot.base_digests is not None:
+                base_digests=dict(self.base_digests) if self.base_digests else None,
+                base_momentum=self.base_momentum,
+                momentum_digests=(dict(self.base_momentum_digests)
+                                  if self.base_momentum_digests else None))
+            # Whether the new base has a look-ahead iterate of its own.
+            final_momentum = self.momentum_at(snapshot.target)
+            if not rounds and snapshot.base_digests is not None and (
+                    not snapshot.base_momentum or snapshot.momentum_digests is not None):
                 self.digests.setdefault(
                     snapshot.base_round, sparseround.model_digest(snapshot.base_digests))
+                if snapshot.base_momentum:
+                    self.state_digests.setdefault(
+                        snapshot.base_round, sparseround.state_digest(
+                            snapshot.base_digests, snapshot.momentum_digests))
                 return False
         started = time.monotonic()
         target = state.dir / COMPACT_NAME
+        momentum_target = state.dir / COMPACT_MOMENTUM_NAME
         rewrite = bool(rounds)
         size = state.global_path.stat().st_size
         # The model is read once and written once. Past the page cache when the
@@ -758,69 +948,99 @@ class SparseLog:
         # buffered, a 9B-shaped fold was paced by the cache at 0.5 GiB/s.
         direct = gs._direct_io_wanted(2 * size) if rewrite else False
         base = TensorFile(state.global_path, direct=direct)
+        momentum_base: TensorFile | None = None
         updates: list[RoundUpdate] = []
         writer: TensorWriter | None = None
+        momentum_writer: TensorWriter | None = None
         pool: ThreadPoolExecutor | None = None
         finished = False
-        trails: dict[str, list[int]] = {}
+        # Per tensor, for the base round and every round folded: the digest of
+        # the model and of the iterate (None where that is the model).
+        trails: dict[str, list[tuple[int, int | None]]] = {}
         stats: dict[str, tuple[float, float]] = {}
         workers = sparseround.default_workers()
         inner = max(1, torch.get_num_threads() // workers)
         try:
             updates = self.open_updates(rounds)
+            if snapshot.base_momentum:
+                momentum_base = TensorFile(state.momentum_path, direct=direct)
             if rewrite:
-                writer = TensorWriter(target, meta={
-                    "round": snapshot.target, "kind": "global"})
+                meta = {"round": snapshot.target, "kind": "global"}
+                if self.replicated or final_momentum or self.momentum_entry:
+                    # Read back by `_base_momentum_on_disk`: the base says whether
+                    # an iterate belongs to it.
+                    meta["momentum"] = final_momentum
+                writer = TensorWriter(target, meta=meta)
+                if final_momentum:
+                    momentum_writer = TensorWriter(momentum_target, meta={
+                        "round": snapshot.target, "kind": "momentum"})
                 if direct:
                     gs._write_past_page_cache(writer)
+                    if momentum_writer is not None:
+                        gs._write_past_page_cache(momentum_writer)
 
-            def fold(key: str) -> tuple[str, torch.Tensor]:
+            def fold(key: str) -> tuple[str, torch.Tensor, torch.Tensor | None]:
                 if self._stop.is_set():
                     raise _Stopped()
                 torch.set_num_threads(inner)
                 tensor = base.get(key, torch.float32)
                 if not tensor.is_contiguous():
                     tensor = tensor.contiguous()
+                shape = tensor.shape
                 flat = tensor.reshape(-1)
                 digest = (snapshot.base_digests or {}).get(key)
                 if digest is None:
                     digest = sparseround.tensor_digest(flat)
-                trail = [digest]
-                for change in sparseround.apply_rounds(updates, key, flat, digest=True):
-                    digest = (digest + change) & sparseround._MASK
-                    trail.append(digest)
-                if not gs._all_finite(tensor):
+                ahead, ahead_digest = None, None
+                if momentum_base is not None:
+                    ahead = momentum_base.get(key, torch.float32).contiguous().reshape(-1)
+                    ahead_digest = (snapshot.momentum_digests or {}).get(key)
+                    if ahead_digest is None:
+                        ahead_digest = sparseround.tensor_digest(ahead)
+                # Plain rounds as `apply_rounds` applies them, rounds with an
+                # outer step by the function the sites run on their shards.
+                flat, ahead, steps = sparseround.advance_state(
+                    updates, key, flat, ahead, ndim=len(shape), digest=digest)
+                tensor = flat.view(shape)
+                if not gs._all_finite(tensor) or (
+                        ahead is not None and not gs._all_finite(ahead)):
                     raise gs.NonFiniteContribution(
                         f"tensor {key!r} is not finite at round {snapshot.target}")
-                trails[key] = trail
+                trails[key] = [(digest, ahead_digest)] + steps
                 stats[key] = (float(tensor.norm()), _peak(tensor))
-                return key, tensor
+                return key, tensor, (ahead.view(shape) if ahead is not None else None)
+
+            def write(name: str, tensor: torch.Tensor, ahead: torch.Tensor | None) -> None:
+                if writer is not None:
+                    writer.add(name, tensor)
+                if momentum_writer is not None:
+                    momentum_writer.add(name, ahead)
 
             pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pww-fold")
             pending: deque = deque()
             for key in base.keys:
                 pending.append(pool.submit(fold, key))
                 if len(pending) >= workers + 1:
-                    name, tensor = pending.popleft().result()
-                    if writer is not None:
-                        writer.add(name, tensor)
-                    del tensor
+                    write(*pending.popleft().result())
             while pending:
-                name, tensor = pending.popleft().result()
-                if writer is not None:
-                    writer.add(name, tensor)
-                del tensor
+                write(*pending.popleft().result())
             if self._stop.is_set():
                 raise _Stopped()
+            if momentum_writer is not None:
+                momentum_writer.close()
             if writer is not None:
                 writer.close()
             finished = True
         finally:
             if pool is not None:
                 pool.shutdown(wait=True, cancel_futures=True)
-            if not finished and writer is not None:
-                writer.abort()
+            if not finished:
+                for staged in (writer, momentum_writer):
+                    if staged is not None:
+                        staged.abort()
             base.close()
+            if momentum_base is not None:
+                momentum_base.close()
             for update in updates:
                 update.close()
 
@@ -829,21 +1049,40 @@ class SparseLog:
             if self.generation != snapshot.generation \
                     or self.base_round != snapshot.base_round or not self.active:
                 target.unlink(missing_ok=True)
+                momentum_target.unlink(missing_ok=True)
                 return False
-            digests = {key: trails[key][-1] for key in keys}
+            digests = {key: trails[key][-1][0] for key in keys}
+            momentum_digests = None
+            if keys and trails[keys[0]][-1][1] is not None:
+                momentum_digests = {key: trails[key][-1][1] for key in keys}
             self.dir.mkdir(exist_ok=True)
-            state._write_json(self.dir / BASE_RECORD, {
-                "round": snapshot.target, "digests": digests,
-                "stats": {key: list(value) for key, value in stats.items()}})
+            record = {"round": snapshot.target, "digests": digests,
+                      "stats": {key: list(value) for key, value in stats.items()}}
+            if momentum_digests is not None:
+                record["momentum_digests"] = momentum_digests
+            state._write_json(self.dir / BASE_RECORD, record)
             if rewrite:
+                # The iterate first. A process that stops between the two
+                # renames leaves the old base beside the new iterate, and
+                # `recover` finishes from the staged base, complete by then.
+                if final_momentum:
+                    os.replace(momentum_target, state.momentum_path)
                 os.replace(target, state.global_path)
                 _fsync_dir(state.dir)
+                if not final_momentum:
+                    state.momentum_path.unlink(missing_ok=True)
+                self.base_momentum = final_momentum
             self.base_round = snapshot.target
             self.base_digests = digests
+            self.base_momentum_digests = momentum_digests
             self.stats = stats
             for position, number in enumerate([snapshot.base_round] + rounds):
                 self.digests[number] = sparseround.model_digest(
-                    {key: trails[key][position] for key in keys})
+                    {key: trails[key][position][0] for key in keys})
+                if keys and trails[keys[0]][position][1] is not None:
+                    self.state_digests[number] = sparseround.state_digest(
+                        {key: trails[key][position][0] for key in keys},
+                        {key: trails[key][position][1] for key in keys})
             for number in rounds:
                 self.rounds.pop(number, None)
             self._sweep(keep=set(self.rounds))

@@ -98,6 +98,7 @@ EVAL_TREND_EVALS = 6
 EVAL_TREND_RISE = 0.015
 
 from .globalstate import (
+    BACKLOG_MODES,
     Contribution,
     GlobalState,
     NonFiniteContribution,
@@ -112,6 +113,15 @@ from .roundtypes import (
     FitRes,
     Scalar,
 )
+
+
+def _metric(metrics: dict, name: str, default: float = 0.0) -> float:
+    """A number a site reported, or `default` if it did not or it is not one."""
+    try:
+        value = float(metrics.get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) else default
 
 
 class PWWFedMom:
@@ -142,6 +152,10 @@ class PWWFedMom:
         # has moved past them, so a site a few rounds behind catches up without
         # downloading a model.
         sparse_keep_rounds: int = 8,
+        # Early-training remedies for sparse uploads, both off by default and both
+        # driven by the run's token count; see `_attach_upload_format`.
+        sparse_k_schedule: str = "",
+        sparse_after_tokens: int = 0,
         # eta = 1 for a round with a single contributor. See `_aggregate_blob`.
         solo_full_step: bool = True,
         # Outer momentum (beta) to apply on solo rounds when solo_full_step is True.
@@ -155,6 +169,11 @@ class PWWFedMom:
         # Tokens over which the outer step is annealed from (server_learning_rate,
         # server_momentum) to plain averaging (1.0, 0.0). 0 keeps it fixed.
         outer_anneal_tokens: float = 0.0,
+        # Sparse uploads under outer momentum: "pooled" or "site" gives the part of
+        # an upload that waited in a site's error-feedback residual a plain step of
+        # the momentum's whole gain instead of feeding it to the momentum; "off"
+        # leaves the outer step as it is. See `GlobalState._merge_pass`.
+        sparse_backlog: str = "off",
         # Per-tensor relative outer pseudo-gradient clip: ||delta|| <= max_outer_rel * ||w||.
         # 0.0 disables clipping.
         max_outer_rel: float = 0.0,
@@ -225,6 +244,10 @@ class PWWFedMom:
         self.run_id = run_id
         self.keep_rounds = max(0, int(keep_rounds))
         self.sparse_keep_rounds = max(1, int(sparse_keep_rounds))
+        self.sparse_k_schedule = proto.parse_k_schedule(sparse_k_schedule)
+        self.sparse_after_tokens = max(0, int(sparse_after_tokens))
+        self._announced_k: int | None = None
+        self._dense_warmup = self.sparse_after_tokens > 0
         self._sparse_publish_lock = threading.Lock()
 
         if state is None or self.blob_root is None or not blob_url:
@@ -240,6 +263,10 @@ class PWWFedMom:
         )
         self.momentum_warmup_rounds = max(0, int(momentum_warmup_rounds))
         self.outer_anneal_tokens = max(0.0, float(outer_anneal_tokens))
+        self.sparse_backlog = str(sparse_backlog or "off")
+        if self.sparse_backlog not in BACKLOG_MODES:
+            raise ValueError(
+                f"sparse_backlog must be one of {BACKLOG_MODES}, got {sparse_backlog!r}")
         self.max_outer_rel = max(0.0, float(max_outer_rel))
         self.outer_weight_decay = max(0.0, float(outer_weight_decay))
         self.dynamic_balance = bool(dynamic_balance)
@@ -512,6 +539,8 @@ class PWWFedMom:
         with sparse.lock:
             base_round, since = sparse.base_round, sparse.since
             newest = sparse.latest_digest()
+            newest_state = sparse.state_digests.get(newest[0], "") if newest else ""
+            base_momentum = sparse.base_momentum
         # The oldest round a site can catch up from: every manifest from there to
         # the current round is still in the store.
         log_from = current + 1
@@ -525,12 +554,22 @@ class PWWFedMom:
             # Not publishable as base + log right now (a base still being hashed
             # into the store): sites take the full model this round.
             return
+        if base_momentum and not (
+                self.blob_root / proto.sparse_momentum_blob(self.run_id, base_round)
+        ).is_file():
+            return
         config[proto.SPARSE_ROUND] = current
         config[proto.SPARSE_BASE] = base_round
         config[proto.SPARSE_LOG_FROM] = log_from
         config[proto.SPARSE_INSTANCE] = self.state.instance_id
+        if base_momentum:
+            config[proto.SPARSE_BASE_MOMENTUM] = "1"
         if newest is not None:
             config[proto.SPARSE_DIGEST] = f"{newest[0]}:{newest[1]}"
+            if newest_state:
+                # The digest of model and look-ahead iterate together, for the
+                # sites that hold both.
+                config[proto.SPARSE_STATE_DIGEST] = f"{newest[0]}:{newest_state}"
 
     def _note_sparse_failures(self, failures) -> None:
         """A cluster whose round failed on its side is served a full model next.
@@ -569,6 +608,10 @@ class PWWFedMom:
         if (self.blob_root / name).is_file():
             return
         needy = [c.cid for c in clients if c.cid not in sparse.capable]
+        if sparse.outer_in_log:
+            # The log cannot be followed without the outer step's state.
+            needy += [c.cid for c in clients
+                      if c.cid not in needy and c.cid not in sparse.outer_capable]
         started = time.monotonic()
         if needy:
             sparse.compact(wait=True)
@@ -762,6 +805,7 @@ class PWWFedMom:
                 num_clients=sample_size, min_num_clients=minimum
             )
 
+        self._attach_upload_format(config)
         accums = self._dynamic_grad_accums(clients, server_round)
         if self._has_global:
             self._ensure_full_model(clients)
@@ -780,6 +824,33 @@ class PWWFedMom:
                 own[proto.GRAD_ACCUM] = accums[client.cid]
             instructions.append((client, FitIns(own)))
         return instructions
+
+    def _attach_upload_format(self, config: dict[str, Scalar]) -> None:
+        """This round's upload format for clusters that upload sparse deltas.
+
+        A first sparse round carries about 40% of a delta's norm (16% of its
+        energy), and the rest only arrives through later uploads, so the merged
+        model lags the sites most while it moves fastest. Two remedies, decided
+        here from the token count so that every cluster changes at the same merge
+        and a cluster that restarts is told where the run is:
+
+          `sparse_k_schedule`    more entries per block early ("0:64,250e6:32,...").
+          `sparse_after_tokens`  dense int8 uploads until that many tokens.
+        """
+        tokens = int(self.total_tokens)
+        k = proto.scheduled_k(self.sparse_k_schedule, tokens)
+        if k is not None:
+            config[proto.SPARSE_K] = k
+            if self._announced_k != k:
+                logger.log(INFO, "sparse uploads send %d entries per block from %s "
+                           "tokens on", k, f"{tokens:,}")
+            self._announced_k = k
+        if tokens < self.sparse_after_tokens:
+            config[proto.WIRE_DTYPE] = "int8"
+        elif self.sparse_after_tokens and self._dense_warmup:
+            logger.log(INFO, "dense warm-up over at %s tokens: sparse uploads from "
+                       "this round on", f"{tokens:,}")
+        self._dense_warmup = tokens < self.sparse_after_tokens
 
     def configure_evaluate(
         self, server_round: int, client_manager: ClientManager
@@ -1332,6 +1403,13 @@ class PWWFedMom:
             cluster = str(res.metrics.get(proto.CLUSTER, "unknown"))
             if sparse is not None and str(res.metrics.get(proto.SPARSE_OK, "")) in ("1", "1.0"):
                 sparse.capable.add(cluster)
+            if sparse is not None:
+                # Said with every result, so a site that stops keeping the outer
+                # step's state stops being counted on for it.
+                if str(res.metrics.get(proto.SPARSE_OUTER_OK, "")) in ("1", "1.0"):
+                    sparse.outer_capable.add(cluster)
+                else:
+                    sparse.outer_capable.discard(cluster)
             blob = str(res.metrics.get(proto.DELTA_BLOB, ""))
             if not blob:
                 logger.log(WARNING, "cluster %r returned no delta blob; skipping", cluster)
@@ -1359,6 +1437,8 @@ class PWWFedMom:
                     blob=blob,
                     digest=self._recorded_digest(blob, path),
                     ref_digest=str(res.metrics.get(proto.REF_DIGEST, "")),
+                    delta_norm=_metric(res.metrics, "delta_norm"),
+                    carried_norm=_metric(res.metrics, "ef_carried_norm", -1.0),
                 )
             )
 
@@ -1437,6 +1517,7 @@ class PWWFedMom:
                 max_outer_rel=self.max_outer_rel,
                 max_weight_growth=MAX_WEIGHT_GROWTH,
                 step_policy=step_policy,
+                backlog=self.sparse_backlog,
             )
         except (StaleContribution, NonFiniteContribution) as exc:
             logger.log(WARNING, "Round %s: %s", server_round, exc)
@@ -1543,6 +1624,8 @@ class PWWFedMom:
         name = proto.global_blob(self.run_id, round_index)
         with self._sparse_publish_lock:
             if (self.blob_root / name).is_file():
+                # Published as a full model by the dense round before the log.
+                self._publish_sparse_momentum(round_index)
                 return
             held = self.blob_root / f".base-{round_index}.{os.getpid()}"
             held.unlink(missing_ok=True)
@@ -1554,9 +1637,33 @@ class PWWFedMom:
                 with TensorFile(held) as model:
                     if int(model.meta.get("round", -1)) != int(round_index):
                         return
+                self._publish_sparse_momentum(round_index)
                 self._link_or_copy(held, self.blob_root / name, name)
             finally:
                 held.unlink(missing_ok=True)
+
+    def _publish_sparse_momentum(self, round_index: int) -> None:
+        """Expose the base's look-ahead iterate, when it has one of its own,
+        beside the base and before it: a site told of the base finds both."""
+        from ..tensorio import TensorFile
+
+        sparse = self.state.sparse
+        name = proto.sparse_momentum_blob(self.run_id, round_index)
+        if not sparse.base_momentum or (self.blob_root / name).is_file():
+            return
+        held = self.blob_root / f".momentum-{round_index}.{os.getpid()}"
+        held.unlink(missing_ok=True)
+        try:
+            try:
+                os.link(self.state.momentum_path, held)
+            except OSError:
+                shutil.copyfile(self.state.momentum_path, held)
+            with TensorFile(held) as iterate:
+                if int(iterate.meta.get("round", -1)) != int(round_index):
+                    return
+            self._link_or_copy(held, self.blob_root / name, name)
+        finally:
+            held.unlink(missing_ok=True)
 
     def _publish_global(self, round_index: int) -> None:
         """Expose the current global model (and optional int8 global delta) under
@@ -1652,6 +1759,7 @@ class PWWFedMom:
             # The base, and every round after it or recent enough for a site a
             # few rounds behind to catch up from.
             keep.add(proto.global_blob(self.run_id, sparse.base_round))
+            keep.add(proto.sparse_momentum_blob(self.run_id, sparse.base_round))
             sparse_from = min(sparse.base_round + 1,
                               current_round - self.sparse_keep_rounds + 1)
         sparse_name = re.compile(

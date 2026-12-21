@@ -88,6 +88,8 @@ ACK_TIMEOUT_S = 300.0
 PART_RETRIES = 3                      # a part that arrives damaged is sent this often again
 PENDING_STALL_S = 60.0                # a store hashing a blob must advance this often
 NET_BLOCK = 4 << 20                   # upload read/hash/send block
+SEND_SLICE = 64 << 10                 # what one socket timeout covers on an upload
+SLOW_NOTE_S = 60.0                    # how often a slow upload says that it is moving
 PARTIAL_KEEP_S = 6 * 3600.0           # an unfinished download nobody resumed is removed
 # Shared cache. The lock is alive while its holder refreshes it, which the holder
 # does only while bytes arrive; a fixed allowance for "a download" was right for
@@ -800,6 +802,8 @@ class BlobClient:
             def body(sock) -> None:
                 hasher = box[0] = blobhash.new_hasher(algo)
                 done = 0
+                moved = [0]
+                noted = [time.monotonic(), 0]
                 while done < length:
                     got = os.preadv(
                         src, [wire.view[:min(len(wire.view), length - done)]],
@@ -807,9 +811,32 @@ class BlobClient:
                     if got <= 0:
                         raise OSError(f"{name}: source ended at {offset + done}")
                     hasher.update(wire.view[:got])
-                    sock.sendall(wire.view[:got])
+                    # In slices, because the socket timeout bounds one `sendall`
+                    # as a whole, not the wait for its next byte: a 4 MiB block on
+                    # a link doing 12 KiB/s takes longer than ACK_TIMEOUT_S, and
+                    # the upload "timed out" while it was moving the whole time
+                    # (measured: 22 MB on a degraded path at about 100 kbit/s,
+                    # abandoned at 300 s, begun again from the first byte, for
+                    # ever). A slice is small enough that the timeout means what
+                    # it says: nothing got through for that long.
+                    sent = 0
+                    while sent < got:
+                        step = min(SEND_SLICE, got - sent)
+                        sock.sendall(wire.view[sent:sent + step])
+                        sent += step
+                        self._beat()
+                        moved[0] = done + sent
+                        now = time.monotonic()
+                        if now - noted[0] >= SLOW_NOTE_S:
+                            rate = (moved[0] - noted[1]) / (now - noted[0])
+                            noted[0], noted[1] = now, moved[0]
+                            if rate < self.slow_rate:
+                                logger.warning(
+                                    "upload of %s part %d is slow but moving: %s of "
+                                    "%s bytes, %.0f KiB/s over the last %.0fs",
+                                    name, index, f"{moved[0]:,}", f"{length:,}",
+                                    rate / 1024, SLOW_NOTE_S)
                     done += got
-                    self._beat()
 
             response = wire.request(
                 "PUT", f"/upload/{name}/{index}",
@@ -1463,6 +1490,9 @@ class ErrorFeedbackState:
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
+    ADVISORY = frozenset({"model", "k", "block"})
+    """Identity fields that are stamped and reported but do not gate a residual."""
+
     def foreign(self, path: Path) -> str:
         """Why the residual at `path` is not this process's to use; '' if it is."""
         if not self.identity:
@@ -1476,6 +1506,28 @@ class ErrorFeedbackState:
             return f"kind is {meta.get('kind')!r}"
         for key, want in self.identity.items():
             got = meta.get(key)
+            if key in self.ADVISORY:
+                # Recorded, not required. A residual tensor of another shape is
+                # refused where it would be added (`stream_gather_delta`), which is
+                # the check that matters; a whole-file gate on a hash of the live
+                # model's parameter list depends on that list reading the same at
+                # the start of every round, and one that did not would discard
+                # every residual of a healthy run.
+                if got != want:
+                    logger.warning(
+                        "the residual at %s records %s %r, this process has %r; "
+                        "kept (tensors of another shape are ignored one by one)",
+                        path.name, key, got, want)
+                continue
+            if key == "run" and got != want and isinstance(got, str) \
+                    and isinstance(want, str):
+                # "<run id>|<instance>". The instance comes from the central node,
+                # and a side that did not learn it has "". Unknown is not
+                # "another run": only two known, different instances are.
+                got_run, _, got_instance = got.partition("|")
+                want_run, _, want_instance = want.partition("|")
+                if got_run == want_run and (not got_instance or not want_instance):
+                    continue
             if got != want:
                 return f"its {key} is {got!r}, this process has {want!r}"
         return ""
@@ -1497,23 +1549,31 @@ class ErrorFeedbackState:
 
         if self.pending.is_file():
             pending_round = self.round_of(self.pending)
-            if pending_round is None or pending_round >= base_round:
-                # Unreadable, or the round it was uploaded for is being trained
-                # again (or the merge counter went backwards): it was not merged.
-                merged = False
-            elif self.foreign(self.pending):
-                # Another run's, cluster's or model's upload: not ours, so not merged.
-                merged = False
-            elif merged_round is not None:
-                merged = int(merged_round) == pending_round
+            # Which rule decided is part of the message: "not merged" alone could
+            # not be told apart from "merged, and the residual refused for another
+            # reason", and the second is a fault to be found, not a normal event.
+            why_not = ""
+            if pending_round is None:
+                why_not = "its residual file cannot be read"
+            elif pending_round >= base_round:
+                # The round it was uploaded for is being trained again (or the
+                # merge counter went backwards): it was not merged.
+                why_not = (f"round {pending_round} is being trained again "
+                           f"(the model is at round {base_round})")
             else:
-                merged = True
-            if merged:
+                foreign = self.foreign(self.pending)
+                if foreign:
+                    # Another run's, cluster's or encoding's upload: not ours.
+                    why_not = f"its residual is not this process's ({foreign})"
+                elif merged_round is not None and int(merged_round) != pending_round:
+                    why_not = (f"the central node says this cluster's last merged "
+                               f"delta is of round {int(merged_round)}")
+            if not why_not:
                 os.replace(self.pending, self.path)
             else:
                 logger.warning(
                     "the delta for round %s was not merged; dropping its residual "
-                    "and keeping the previous one", pending_round)
+                    "and keeping the previous one: %s", pending_round, why_not)
                 self.pending.unlink(missing_ok=True)
 
         if not self.path.is_file():
@@ -1551,6 +1611,13 @@ class ErrorFeedbackState:
     def discard_staged(self) -> None:
         """This round's delta is not being uploaded; its residual never applies."""
         self.staged.unlink(missing_ok=True)
+
+    def reset(self) -> None:
+        """No residual at all: this cluster is uploading dense deltas (a warm-up
+        announced by the central node), and whatever an earlier sparse round left
+        must not be added when sparse uploads begin."""
+        for path in (self.staged, self.pending, self.path):
+            path.unlink(missing_ok=True)
 
     def discard_pending(self) -> None:
         """The central node said the uploaded delta will not be merged (the result
@@ -1648,6 +1715,7 @@ def stream_gather_delta(
     ef_max_ratio: float = 0.0,
     ef_outlier_factor: float = 0.0,
     is_writer: bool = True,
+    device_reference: Any = None,
 ) -> tuple[Path | None, dict[str, float]]:
     """Write `local - reference` per tensor. Returns (path on the writer, drift stats).
 
@@ -1701,6 +1769,11 @@ def stream_gather_delta(
     consecutive delta norms differ by a small factor. `stats` says when one did.
     `ef_meta` is stamped into the residual file; see `ErrorFeedbackState`.
     """
+    # `device_reference` (`pww.sparsedevice.DeviceShards`): the reference is held
+    # on the devices, each rank its own rows, and `reference_path` is not read.
+    # Each rank subtracts on its own rows and the difference is gathered where the
+    # parameter used to be; the writer gets the same float32 values it formed from
+    # the file, so what is encoded and written is the same bytes.
     reshard_fsdp_modules(model_parts)
     use_int8 = dtype == "int8"
     use_sparseloco = dtype == "sparseloco"
@@ -1783,20 +1856,28 @@ def stream_gather_delta(
     residual_sq = 0.0
     nonfinite_key: str | None = None
     try:
-        with TensorFile(reference_path) as reference:
+        with (contextlib.nullcontext() if device_reference is not None
+              else TensorFile(reference_path)) as reference:
             for key, param in _named_parameters(model_parts):
-                # Collective on every rank, in the same order, regardless of who
-                # writes -- skipping it on non-writers would deadlock.
-                local_full = _full(param)
-                if writer is None:
-                    continue
-                base = reference.get(key, torch.float32).to(local_full.device)
-                base_sq += _sum_sq(base)
-                # `base` is done with, so the difference is built in its storage:
-                # one float32 copy of the tensor on the device, not three.
-                difference = base.neg_()
-                _add_into(difference, local_full)
-                del base
+                if device_reference is not None:
+                    # Collective on every rank like `_full` below, and in its place.
+                    difference, shard_sq = device_reference.difference(key, param)
+                    base_sq += shard_sq
+                    if writer is None:
+                        continue
+                else:
+                    # Collective on every rank, in the same order, regardless of who
+                    # writes -- skipping it on non-writers would deadlock.
+                    local_full = _full(param)
+                    if writer is None:
+                        continue
+                    base = reference.get(key, torch.float32).to(local_full.device)
+                    base_sq += _sum_sq(base)
+                    # `base` is done with, so the difference is built in its storage:
+                    # one float32 copy of the tensor on the device, not three.
+                    difference = base.neg_()
+                    _add_into(difference, local_full)
+                    del base
                 tensor_sq = _sum_sq(difference)
                 delta_sq += tensor_sq
                 if nonfinite_key is not None:
@@ -1854,6 +1935,9 @@ def stream_gather_delta(
         if ef_in is not None:
             ef_in.close()
 
+    if device_reference is not None:
+        # Every rank summed its own rows of the reference. Collective.
+        base_sq = device_reference.total(base_sq)
     delta_norm = delta_sq**0.5
     base_norm = base_sq**0.5
     stats = {

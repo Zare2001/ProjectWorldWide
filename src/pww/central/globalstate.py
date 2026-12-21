@@ -52,7 +52,7 @@ from typing import Any, Iterable
 import torch
 
 from ..logging_utils import get_logger
-from ..sparseround import apply_rounds
+from ..sparseround import advance_state, apply_rounds
 from ..tensorio import TensorFile, TensorWriter, dtype_name, DTYPES
 from .sparselog import SparseLog
 
@@ -86,6 +86,62 @@ class Contribution:
     # "<round>:<digest>" of the model the site trained from, as the site reports
     # it when it follows the model by sparse rounds. See `sparselog`.
     ref_digest: str = ""
+    # Norms a site reports with a sparse upload: of this round's own delta, and of
+    # the unsent remainder of earlier rounds it added to it before encoding. Only
+    # read for the backlog bypass; see `backlog_shares`.
+    delta_norm: float = 0.0
+    carried_norm: float = 0.0
+
+
+BACKLOG_MODES = ("off", "pooled", "site")
+BACKLOG_MAX_SHARE = 0.95
+"""Upper bound on the part of an upload treated as backlog. The norms it is worked
+out from are the site's word; this keeps a wrong one from switching momentum off."""
+
+
+def backlog_shares(items: list[Contribution], shares: list[float],
+                   mode: str = "pooled") -> list[float]:
+    """The part of each sparse upload that is backlog: work of earlier rounds that
+    waited in the site's error-feedback residual, as opposed to this round's delta.
+
+    An upload is `Q(delta + carried)`. The central node cannot tell entry by entry
+    which of the two a value came from, so the split is one number per upload, from
+    the two norms the site reports: `carried / (delta + carried)`. "pooled" uses one
+    number for the round, from the share-weighted norms of every site that reported
+    them, which is what a site reproducing the outer step needs to be told; "site"
+    uses each site's own. A site that reported no norms (a dense upload, an older
+    client) has share 0: all of its upload is this round's.
+    """
+    if mode not in BACKLOG_MODES:
+        raise ValueError(f"backlog mode must be one of {BACKLOG_MODES}, got {mode!r}")
+    out = [0.0] * len(items)
+    if mode == "off":
+        return out
+
+    def norms(item: Contribution) -> tuple[float, float] | None:
+        try:
+            fresh, carried = float(item.delta_norm), float(item.carried_norm)
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(fresh) and math.isfinite(carried)) or fresh <= 0.0 \
+                or carried < 0.0:
+            return None
+        return fresh, carried
+
+    known = [(idx, pair) for idx, pair in enumerate(map(norms, items)) if pair is not None]
+    if not known:
+        return out
+    if mode == "site":
+        for idx, (fresh, carried) in known:
+            out[idx] = min(BACKLOG_MAX_SHARE, carried / (fresh + carried))
+        return out
+    fresh_sq = sum(shares[idx] * fresh * fresh for idx, (fresh, _) in known)
+    carried_sq = sum(shares[idx] * carried * carried for idx, (_, carried) in known)
+    fresh, carried = math.sqrt(fresh_sq), math.sqrt(carried_sq)
+    pooled = min(BACKLOG_MAX_SHARE, carried / (fresh + carried)) if fresh > 0.0 else 0.0
+    for idx, _ in known:
+        out[idx] = pooled
+    return out
 
 
 @dataclass
@@ -160,6 +216,7 @@ class GlobalState:
         sparse_rounds: bool = False,
         sparse_compact_every: int = 8,
         sparse_compact_bytes: int = 0,
+        replicated_outer: bool = False,
     ):
         self.dir = Path(directory)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -174,6 +231,8 @@ class GlobalState:
         self.model_numel = 0
         self.last_merged_clusters: list[str] = []
         self.last_clipped_tensors = 0
+        # Cluster -> the part of its upload the last merge treated as backlog.
+        self.last_backlog_shares: dict[str, float] = {}
         # Identity of THIS global state: minted once, persisted, and kept across a
         # server restart that resumes it. Standing lanes compare it to the run they
         # last trained in, so "same run, resumed" and "a new run on the same
@@ -182,9 +241,13 @@ class GlobalState:
         # Rounds of plain averaging over sparse uploads are recorded, not
         # computed; see `sparselog`. Off unless asked for: with it a site holds
         # the float32 model.
+        # `replicated_outer`: a round with a step size, momentum or outer decay
+        # is recorded as well, when every site in it reproduces the outer step
+        # from the round's sparse aggregate (`sparseround.OuterStep`).
         self.sparse = SparseLog(self, enabled=sparse_rounds,
                                 compact_every=sparse_compact_every,
-                                compact_bytes=sparse_compact_bytes)
+                                compact_bytes=sparse_compact_bytes,
+                                replicated_outer=replicated_outer)
         self._recover()
         self._load_meta()
         self.sparse.recover()
@@ -483,8 +546,13 @@ class GlobalState:
         workers: int | None = None,
         memory_budget: int | None = None,
         direct_io: bool | None = None,
+        backlog: str = "off",
     ) -> int:
         """Apply FedMom to the deltas in `contributions`; returns the new round.
+
+        `backlog` ("off", "pooled" or "site"): with outer momentum, give the part
+        of a sparse upload that is backlog a plain step of the momentum's whole
+        gain instead of feeding it to the momentum; see `_merge_pass`.
 
         Streams tensor by tensor, `workers` of them at a time (default: see
         `_default_workers`), holding at most about `memory_budget` bytes of tensors
@@ -556,8 +624,29 @@ class GlobalState:
                     server_learning_rate, server_momentum, outer_wd_factor = (
                         step_policy(cur_items))
 
+                # Decided with the step, for the same reason. Without momentum the
+                # bypass is the plain step itself, and nothing changes.
+                stale_shares = None
+                if backlog != "off" and float(server_momentum) != 0.0:
+                    stale_shares = backlog_shares(cur_items, shares, backlog)
+                    if not any(stale_shares):
+                        stale_shares = None
+                    else:
+                        logger.info(
+                            "round %d: backlog bypass (%s), part of each sparse upload "
+                            "stepped plainly at gain %.3g: %s", self.round + 1, backlog,
+                            float(server_learning_rate)
+                            / max(1e-12, 1.0 - float(server_momentum)),
+                            ", ".join(f"{item.cluster} {share:.3f}" for item, share
+                                      in zip(cur_items, stale_shares)))
+                self.last_backlog_shares = (
+                    {} if stale_shares is None else
+                    {item.cluster: share for item, share in zip(cur_items, stale_shares)})
+
                 try:
-                    if self.sparse.wants(
+                    # A round with a backlog bypass is always merged here: a sparse
+                    # round's manifest has no way to say it.
+                    if stale_shares is None and self.sparse.wants(
                             cur_items, cur_deltas, eta=float(server_learning_rate),
                             beta=float(server_momentum),
                             outer_wd=float(outer_wd_factor),
@@ -567,7 +656,10 @@ class GlobalState:
                         plan = self.sparse.plan(
                             cur_items, cur_deltas, shares,
                             max_outer_rel=max_outer_rel,
-                            max_weight_growth=max_weight_growth)
+                            max_weight_growth=max_weight_growth,
+                            eta=float(server_learning_rate),
+                            beta=float(server_momentum),
+                            outer_wd=float(outer_wd_factor))
                         clipped_tensors, peak_bytes = plan.clipped, 0
                         fresh = cur_items
                         break
@@ -584,6 +676,7 @@ class GlobalState:
                         workers=workers,
                         memory_budget=memory_budget,
                         direct_io=direct_io,
+                        stale_shares=stale_shares,
                     )
                     fresh = cur_items
                     break
@@ -724,8 +817,26 @@ class GlobalState:
         workers: int | None,
         memory_budget: int | None,
         direct_io: bool | None = None,
+        stale_shares: list[float] | None = None,
     ) -> tuple[int, int]:
         """Write the `.next` files of one outer step. Returns (clipped, peak bytes).
+
+        Backlog bypass (`stale_shares`, one number per contributor; see
+        `backlog_shares`). A sparse upload is `Q(delta + carried)`: this round's
+        delta and what earlier rounds left unsent. Under momentum every merged
+        value keeps moving the model for about 1/(1-beta) rounds, so the carried
+        part, which already waited in the site's residual, is delayed a second
+        time, and the site trains on meanwhile against a model that has received
+        neither. With F the fresh part of the weighted mean and S the backlog,
+
+            v_next = w + eta*F;  w_next = (1+beta)*v_next - beta*v_prev
+            v_next += kappa*S;   w_next += kappa*S;   kappa = eta / (1 - beta)
+
+        the backlog moves the model at once by everything the momentum would
+        eventually have given it (the sum of eta*beta^n), and the iterate with
+        it, so it is not carried on. Every delta still ends up with the same
+        total weight as under dense momentum, each delayed once. Tensors a site
+        sends whole have no backlog. With beta = 0 this is the plain step.
 
         Nothing that is current is touched: the outputs are staged beside it and
         `merge` promotes them. Raises `_BadContributorsError` naming the
@@ -742,6 +853,9 @@ class GlobalState:
         leave room for it.
         """
         eta, beta = float(server_learning_rate), float(server_momentum)
+        if stale_shares is not None and not 0.0 <= beta < 1.0:
+            raise ValueError(f"the backlog bypass needs 0 <= momentum < 1, got {beta}")
+        kappa = eta / (1.0 - beta) if stale_shares is not None else 0.0
         wd_scale = 1.0 - min(0.25, float(outer_wd_factor)) if outer_wd_factor > 0.0 else 1.0
         write_wire = self.wire_dtype != self.storage_dtype
         write_gdelta = self.global_delta_wire
@@ -749,7 +863,11 @@ class GlobalState:
                   for name in (GLOBAL_NAME, MOMENTUM_NAME, GLOBAL_WIRE_NAME,
                                GLOBAL_DELTA_WIRE_NAME)}
         next_round = self.round + 1
-        has_momentum = self.momentum_path.is_file() and beta != 0.0
+        # While the model is held as base + log, `momentum.pww` is the BASE's
+        # look-ahead iterate (if it has one), not this round's: the iterate of
+        # the current round comes out of the replay below.
+        has_momentum = (self.momentum_path.is_file() and beta != 0.0
+                        and not self.sparse.active)
         # Without momentum v_next IS w_next, so momentum.pww would be a second copy
         # of global.pww, value for value. It becomes a hard link to it instead of
         # the model being written twice.
@@ -797,6 +915,13 @@ class GlobalState:
             # applied, and it is the model the sites hold, in float32.
             replay = self.sparse.open_updates() if self.sparse.active else []
             readers.extend(replay)
+            # Rounds with an outer step move the pair (model, iterate); see
+            # `sparseround.advance_state`.
+            replay_pair = self.sparse.active and self.sparse.outer_in_log
+            base_iterate = (TensorFile(self.momentum_path, direct=direct_io)
+                            if self.sparse.active and self.sparse.base_momentum else None)
+            if base_iterate is not None:
+                readers.append(base_iterate)
             sites_hold_global = self.sparse.active
             note_stats = self.sparse.enabled
 
@@ -818,7 +943,16 @@ class GlobalState:
 
             def merge_one(key: str) -> list[tuple[str, torch.Tensor, dict | None]] | None:
                 w_t = current.get(key, torch.float32)
-                if replay:
+                replayed = None
+                if replay_pair:
+                    shape = w_t.shape
+                    ahead = (base_iterate.get(key, torch.float32).contiguous().reshape(-1)
+                             if base_iterate is not None else None)
+                    flat, ahead, _ = advance_state(
+                        replay, key, w_t.contiguous().reshape(-1), ahead, ndim=len(shape))
+                    w_t = flat.view(shape)
+                    replayed = ahead.view(shape) if ahead is not None else None
+                elif replay:
                     if not w_t.is_contiguous():
                         w_t = w_t.contiguous()
                     apply_rounds(replay, key, w_t.reshape(-1))
@@ -826,12 +960,19 @@ class GlobalState:
                 # One accumulator for all contributors. A sparse delta is added
                 # entry by entry, never built as a dense tensor of its own.
                 accumulator = torch.zeros_like(w_t)
+                backlog: torch.Tensor | None = None
                 w_peak: float | None = None
                 flagged: list[int] = []
                 for idx, (share, delta) in enumerate(zip(shares, deltas)):
                     cluster = items[idx].cluster
                     try:
                         d_peak = _accumulate(delta, key, accumulator, share)
+                        if (stale_shares is not None and stale_shares[idx] > 0.0
+                                and math.isfinite(d_peak) and delta.is_sparse(key)):
+                            if backlog is None:
+                                backlog = torch.zeros_like(w_t)
+                            delta.add_sparse_into(
+                                key, backlog, alpha=share * stale_shares[idx])
                     except ValueError as exc:
                         flagged.append(idx)
                         logger.error(
@@ -872,9 +1013,16 @@ class GlobalState:
                     d_norm = float(accumulator.norm().item())
                     if w_norm > 0.0 and d_norm > max_outer_rel * w_norm:
                         accumulator.mul_((max_outer_rel * w_norm) / d_norm)
+                        if backlog is not None:
+                            backlog.mul_((max_outer_rel * w_norm) / d_norm)
                         with lock:
                             clipped[0] += 1
 
+                if backlog is not None:
+                    # The fresh part is what the momentum sees; the backlog is
+                    # added to model and iterate below, after the step.
+                    accumulator.sub_(backlog)
+                    backlog.mul_(kappa)
                 if eta != 1.0:
                     accumulator.mul_(eta)
                 v_next = accumulator.add_(w_t)
@@ -887,9 +1035,16 @@ class GlobalState:
                 else:
                     if previous is not None:
                         v_prev = previous.get(key, torch.float32)
+                    elif replayed is not None:
+                        v_prev = replayed
                     else:
                         v_prev = w_t.clone() if w_t_needed else w_t
                     w_next = v_prev.mul_(-beta).add_(v_next, alpha=1.0 + beta)
+                if backlog is not None:
+                    w_next.add_(backlog)
+                    if v_next is not w_next:
+                        v_next.add_(backlog)
+                    del backlog
 
                 # Decoupled outer weight decay on >=2D weights only
                 # (automatically excludes 1D RMSNorm scales and biases).
@@ -995,7 +1150,7 @@ class GlobalState:
                 numel = 1
                 for dim in current.spec(key)["shape"]:
                     numel *= dim
-                cost = numel * 4 * MERGE_COPIES
+                cost = numel * 4 * (MERGE_COPIES + (1 if stale_shares is not None else 0))
                 if not budget.acquire(cost, abort):
                     break
                 pool.submit(run, position, key, cost,

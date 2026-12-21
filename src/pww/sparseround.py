@@ -78,6 +78,11 @@ MANIFEST_FORMAT = "pww-sparse-round-v1"
 # manifest. A site that does not implement the version a round was made with must
 # not apply it.
 ARITHMETIC = 1
+# A round that carries an outer step (`OuterStep`): the entries are applied as in
+# version 1, with the step size folded into each site's scalar, and are followed
+# by `outer_dense_` on the whole tensor. Its own version, so that code from before
+# it existed refuses such a round instead of applying half of it.
+ARITHMETIC_OUTER = 2
 
 # The largest tensor an upload may carry dense for its round to stay sparse: norm
 # gains and other 1-d tensors, which the encoder never sparsifies. They are applied
@@ -90,6 +95,11 @@ _CLUSTER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
 
 class SparseRoundError(ValueError):
     """A manifest or an upload that cannot be applied as a sparse round."""
+
+
+class OuterStepNotKept(SparseRoundError):
+    """A round with an outer step, offered to a copy that holds the model alone.
+    Nothing is wrong with the copy; it cannot go past this round by the log."""
 
 
 # --- digest ---------------------------------------------------------------
@@ -189,6 +199,21 @@ def model_digest(digests: dict[str, int]) -> str:
     return hasher.hexdigest()[:32]
 
 
+MOMENTUM_PREFIX = "momentum|"
+
+
+def state_digest(digests: dict[str, int], momentum: dict[str, int] | None = None) -> str:
+    """One string for the model and, where it is a tensor of its own, the
+    look-ahead iterate of the outer step. With no such tensor (`momentum` None:
+    the round had no momentum, so the iterate is the model) it is `model_digest`
+    of the model, which is what sites and central node compared before outer
+    steps were replicated."""
+    if momentum is None:
+        return model_digest(digests)
+    return model_digest({**digests,
+                         **{MOMENTUM_PREFIX + key: value for key, value in momentum.items()}})
+
+
 def file_digests(path: str | os.PathLike[str], *, workers: int = 4) -> dict[str, int]:
     """Per-tensor digests of a model file, read once. Any float dtype; taken on the
     float32 values a reader gets."""
@@ -206,12 +231,120 @@ def file_digests(path: str | os.PathLike[str], *, workers: int = 4) -> dict[str,
 # --- the arithmetic ---------------------------------------------------------
 
 
-def _site_scale(weight: float, factor: float) -> torch.Tensor:
-    """The float32 scalar one site's entries of one tensor are multiplied by."""
+def _site_scale(weight: float, factor: float, eta: float = 1.0) -> torch.Tensor:
+    """The float32 scalar one site's entries of one tensor are multiplied by.
+
+    Always computed here, on the CPU, as float32 products in this order: the
+    share, the tensor's clip factor, the round's step size. Whoever applies the
+    round -- the central node, a site's file, a site's GPUs -- gets the same bits
+    to start from, and never multiplies anywhere else.
+    """
     scale = torch.tensor(float(weight), dtype=torch.float32)
     if factor != 1.0:
         scale = scale * torch.tensor(float(factor), dtype=torch.float32)
+    if eta != 1.0:
+        scale = scale * torch.tensor(float(eta), dtype=torch.float32)
     return scale
+
+
+# --- the outer step ---------------------------------------------------------
+
+OUTER_FORM = "nesterov"
+# Elements per step of `outer_dense_`: its two temporaries are this long.
+OUTER_CHUNK = 1 << 22
+
+
+class OuterStep:
+    """What a round announces about its outer step, beyond the uploads.
+
+    The round moves the pair (w, v) -- the model and the look-ahead iterate -- by
+
+        v_next = w + eta * mean_delta          entry by entry, `RoundUpdate.apply`
+        w_next = (1 + beta) * v_next - beta * v        `outer_dense_`
+        (w_next, v_next) *= decay              tensors of two or more dimensions
+
+    Everything a site cannot compute to the bit by itself is a number here or
+    a per-tensor factor in the manifest's `scales`: no norm, sum or other
+    reduction is ever taken on a site. `extra` is whatever else the manifest's
+    `outer` object holds, kept so that another form of step can add fields; a
+    `form` this code does not implement is refused by `check_manifest`.
+    """
+
+    __slots__ = ("eta", "beta", "decay", "form", "extra")
+
+    def __init__(self, eta: float = 1.0, beta: float = 0.0, decay: float = 1.0,
+                 form: str = OUTER_FORM, extra: dict[str, Any] | None = None):
+        self.eta, self.beta, self.decay = float(eta), float(beta), float(decay)
+        self.form = str(form)
+        self.extra = dict(extra or {})
+
+    @property
+    def plain(self) -> bool:
+        """Whether this is plain averaging, which a version 1 manifest describes."""
+        return self.eta == 1.0 and self.beta == 0.0 and self.decay == 1.0 \
+            and not self.extra
+
+    def to_manifest(self) -> dict[str, Any]:
+        return {**self.extra, "form": self.form, "eta": self.eta, "beta": self.beta,
+                "decay": self.decay}
+
+    @classmethod
+    def from_manifest(cls, manifest: dict[str, Any]) -> "OuterStep | None":
+        raw = manifest.get("outer")
+        if raw is None:
+            return None
+        extra = {key: value for key, value in raw.items()
+                 if key not in ("form", "eta", "beta", "decay")}
+        return cls(raw["eta"], raw["beta"], raw["decay"], raw["form"], extra)
+
+    def constants(self, device: Any = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """float32 scalars (1 + beta, beta, decay), made on the CPU and then moved:
+        the one place they are rounded, whatever device uses them."""
+        made = (torch.tensor(1.0 + self.beta, dtype=torch.float32),
+                torch.tensor(self.beta, dtype=torch.float32),
+                torch.tensor(self.decay, dtype=torch.float32))
+        return made if device is None else tuple(one.to(device) for one in made)
+
+
+def outer_dense_(v_next: torch.Tensor, v_prev: torch.Tensor | None, step: OuterStep,
+                 ndim: int, *, chunk: int = OUTER_CHUNK
+                 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """The part of an outer step that touches every entry. Returns (w_next, v).
+
+    `v_next` is the flat float32 look-ahead iterate of this round (the model with
+    the round's entries added); `v_prev` is the previous one, or None when it is
+    the model the round started from and beta is 0. Both are overwritten: with
+    momentum the storage of `v_prev` receives the new model and that of `v_next`
+    stays the look-ahead iterate; without, `v_next` is the new model and the
+    second value returned is None (the two are then the same values).
+
+    THE arithmetic of that part, for the central node and for every site alike,
+    on any device. Each line is one elementwise float32 operation whose result
+    is stored before the next one reads it -- never `add(alpha=)`, `addcmul` or
+    `lerp`, which a build may evaluate as one fused multiply-add and round once
+    where this rounds twice -- and nothing is reduced, so the result cannot
+    depend on a thread count or a device's summation order.
+    """
+    up, down, decay = step.constants(v_next.device)
+    decays = step.decay != 1.0 and ndim >= 2
+    if step.beta == 0.0:
+        if decays:
+            for start in range(0, v_next.numel(), chunk):
+                part = v_next[start:start + chunk]
+                torch.mul(part, decay, out=part)
+        return v_next, None
+    if v_prev is None or v_prev.shape != v_next.shape or v_prev.dtype != torch.float32 \
+            or v_next.dtype != torch.float32:
+        raise ValueError("an outer step with momentum needs both float32 iterates")
+    for start in range(0, v_next.numel(), chunk):
+        ahead, behind = v_next[start:start + chunk], v_prev[start:start + chunk]
+        raised = torch.mul(ahead, up)
+        lowered = torch.mul(behind, down)
+        torch.sub(raised, lowered, out=behind)
+        if decays:
+            torch.mul(behind, decay, out=behind)
+            torch.mul(ahead, decay, out=ahead)
+    return v_prev, v_next
 
 
 # Blocks handled per step of `_SiteTensor.apply_range`: enough that each torch call
@@ -421,6 +554,64 @@ class _SiteTensor:
         return change & _MASK
 
 
+    def passes(self, lo: int, hi: int, max_blocks: int = APPLY_BLOCKS
+               ) -> Iterator[list[tuple[torch.Tensor, torch.Tensor]]]:
+        """This site's entries among elements `lo ... hi` of the tensor, for
+        somebody who holds only that part of it (`pww.sparsedevice`).
+
+        Yields lists of (index, term): flat int64 positions in the whole tensor
+        and the float32 values to add there. Within one pair every position
+        occurs once, so a gather, an add and a scatter apply it whatever the
+        device does with repeated indices; the pairs are to be applied in the
+        order given, which is the order `apply_range` uses -- all slots at once
+        when no block repeats an index, slot by slot otherwise. The terms are
+        the ones `apply_range` adds, looked up in the same table.
+
+        Only the rows of the blocks that overlap the range are read, so the
+        ranks of a job read each upload once between them.
+        """
+        spec = self.spec
+        hi = min(int(hi), spec.numel)
+        lo = int(lo)
+        if self.empty or hi <= lo:
+            return
+        block, k = spec.block, spec.k
+        code_bytes = spec.row_bytes - k
+        first_block, last_block = lo // block, (hi - 1) // block
+        step = max(1, min(int(max_blocks), last_block + 1 - first_block))
+        slot_of_code = torch.arange(4, dtype=torch.int64)
+        slot_ids = torch.arange(k, dtype=torch.uint8).expand(step, k).contiguous().view(-1)
+        marks = torch.empty(step * block, dtype=torch.uint8)
+        for first in range(first_block, last_block + 1, step):
+            count = min(step, last_block + 1 - first)
+            raw = bytearray(count * spec.row_bytes)
+            self.source._read_into(raw, self.data_start + first * spec.row_bytes, self.key)
+            rows = torch.frombuffer(raw, dtype=torch.uint8).view(count, spec.row_bytes)
+            if block < 256 and int(rows[:, :k].max()) >= block:
+                raise ValueError(
+                    f"{self.source.path}: {self.key!r} has an index outside its block "
+                    f"of {block}")
+            inside = rows[:, :k].to(torch.int64)
+            local = inside + torch.arange(count, dtype=torch.int64).mul_(block).unsqueeze(1)
+            look = rows[:, k:].to(torch.int64).unsqueeze(2).mul(4) + slot_of_code
+            chosen = look.view(count, code_bytes * 4)[:, :k]
+            values = self.terms.index_select(0, chosen.reshape(-1)).view(count, k)
+            # Whether a block names an index twice, found as `apply_range` finds
+            # it: each entry writes its slot number and must read it back.
+            every = local.view(-1)
+            entries = count * k
+            marks.index_copy_(0, every, slot_ids[:entries])
+            distinct = bool(torch.equal(marks.index_select(0, every), slot_ids[:entries]))
+            position = local + first * block
+            inside_range = (position >= lo) & (position < hi)
+            if distinct:
+                keep = inside_range.view(-1)
+                yield [(position.view(-1)[keep], values.reshape(-1)[keep])]
+            else:
+                yield [(position[:, slot][inside_range[:, slot]],
+                        values[:, slot][inside_range[:, slot]]) for slot in range(k)]
+
+
 def _apply_dense(flat: torch.Tensor, source: TensorFile, key: str,
                  scale: torch.Tensor, digest: bool) -> int:
     update = source.get(key, torch.float32).reshape(-1)
@@ -487,13 +678,18 @@ def manifest_id(raw: bytes) -> str:
 
 def build_manifest(*, round_index: int, instance: str, prev: str,
                    sites: list[dict[str, Any]], scales: dict[str, float] | None = None,
-                   server: dict[str, Any] | None = None) -> dict[str, Any]:
+                   server: dict[str, Any] | None = None,
+                   outer: "OuterStep | None" = None) -> dict[str, Any]:
     """The description of one sparse round.
 
     `sites`: one dict per contributing cluster with `cluster`, `weight` (its share,
     the shares summing to 1), `digest` and `size` of its upload, and whatever else
     the central node records (`tokens`, `steps`). Put in cluster order here, which
     is the order the round is applied in everywhere.
+
+    `outer`: the round's outer step when it is more than plain averaging. A
+    manifest without one is what it always was, bytes and version, so sites
+    that know nothing of outer steps follow plain rounds as before.
     """
     ordered = sorted(sites, key=lambda site: site["cluster"])
     manifest = {
@@ -507,6 +703,9 @@ def build_manifest(*, round_index: int, instance: str, prev: str,
         "scales": {key: float(value) for key, value in (scales or {}).items()
                    if float(value) != 1.0},
     }
+    if outer is not None and not outer.plain:
+        manifest["arithmetic"] = ARITHMETIC_OUTER
+        manifest["outer"] = outer.to_manifest()
     if server is not None:
         manifest["server"] = server
     check_manifest(manifest)
@@ -523,10 +722,28 @@ def check_manifest(manifest: Any) -> dict[str, Any]:
     if not isinstance(manifest, dict) or manifest.get("format") != MANIFEST_FORMAT:
         found = manifest.get("format") if isinstance(manifest, dict) else type(manifest).__name__
         raise SparseRoundError(f"not a sparse-round manifest (format {found!r})")
-    if manifest.get("arithmetic") != ARITHMETIC:
+    if manifest.get("arithmetic") not in (ARITHMETIC, ARITHMETIC_OUTER):
         raise SparseRoundError(
             f"round made with arithmetic version {manifest.get('arithmetic')!r}; "
-            f"this code implements {ARITHMETIC}")
+            f"this code implements {ARITHMETIC} and {ARITHMETIC_OUTER}")
+    outer = manifest.get("outer")
+    if (outer is not None) != (manifest["arithmetic"] == ARITHMETIC_OUTER):
+        raise SparseRoundError(
+            "an outer step and arithmetic version "
+            f"{ARITHMETIC_OUTER} go together; this manifest has one without the other")
+    if outer is not None:
+        if not isinstance(outer, dict) or outer.get("form") != OUTER_FORM:
+            found = outer.get("form") if isinstance(outer, dict) else type(outer).__name__
+            raise SparseRoundError(
+                f"outer step of form {found!r}; this code implements {OUTER_FORM!r}")
+        eta, beta, decay = outer.get("eta"), outer.get("beta"), outer.get("decay")
+        # Comparisons that are false for nan, like the ones below.
+        if not _is_real(eta) or not 0.0 < eta <= 16.0:
+            raise SparseRoundError(f"outer step size {str(eta)[:40]} is not usable")
+        if not _is_real(beta) or not 0.0 <= beta < 1.0:
+            raise SparseRoundError(f"outer momentum {str(beta)[:40]} is not in [0, 1)")
+        if not _is_real(decay) or not 0.5 <= decay <= 1.0:
+            raise SparseRoundError(f"outer decay {str(decay)[:40]} is not in [0.5, 1]")
     round_index, base = manifest.get("round"), manifest.get("base_round")
     if not _is_int(round_index) or round_index < 1 or base != round_index - 1:
         raise SparseRoundError(f"round {round_index!r} on base {base!r} is not a round")
@@ -602,6 +819,9 @@ class RoundUpdate:
         self.manifest = check_manifest(manifest)
         self.round = int(manifest["round"])
         self.scales: dict[str, float] = manifest["scales"]
+        # None for plain averaging. With one, `apply` gives the look-ahead
+        # iterate and `outer_dense_` has to follow; `advance_state` does both.
+        self.outer = OuterStep.from_manifest(manifest)
         self._sites: list[tuple[str, float, TensorFile]] = []
         try:
             for site in manifest["sites"]:
@@ -641,10 +861,11 @@ class RoundUpdate:
         dense is small and is one stretch.
         """
         factor = self.scales.get(key, 1.0)
+        eta = self.outer.eta if self.outer is not None else 1.0
         prepared: list[Any] = []
         stretch = max(1, int(max_blocks)) * 256
         for _, weight, source in self._sites:
-            scale = _site_scale(weight, factor)
+            scale = _site_scale(weight, factor, eta)
             if source.is_sparse(key):
                 one = _SiteTensor(source, key, scale, numel)
                 if stretch % one.spec.block:
@@ -669,6 +890,9 @@ class RoundUpdate:
               max_blocks: int = APPLY_BLOCKS) -> int:
         """Apply this round to tensor `key`, held as the flat float32 `flat`, in
         place. Returns what `tensor_digest(flat)` changed by (0 unless `digest`).
+
+        For a round with an outer step this is its first half: `flat` becomes
+        the look-ahead iterate, and `outer_dense_` makes the model of it.
         """
         if flat.dtype != torch.float32 or flat.dim() != 1 or not flat.is_contiguous():
             raise ValueError(f"{key!r}: needs a flat contiguous float32 tensor")
@@ -792,6 +1016,9 @@ def apply_rounds(updates: list[RoundUpdate], key: str, flat: torch.Tensor, *,
     """
     if flat.dtype != torch.float32 or flat.dim() != 1 or not flat.is_contiguous():
         raise ValueError(f"{key!r}: needs a flat contiguous float32 tensor")
+    if any(update.outer is not None for update in updates):
+        raise ValueError(f"{key!r}: a round with an outer step moves two tensors; "
+                         f"use advance_state")
     numel = flat.numel()
     plans = [update._stretches(key, numel, max_blocks) for update in updates]
     changes = [0] * len(updates)
@@ -806,6 +1033,57 @@ def apply_rounds(updates: list[RoundUpdate], key: str, flat: torch.Tensor, *,
             changes[position] += update._apply_stretch(
                 key, prepared, window, origin, digest, max_blocks)
     return [change & _MASK for change in changes]
+
+
+def advance_state(updates: list[RoundUpdate], key: str, w: torch.Tensor,
+                  v: torch.Tensor | None, *, ndim: int, digest: int | None = None,
+                  max_blocks: int = APPLY_BLOCKS
+                  ) -> tuple[torch.Tensor, torch.Tensor | None,
+                             list[tuple[int, int | None]]]:
+    """Apply consecutive rounds to tensor `key` of the pair (model, look-ahead
+    iterate). Returns the pair after the last round and, when `digest` (the
+    digest of `w` as passed in) is given, the digests (model, iterate or None)
+    after each round.
+
+    `w` is flat contiguous float32 and is consumed, as is `v`; `v` is None where
+    the iterate is the model itself, which is the case after every round
+    without momentum. `ndim` is the tensor's own number of dimensions (outer
+    decay leaves 1-d tensors alone). Runs of plain rounds go through
+    `apply_rounds`; a round with an outer step is `RoundUpdate.apply` followed
+    by `outer_dense_`, the same two calls a site makes on each of its shards.
+    """
+    if w.dtype != torch.float32 or w.dim() != 1 or not w.is_contiguous():
+        raise ValueError(f"{key!r}: needs a flat contiguous float32 tensor")
+    trail: list[tuple[int, int | None]] = []
+    current = digest
+    position = 0
+    while position < len(updates):
+        update = updates[position]
+        if update.outer is None:
+            run = position
+            while run < len(updates) and updates[run].outer is None:
+                run += 1
+            # A plain round has no momentum: whatever the iterate was, it is the
+            # model again afterwards.
+            v = None
+            for change in apply_rounds(updates[position:run], key, w,
+                                       digest=current is not None, max_blocks=max_blocks):
+                if current is not None:
+                    current = (current + change) & _MASK
+                    trail.append((current, None))
+            position = run
+            continue
+        step = update.outer
+        previous = None
+        if step.beta != 0.0:
+            previous = v if v is not None else w.clone()
+        update.apply(key, w, max_blocks=max_blocks)
+        w, v = outer_dense_(w, previous, step, ndim)
+        if current is not None:
+            current = tensor_digest(w)
+            trail.append((current, tensor_digest(v) if v is not None else None))
+        position += 1
+    return w, v, trail
 
 
 def model_shapes(source: TensorFile) -> dict[str, tuple[int, ...]]:
@@ -889,6 +1167,8 @@ class SiteReference:
     def __init__(self, directory: str | os.PathLike[str], stem: str):
         self.path = Path(directory) / f"{stem}.pww"
         self.record_path = Path(directory) / f"{stem}.json"
+        # A file holds the model alone; see `apply`.
+        self.holds_outer_state = False
         self.round: int | None = None
         self.instance = ""
         self.digests: dict[str, int] = {}
@@ -987,6 +1267,14 @@ class SiteReference:
         if self.round is None:
             raise SparseRoundError("no reference copy to apply a round to")
         check_manifest(manifest)
+        if manifest.get("outer") is not None:
+            # Such a round changes every entry of the model and needs the
+            # look-ahead iterate beside it: two model-sized files rewritten a
+            # round, which is what the device-resident copy exists to avoid
+            # (`pww.sparsedevice`). The caller downloads the full model instead.
+            raise OuterStepNotKept(
+                f"round {manifest['round']} carries an outer step, which a "
+                f"reference kept as a file does not follow")
         if manifest["round"] != self.round + 1:
             raise SparseRoundError(
                 f"round {manifest['round']} does not follow the copy's round {self.round}")
@@ -1060,6 +1348,7 @@ def sync_reference(
     announced: tuple[int, str] | None = None,
     force: bool = False,
     workers: int | None = None,
+    momentum_blob: str = "",
 ) -> dict[str, Any]:
     """Bring a site's copy to `target_round`. Returns what it did.
 
@@ -1075,6 +1364,11 @@ def sync_reference(
     thrown away and built again from the base (`resynced`); if the one built from
     a fresh download disagrees as well, SparseRoundError. `force` skips straight
     to the download.
+
+    `momentum_blob`: the look-ahead iterate of the base, when the central node
+    holds one that is not the base itself (the base round had outer momentum).
+    A reference that keeps that state (`holds_outer_state`) downloads it with
+    the base; any other ignores it, and can then follow plain rounds only.
     """
     workdir = Path(workdir)
     info: dict[str, Any] = {"rounds": 0, "bytes": 0, "resynced": False, "adopted": "",
@@ -1147,19 +1441,26 @@ def sync_reference(
             f"round {target_round} cannot be reached from base {base_round} with "
             f"rounds published from {log_from}")
     failures: list[str] = []
+    with_momentum = bool(momentum_blob) and getattr(reference, "holds_outer_state", False)
     for attempt in attempts:
         try:
-            if attempt == "local":
+            if attempt in ("local", "download"):
                 reference.discard()
-                reference.adopt(local_model[0], base_round, instance, workers=workers)
-            elif attempt == "download":
-                reference.discard()
-                reference.adopt(fetched(base_blob), base_round, instance,
-                                consume=True, workers=workers)
+                extra = {"momentum": fetched(momentum_blob)} if with_momentum else {}
+                if attempt == "local":
+                    reference.adopt(local_model[0], base_round, instance,
+                                    workers=workers, **extra)
+                else:
+                    reference.adopt(fetched(base_blob), base_round, instance,
+                                    consume=True, workers=workers, **extra)
             why = problem()
             if not why:
                 advance()
                 why = problem()
+        except OuterStepNotKept:
+            # No other way of building the copy gets it past this round, and the
+            # copy itself is sound: it is kept for when the log starts later.
+            raise
         except Exception as exc:                                   # noqa: BLE001
             if attempt == "download":
                 reference.discard()

@@ -181,6 +181,38 @@ class Flower:
     times that median is uploaded but its unsent remainder is not carried forward
     (one diverged phase is then one bad upload, not thirty). 0 disables."""
 
+    sparse_device: bool = False
+    """Keep the float32 reference of sparse rounds on the training devices, each
+    rank its own rows (4 bytes a parameter spread over the ranks), instead of in
+    a file: a round is applied there, the parameters are set from it by a copy on
+    the device, and the delta is taken against it. Nothing model-sized is written
+    or read per round. Falls back to the file when a rank cannot do it (memory,
+    an unknown placement, a device that fails the start-up check).
+    `PWW_SPARSE_DEVICE=1` / `0` overrides. See `pww.sparsedevice`."""
+
+    sparse_device_budget_gib: float = 0.0
+    """`sparse_device` only: device memory, per rank, the reference (and the
+    outer-step state) may take. 0 lets it take up to a quarter of a CUDA device;
+    above the budget the mode refuses and the file is used."""
+
+    sparse_device_outer: bool = False
+    """`sparse_device` only: also keep the outer step's look-ahead iterate on the
+    devices (another 4 bytes a parameter) and reproduce the central node's outer
+    step from a round's sparse aggregate, so a round with outer momentum needs
+    no dense download. The central node uses such rounds only with
+    `--replicated-outer-step`."""
+
+    sparse_device_snapshot_every: int = 0
+    """`sparse_device` only: every this many rounds the ranks write their rows of
+    the reference to the staging directory while they train, and a restarted job
+    starts from that instead of downloading the base. 0: no snapshots; a
+    restarted job rebuilds from the central node."""
+
+    sparse_device_verify_every: int = 0
+    """`sparse_device` only: every this many rounds the digest of the reference
+    is recomputed from the values on the devices and compared with the one kept
+    round by round. 0: only what each round changed is digested."""
+
     staging_lock_stale_s: float = 120.0
     """Seconds without a refresh after which another host's lock on the staging
     directory (`<dump_folder>/blob-staging/owner.lock`) is taken over; a second job

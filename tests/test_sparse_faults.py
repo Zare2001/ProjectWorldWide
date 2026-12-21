@@ -173,9 +173,6 @@ def _():
         others = {
             "run": identity_for(net, run="pww|bbbb"),          # new run, same run id
             "cluster": identity_for(net, cluster="site-b"),
-            "model": identity_for(Net(rows=17)),               # another shape
-            "k": identity_for(net, k=16),
-            "block": identity_for(net, block=128),
         }
         for what, theirs in others.items():
             ef = td / f"ef-{what}.pww"
@@ -198,6 +195,81 @@ def _():
         os.replace(state.staged, state.pending)
         assert state.begin_round(4, merged_round=3) == 2, "kept the committed one"
         assert not state.pending.exists() and meta_of(ef)["round"] == 2
+
+
+@check("identity: an unknown run instance is not another run, and the model hash does not gate")
+def _():
+    with scratch() as td:
+        td = Path(td)
+        net = Net()
+        ref = zero_reference(net, td / "ref.pww")
+        set_delta(net, 0.01, 1)
+        known, unknown = identity_for(net, run="pww|aaaa"), identity_for(net, run="pww|")
+        # Stamped before the instance was known, read after -- and the reverse.
+        for label, stamped, reader in (("late", unknown, known), ("early", known, unknown)):
+            ef = td / f"ef-{label}.pww"
+            one_round(net, ref, td, 3, ef, ef_meta=stamped)
+            state = ErrorFeedbackState(ef, identity=reader)
+            assert state.foreign(ef) == "", (label, state.foreign(ef))
+            assert state.begin_round(4) == 3, label
+        # Another run id is another run whatever the instance.
+        ef = td / "ef-other.pww"
+        one_round(net, ref, td, 3, ef, ef_meta=identity_for(net, run="other|"))
+        assert ErrorFeedbackState(ef, identity=known).begin_round(4) is None
+        # A model hash that reads differently (the live parameter list is not
+        # guaranteed to read the same at every round start) does not discard a
+        # residual: tensors of another shape are refused where they are added.
+        ef = td / "ef-model.pww"
+        one_round(net, ref, td, 3, ef, ef_meta=identity_for(Net(rows=17)))
+        state = ErrorFeedbackState(ef, identity=known)
+        assert state.foreign(ef) == "" and state.begin_round(4) == 3
+        # Nor do k and block: the residual is a dense remainder, valid for any k.
+        for label, other in (("k", identity_for(net, k=64)), ("block", identity_for(net, block=128))):
+            ef = td / f"ef-{label}.pww"
+            one_round(net, ref, td, 3, ef, ef_meta=other)
+            state = ErrorFeedbackState(ef, identity=known)
+            assert state.foreign(ef) == "" and state.begin_round(4) == 3, label
+        assert {"model", "k", "block"} <= ErrorFeedbackState.ADVISORY
+
+
+@check("residual state: the reason a pending residual is dropped is in the log line")
+def _():
+    import logging
+    with scratch() as td:
+        td = Path(td)
+        net = Net()
+        ref = zero_reference(net, td / "ref.pww")
+        set_delta(net, 0.01, 1)
+        mine = identity_for(net)
+        lines: list[str] = []
+
+        class Catch(logging.Handler):
+            def emit(self, record):
+                lines.append(record.getMessage())
+
+        handler = Catch()
+        logging.getLogger("pww").addHandler(handler)
+        try:
+            cases = {
+                "says this cluster's last merged delta is of round 1":
+                    dict(meta=mine, base=4, merged=1),
+                "is being trained again": dict(meta=mine, base=3, merged=None),
+                "its cluster is 'site-b'": dict(meta=identity_for(net, cluster="site-b"),
+                                                base=4, merged=3),
+            }
+            for want, case in cases.items():
+                ef = td / f"ef-{len(lines)}.pww"
+                stream_gather_delta([net], ref, td / "d.pww", base_round=3, cluster="x",
+                                    tokens=1, dtype="sparseloco", ef_path=ef,
+                                    ef_meta=case["meta"])
+                state = ErrorFeedbackState(ef, identity=mine)
+                os.replace(state.staged, state.pending)
+                lines.clear()
+                state.begin_round(case["base"], merged_round=case["merged"])
+                assert not state.pending.exists() and not state.path.exists()
+                assert any("was not merged" in line and want in line for line in lines), (want, lines)
+        finally:
+            logging.getLogger("pww").removeHandler(handler)
 
 
 @check("identity: the model hash sees names and full shapes, and nothing that broadcasts passes")
@@ -479,6 +551,8 @@ class FakeFederated:
         self.inner_steps = STEPS
         self.poison: float | None = None
         self.loss = 2.0
+        self.step_scale = 0.01
+        self.last_delta: dict[str, torch.Tensor] = {}
 
     def set_pending_tag(self, tag): pass
     def set_grad_accum(self, value): pass
@@ -490,8 +564,12 @@ class FakeFederated:
 
     def run_inner_phase(self) -> dict:
         with torch.no_grad():
-            for param in self.model.parameters():
-                param.add_(torch.randn(param.shape) * 0.01)
+            self.last_delta = {}
+            for name, param in self.model.named_parameters():
+                step = torch.randn(param.shape) * self.step_scale
+                before = param.detach().clone()
+                param.add_(step)
+                self.last_delta[name] = param.detach() - before
             if self.poison is not None:
                 self.model[0].weight.view(-1)[5] = self.poison
         return {"loss": self.loss, "steps": STEPS, "tokens": STEPS * SEQ_LEN,
@@ -659,6 +737,98 @@ def _():
         third.stop_workers()
 
 
+@check("sparse site: a run instance learned in a later round does not cost the residual (pre-seeded server, sparse rounds from round 2)")
+def _():
+    with scratch() as td:
+        td = Path(td)
+        blob = FakeBlob(td / "blobs")
+        seed = FakeFederated("seed", td / "seed", "int8")
+        write_state_dict(blob.root / proto.global_blob("t", 0),
+                         {k: v.detach() for k, v in seed.model.named_parameters()})
+        for n in (1, 2, 3):
+            shutil.copyfile(blob.root / proto.global_blob("t", 0), blob.root / proto.global_blob("t", n))
+        # The site's one GET /run did not get through; the first two rounds are
+        # dense and carry no instance, the third names it (as sparse rounds do).
+        client, federated = make_client(td, "a", "sparseloco", blob)
+        client.set_run_identity("")
+        client.fit(round_config(0, **{rc.DELTA_MERGED_ROUND: -1}))
+        state = client._last_feedback
+        client.evaluate(round_config(1))                       # an evaluation between fits
+        client.fit(round_config(1, **{rc.DELTA_MERGED_ROUND: 0}))
+        assert meta_of(state.path)["round"] == 0, "round 0 was merged; its residual must be kept"
+        client.evaluate(round_config(2))
+        client.fit(round_config(2, **{rc.DELTA_MERGED_ROUND: 1,
+                                      proto.SPARSE_INSTANCE: "8cc4e1793169"}))
+        assert state.path.is_file() and meta_of(state.path)["round"] == 1, \
+            "the residual of round 1 was dropped when the instance became known"
+        client.fit(round_config(3, **{rc.DELTA_MERGED_ROUND: 2}))   # a dense round again
+        assert meta_of(state.path)["round"] == 2
+        assert meta_of(state.pending)["run"] == "t|8cc4e1793169", "the instance did not stick"
+        client.stop_workers()
+
+
+@check("upload: a link slower than one block per timeout is slow, not timed out")
+def _():
+    import http.client
+    import socket as socketlib
+    import pww.delta as delta
+    from pww.central.blobstore import BlobStore, make_server
+
+    def free_port() -> int:
+        for port in range(29620, 29640):
+            with socketlib.socket() as probe:
+                try:
+                    probe.bind(("127.0.0.1", port))
+                    return port
+                except OSError:
+                    continue
+        raise RuntimeError("no free port in 29620-29639")
+
+    class SlowSocket:
+        """Sends at a fixed rate; one sendall that needs longer than the socket's
+        timeout raises, as a real socket does (the timeout bounds the whole call)."""
+        rate = 8 * (1 << 20)                          # bytes per second
+
+        def __init__(self, sock):
+            self._sock = sock
+
+        def __getattr__(self, name):
+            return getattr(self._sock, name)
+
+        def sendall(self, data):
+            need = len(data) / self.rate
+            limit = self._sock.gettimeout()
+            if limit is not None and need > limit:
+                time.sleep(limit)
+                raise TimeoutError("timed out")
+            time.sleep(need)
+            return self._sock.sendall(data)
+
+    class SlowConnection(http.client.HTTPConnection):
+        def connect(self):
+            super().connect()
+            self.sock = SlowSocket(self.sock)
+
+    with scratch() as td:
+        td = Path(td)
+        port = free_port()
+        httpd = make_server(BlobStore(td / "store"), host="127.0.0.1", port=port, token="t")
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        source = td / "delta.pww"
+        source.write_bytes(os.urandom(6 << 20))       # 6 MiB: 0.75 s at this rate
+        client = delta.BlobClient(f"http://127.0.0.1:{port}", token="t", retries=1, budget=1.0)
+        client._connection = lambda timeout: SlowConnection("127.0.0.1", port, timeout=timeout)
+        saved = delta.ACK_TIMEOUT_S
+        delta.ACK_TIMEOUT_S = 0.3                     # a 4 MiB block needs 0.5 s
+        try:
+            assert client.put("x.pww", source) == source.stat().st_size
+        finally:
+            delta.ACK_TIMEOUT_S = saved
+            httpd.shutdown()
+        assert (td / "store" / "x.pww").read_bytes() == source.read_bytes()
+        assert delta.SEND_SLICE / SlowSocket.rate < 0.3 < delta.NET_BLOCK / SlowSocket.rate
+
+
 @check("round loop: an unaccepted fit result reaches the client; an accepted one does not")
 def _():
     calls: list[str] = []
@@ -812,6 +982,280 @@ def _():
                                          "cluster": "site-d"}))
         raises(rc.StagingBusy, lambda: client.fit(seed_config()))
         assert not blob.puts
+
+
+# ---------------------------------------------------------------------------
+# Upload format announced per round: k schedule and dense warm-up
+# ---------------------------------------------------------------------------
+
+def global_blobs(blob: FakeBlob, upto: int) -> None:
+    """The same model published as every round's global: what a site trains from."""
+    seed = FakeFederated("seed", blob.root.parent / "seed-model", "int8")
+    write_state_dict(blob.root / proto.global_blob("t", 0),
+                     {k: v.detach() for k, v in seed.model.named_parameters()})
+    for n in range(1, upto + 1):
+        shutil.copyfile(blob.root / proto.global_blob("t", 0), blob.root / proto.global_blob("t", n))
+
+
+def upload_of(blob: FakeBlob, cluster: str, base_round: int) -> Path:
+    return blob.root / proto.delta_blob("t", base_round, cluster)
+
+
+def k_of(path: Path) -> set[int]:
+    with TensorFile(path) as handle:
+        return {int(handle.spec(k)["k"]) for k in handle.keys
+                if handle.spec(k).get("quant") == "sparseloco_2bit"}
+
+
+@check("k schedule: parsed and validated at start-up, and looked up by tokens")
+def _():
+    steps = proto.parse_k_schedule("0:64, 250000000:32,500000000:16,7.5e8:8")
+    assert steps == [(0, 64), (250_000_000, 32), (500_000_000, 16), (750_000_000, 8)]
+    assert [proto.scheduled_k(steps, t) for t in (0, 249_999_999, 250_000_000, 10**12)] \
+        == [64, 64, 32, 8]
+    assert proto.parse_k_schedule("") == [] and proto.scheduled_k([], 5) is None
+    for bad in ("0:0", "0:257", "0:64,0:32", "100:64", "0:64,500:32,400:16", "64", "0:x", "-5:8"):
+        raises(ValueError, lambda bad=bad: proto.parse_k_schedule(bad))
+    assert proto.parse_k_schedule("0:128", block=128) == [(0, 128)]
+    raises(ValueError, lambda: proto.parse_k_schedule("0:129", block=128))
+
+
+@check("central node: announces k and the dense warm-up from the token count, in every fit config")
+def _():
+    from pww.central.strategy import FedMom
+
+    class Manager:
+        def num_available(self): return 2
+        def sample(self, num_clients, min_num_clients=None):
+            return [types.SimpleNamespace(cid=c) for c in ("a", "b")][:num_clients]
+
+    with scratch() as td:
+        td = Path(td)
+        net = FakeFederated("seed", td / "seed", "int8")
+        write_state_dict(td / "seed.pww", {k: v.detach() for k, v in net.model.named_parameters()})
+
+        def strategy(tag, **kwargs):
+            state = GlobalState(td / f"state-{tag}", storage_dtype=torch.float32)
+            state.initialise_from_file(td / "seed.pww")
+            (td / f"blobs-{tag}").mkdir()
+            return FedMom(state=state, blob_root=td / f"blobs-{tag}", blob_url="http://x",
+                          run_id="t", min_fit_clients=2, min_available_clients=2, **kwargs)
+
+        plain = strategy("plain")
+        for _, ins in plain.configure_fit(1, Manager()):
+            assert proto.SPARSE_K not in ins.config and proto.WIRE_DTYPE not in ins.config
+
+        both = strategy("both", sparse_k_schedule="0:64,1000:32,2000:8", sparse_after_tokens=1500)
+        seen = []
+        for tokens in (0, 999, 1000, 1499, 1500, 2000, 10**9):
+            both.state.total_tokens = tokens
+            configs = [ins.config for _, ins in both.configure_fit(1, Manager())]
+            assert len(configs) == 2 and all(
+                c.get(proto.SPARSE_K) == configs[0].get(proto.SPARSE_K) for c in configs)
+            seen.append((configs[0].get(proto.SPARSE_K), configs[0].get(proto.WIRE_DTYPE)))
+        assert seen == [(64, "int8"), (64, "int8"), (32, "int8"), (32, "int8"),
+                        (32, None), (8, None), (8, None)], seen
+        # A resumed server (token count from the durable state) says the same.
+        again = strategy("both2", sparse_k_schedule="0:64,1000:32,2000:8")
+        again.state.total_tokens = 1200
+        assert again.configure_fit(1, Manager())[0][1].config[proto.SPARSE_K] == 32
+        raises(ValueError, lambda: strategy("bad", sparse_k_schedule="0:300"))
+
+
+@check("k schedule at a site: k changes between rounds, nothing is lost and no residual is dropped")
+def _():
+    with scratch() as td:
+        td = Path(td)
+        blob = FakeBlob(td / "blobs")
+        global_blobs(blob, 6)
+        client, federated = make_client(td, "a", "sparseloco", blob)      # own sparse_k: 8
+        intended = {}
+        ks = [64, 64, 32, 16, 8, 8]
+        for base, k in enumerate(ks):
+            client.fit(round_config(base, **{rc.DELTA_MERGED_ROUND: base - 1, rc.SPARSE_K: k}))
+            for name, step in federated.last_delta.items():
+                intended[name] = intended.get(name, 0) + step.double()
+            assert k_of(upload_of(blob, "a", base)) == {k}, (base, k_of(upload_of(blob, "a", base)))
+            state = client._last_feedback
+            if base:
+                assert meta_of(state.path)["round"] == base - 1, f"round {base - 1}'s residual was dropped"
+            assert meta_of(state.pending)["k"] == k
+        sent = {}
+        for base in range(len(ks)):
+            for name, tensor in read(upload_of(blob, "a", base)).items():
+                sent[name] = sent.get(name, 0) + tensor.double()
+        left = read(client._last_feedback.pending)
+        for name, total in intended.items():
+            gap = float((total - sent[name] - left[name].double()).norm() / total.norm())
+            assert gap < 2e-2, (name, gap)        # bfloat16 rounding of residual and small tensors
+        # Without an announcement the site's own k is used, with the same residual.
+        client.fit(round_config(6, **{rc.DELTA_MERGED_ROUND: 5}))
+        assert k_of(upload_of(blob, "a", 6)) == {8}
+        assert meta_of(client._last_feedback.path)["round"] == 5
+        # An announcement that cannot be used is ignored, not obeyed.
+        shutil.copyfile(blob.root / proto.global_blob("t", 0), blob.root / proto.global_blob("t", 7))
+        client.fit(round_config(7, **{rc.DELTA_MERGED_ROUND: 6, rc.SPARSE_K: 999}))
+        assert k_of(upload_of(blob, "a", 7)) == {8}
+        client.stop_workers()
+
+
+@check("k schedule at a site: a process restarted mid-schedule uploads the announced k and keeps its residual")
+def _():
+    with scratch() as td:
+        td = Path(td)
+        blob = FakeBlob(td / "blobs")
+        global_blobs(blob, 3)
+        client, _ = make_client(td, "a", "sparseloco", blob)
+        client.set_run_identity("t:one")
+        client.fit(round_config(0, **{rc.DELTA_MERGED_ROUND: -1, rc.SPARSE_K: 64}))
+        client.fit(round_config(1, **{rc.DELTA_MERGED_ROUND: 0, rc.SPARSE_K: 64}))
+        pending = client._last_feedback.pending.read_bytes()
+        client.stop_workers()
+
+        again, _ = make_client(td, "a", "sparseloco", blob)                 # configured k: 8
+        again.set_run_identity("t:one")
+        again.fit(round_config(2, **{rc.DELTA_MERGED_ROUND: 1, rc.SPARSE_K: 32}))
+        state = again._last_feedback
+        assert state.path.read_bytes() == pending, "the residual of round 1 was not carried over the restart"
+        assert k_of(upload_of(blob, "a", 2)) == {32}
+        again.stop_workers()
+
+
+@check("central node: uploads with different k and block in one round merge to their plain mean")
+def _():
+    from pww.central.globalstate import Contribution
+    with scratch() as td:
+        td = Path(td)
+        torch.manual_seed(3)
+        model = {"w": torch.randn(40, 256) * 0.1, "v": torch.randn(9, 300) * 0.1, "g": torch.randn(50)}
+        write_state_dict(td / "seed.pww", model)
+        state = GlobalState(td / "state", storage_dtype=torch.float32)
+        state.initialise_from_file(td / "seed.pww")
+        items, decoded = [], []
+        for index, (block, k) in enumerate([(256, 64), (256, 8), (128, 16), (100, 3)]):
+            path = td / f"up{index}.pww"
+            with TensorWriter(path, meta={"kind": "delta", "base_round": 0}) as writer:
+                for key in sorted(model):
+                    writer.add_sparseloco_2bit(key, torch.randn_like(model[key]) * 0.01, block=block, k=k)
+            decoded.append(read(path))
+            items.append(Contribution(cluster=f"s{index}", path=path, weight=1.0, tokens=1,
+                                      steps=1, base_round=0, blob=path.name))
+        state.merge(items, server_learning_rate=1.0, server_momentum=0.0)
+        assert sorted(state.last_merged_clusters) == ["s0", "s1", "s2", "s3"]
+        got = read(state.global_path)
+        for key, start in model.items():
+            want = start + sum(d[key] for d in decoded) / len(decoded)
+            assert float((got[key] - want).abs().max()) < 1e-6, key
+
+
+@check("sparse rounds: a log whose uploads change k applies to the same bits on the central node and at a site")
+def _():
+    from pww import sparseround as sr
+    from pww.central.globalstate import Contribution
+
+    def bits(a, b):
+        return all(torch.equal(a[k].contiguous().view(torch.int32),
+                               b[k].contiguous().view(torch.int32)) for k in a)
+
+    with scratch() as td:
+        td = Path(td)
+        torch.manual_seed(5)
+        model = {"emb.weight": torch.randn(64, 256) * 0.5, "mlp.weight": torch.randn(30, 300) * 0.5,
+                 "norm.weight": torch.randn(48)}
+        write_state_dict(td / "seed.pww", model)
+        state = GlobalState(td / "state", storage_dtype=torch.float32, wire_dtype=torch.bfloat16,
+                            global_delta_wire=True, sparse_rounds=True)
+        state.initialise_from_file(td / "seed.pww")
+        reference = sr.SiteReference(td / "site", "copy")
+        (td / "site").mkdir()
+        reference.adopt(state.global_wire_path, 0, state.instance_id)
+        schedule = [(64, 64), (64, 32), (32, 16), (8, 8), (8, 64)]     # per round: site a's k, site b's k
+        for number, pair in enumerate(schedule, start=1):
+            items = []
+            for cluster, k in zip(("a", "b"), pair):
+                path = td / f"up-r{number}-{cluster}.pww"
+                with TensorWriter(path, meta={"kind": "delta", "base_round": number - 1}) as writer:
+                    for key in model:
+                        writer.add_sparseloco_2bit(key, torch.randn_like(model[key]) * 1e-3,
+                                                   block=256, k=k)
+                items.append(Contribution(cluster=cluster, path=path, weight=100.0 + number,
+                                          tokens=100, steps=1, base_round=number - 1,
+                                          blob=path.name))
+            assert state.merge(items, server_learning_rate=1.0, server_momentum=0.0) == number
+            assert state.sparse.active, "the round was not recorded as a sparse round"
+            manifest, raw = state.sparse.rounds[number]
+            reference.apply(manifest, {c.cluster: c.path for c in items}, raw=raw)
+        updates = state.sparse.open_updates()
+        try:
+            with state.open_global() as base:
+                server = {}
+                for key in base.keys:
+                    tensor = base.get(key, torch.float32).contiguous()
+                    for update in updates:
+                        update.apply(key, tensor.reshape(-1))
+                    server[key] = tensor
+        finally:
+            for update in updates:
+                update.close()
+        assert reference.round == len(schedule)
+        assert bits(server, read(reference.path)), "site copy and central model differ after k changes"
+        assert reference.verify()
+
+
+@check("dense warm-up: int8 uploads while announced, then sparse from an empty residual, with nothing reported as not merged")
+def _():
+    import logging
+    with scratch() as td:
+        td = Path(td)
+        blob = FakeBlob(td / "blobs")
+        global_blobs(blob, 5)
+        client, federated = make_client(td, "a", "sparseloco", blob)
+        staging = Path(federated.job_config.job.dump_folder) / "blob-staging"
+        # A residual an earlier sparse run left in this folder must not come back later.
+        stale = client._error_feedback("t")
+        net = Net()
+        ref = zero_reference(net, td / "ref.pww")
+        set_delta(net, 0.01, 1)
+        one_round(net, ref, td, 0, stale.path)
+        assert stale.path.is_file()
+
+        lines: list[str] = []
+
+        class Catch(logging.Handler):
+            def emit(self, record):
+                lines.append(record.getMessage())
+
+        handler = Catch()
+        logging.getLogger("pww").addHandler(handler)
+        try:
+            for base in (0, 1, 2):
+                tokens, metrics = client.fit(round_config(
+                    base, **{rc.DELTA_MERGED_ROUND: base - 1, rc.SPARSE_WIRE_DTYPE: "int8"}))
+                assert tokens > 0
+                assert meta_of(upload_of(blob, "a", base))["dtype"] == "int8_sym"
+                assert not list(staging.glob("*-ef-*")), sorted(p.name for p in staging.iterdir())
+            # The announcement is gone: sparse, with nothing carried in.
+            client.fit(round_config(3, **{rc.DELTA_MERGED_ROUND: 2}))
+            first = upload_of(blob, "a", 3)
+            assert meta_of(first)["dtype"] == "sparseloco_2bit" and k_of(first) == {8}
+            state = client._last_feedback
+            assert not state.path.exists() and meta_of(state.pending)["round"] == 3
+            plain_dir = td / "plain"
+            plain_dir.mkdir()
+            sent = sum(float(t.pow(2).sum()) for t in read(first).values()) ** 0.5
+            fresh = sum(float(t.pow(2).sum()) for t in federated.last_delta.values()) ** 0.5
+            assert sent < fresh, "the first sparse upload carried more than this round's delta"
+            client.fit(round_config(4, **{rc.DELTA_MERGED_ROUND: 3}))
+            assert meta_of(state.path)["round"] == 3
+        finally:
+            logging.getLogger("pww").removeHandler(handler)
+        assert not [line for line in lines if "not merged" in line or "discarding" in line], lines
+        # A site that uploads int8 by its own setting ignores nothing and changes nothing.
+        other, _ = make_client(td, "b", "int8", blob)
+        other.fit(round_config(0, **{rc.SPARSE_K: 64, rc.SPARSE_WIRE_DTYPE: "int8"}))
+        assert meta_of(upload_of(blob, "b", 0))["dtype"] == "int8_sym"
+        client.stop_workers()
+        other.stop_workers()
 
 
 def main() -> int:

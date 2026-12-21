@@ -221,6 +221,16 @@ def build_parser() -> argparse.ArgumentParser:
              "FedMom.annealed_outer_step.",
     )
     g.add_argument(
+        "--sparse-backlog", choices=("off", "pooled", "site"), default="off",
+        help="Sparse uploads under outer momentum. A sparse upload is this round's "
+             "delta plus what earlier rounds left unsent; fed to the momentum, the "
+             "second part is delayed twice and the loss with sparse uploads falls "
+             "well behind dense ones. 'pooled' gives that part a plain step of the "
+             "momentum's whole gain eta/(1-beta) instead, split by the norms the "
+             "sites report, one ratio per round; 'site' uses each site's own ratio. "
+             "Such a round is merged densely. 'off' (default) changes nothing.",
+    )
+    g.add_argument(
         "--momentum-warmup-rounds", type=int, default=0,
         help="Run the first N merges with outer beta=0 (plain FedAvg while populating "
              "the momentum buffer), avoiding Nesterov extrapolation across basins from "
@@ -233,6 +243,14 @@ def build_parser() -> argparse.ArgumentParser:
              "rewritten on the central node and the sites receive the other sites' "
              "uploads instead of a model or an int8 delta. Sites then hold the "
              "model in float32. Other rounds are merged and sent as before.",
+    )
+    g.add_argument(
+        "--replicated-outer-step", action="store_true",
+        help="With --sparse-rounds: also record a round that has a step size, outer "
+             "momentum or outer weight decay as a sparse round, when every cluster "
+             "in it keeps the outer step's state (flower.sparse_device_outer) and "
+             "reproduces the step itself. The sites then need no dense download "
+             "under momentum. Other rounds are merged and sent as before.",
     )
     g.add_argument(
         "--sparse-compact-every", type=int, default=8,
@@ -248,6 +266,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--sparse-keep-rounds", type=int, default=8,
         help="Sparse rounds kept in the blob store after the base has moved past "
              "them, for sites that are a few rounds behind.",
+    )
+    g.add_argument(
+        "--sparse-k-schedule", type=str, default="",
+        help="Entries per block for sparse uploads by cumulative tokens, e.g. "
+             "'0:64,250000000:32,500000000:16,750000000:8'. Announced to the sites "
+             "every round, so all switch at the same merge. Empty: each site uses "
+             "its own flower.sparse_k.",
+    )
+    g.add_argument(
+        "--sparse-after-tokens", type=int, default=0,
+        help="Dense warm-up: sites configured for sparse uploads send int8 deltas "
+             "until this many cumulative tokens, sparse ones afterwards (starting "
+             "with an empty remainder). 0: off.",
     )
     g.add_argument(
         "--max-outer-rel", type=float, default=0.0,
@@ -885,6 +916,7 @@ def main() -> None:
             sparse_rounds=args.sparse_rounds,
             sparse_compact_every=args.sparse_compact_every,
             sparse_compact_bytes=int(args.sparse_compact_gib * (1 << 30)),
+            replicated_outer=args.replicated_outer_step,
         )
 
     missing = [
@@ -1019,10 +1051,13 @@ def main() -> None:
         run_id=args.run_id,
         keep_rounds=args.keep_rounds,
         sparse_keep_rounds=args.sparse_keep_rounds,
+        sparse_k_schedule=args.sparse_k_schedule,
+        sparse_after_tokens=args.sparse_after_tokens,
         solo_full_step=args.solo_full_step,
         solo_momentum=args.solo_momentum,
         momentum_warmup_rounds=args.momentum_warmup_rounds,
         outer_anneal_tokens=args.outer_anneal_tokens,
+        sparse_backlog=args.sparse_backlog,
         max_outer_rel=args.max_outer_rel,
         outer_weight_decay=args.outer_weight_decay,
         dynamic_balance=args.dynamic_balance,

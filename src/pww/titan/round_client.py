@@ -48,11 +48,14 @@ import torch
 import torch.distributed as dist
 
 from .. import fedproto as proto
+from .. import sparsedevice
 from .. import sparseround
 from ..delta import (
     BlobClient,
     ErrorFeedbackState,
+    _named_parameters,
     ef_identity,
+    reshard_fsdp_modules,
     stream_apply_global,
     stream_gather_delta,
     stream_write_full,
@@ -69,6 +72,44 @@ CMD_STOP = "stop"
 CMD_NOOP = "noop"
 """Nothing to do; sent so the workers' wait on the control group does not time out.
 See `DiLoCoRoundClient.keepalive`."""
+CMD_SYNC = "sync"
+"""Carry out a plan on the device-resident reference and report
+(`sparsedevice.run_plan`); any number of these precede a round's fit or evaluate."""
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def load_reference(holder: "sparsedevice.DeviceHolder", model_parts: list,
+                   reference: str, group: Any = None, phase: dict | None = None):
+    """Set the live parameters to the round's model, on every rank alike.
+
+    `reference` is the file every rank reads, or the name of a reference held
+    on the devices (`sparsedevice.DEVICE_SUFFIX`): then the parameters are
+    copied from this rank's shards, nothing is read, and the shards are
+    returned for the delta to be taken against. `phase` is what rank 0 sent
+    with the round; a snapshot it asks for is written beside the phase.
+    """
+    if not str(reference).endswith(sparsedevice.DEVICE_SUFFIX):
+        stream_apply_global(model_parts, reference)
+        return None
+    shards = holder.shards
+    if shards is None or shards.round is None:
+        raise RuntimeError(
+            "rank 0 named a device-resident reference this rank does not hold")
+    reshard_fsdp_modules(model_parts)
+    shards.load_params(list(_named_parameters(model_parts)))
+    snapshot = (phase or {}).get("snapshot")
+    if snapshot:
+        rank, world = sparsedevice._world(group)
+        shards.start_snapshot(snapshot["dir"], snapshot["stem"], rank, world)
+    return shards
 
 DELTA_MERGED_ROUND = getattr(proto, "DELTA_MERGED_ROUND", "pww_delta_merged_round")
 """Round-config key, central node -> this cluster: the base round of the last merge
@@ -77,6 +118,10 @@ sparse uploads whether the residual of its previous delta may be carried forward
 `delta.ErrorFeedbackState`. A central node that does not send it leaves the site to
 infer the answer from the merge counter."""
 
+
+SPARSE_K = getattr(proto, "SPARSE_K", "pww_sparse_k")
+SPARSE_WIRE_DTYPE = getattr(proto, "WIRE_DTYPE", "pww_wire_dtype")
+"""Per-round upload settings the central node may announce; see `fedproto`."""
 
 RUN_INSTANCE = getattr(proto, "RUN_INSTANCE", "pww_run_instance")
 """Round-config key, central node -> cluster: the identity of the global state this
@@ -287,6 +332,8 @@ class DiLoCoRoundClient:
         if self.ef_max_ratio < 0.0 or self.ef_outlier_factor < 0.0:
             raise ValueError("ef_max_ratio and ef_outlier_factor must be >= 0")
         self._run_identity = ""
+        self._known_instance = ""
+        self._round_k = self.sparse_k
         self._ef_identity: dict[str, Any] = {}
         self._last_feedback: ErrorFeedbackState | None = None
         self.cluster_id = (
@@ -298,6 +345,18 @@ class DiLoCoRoundClient:
         self._cached_global = ""
         self._cached_round = -1
         self._marks_pending = False
+        # The reference of sparse rounds on the training devices instead of in a
+        # file; see `pww.sparsedevice`. Off unless configured.
+        self._device_enabled = _env_flag(
+            "PWW_SPARSE_DEVICE", bool(getattr(cfg, "sparse_device", False)))
+        self._device_outer = bool(getattr(cfg, "sparse_device_outer", False))
+        self._device_budget = int(
+            float(getattr(cfg, "sparse_device_budget_gib", 0.0)) * (1 << 30))
+        self._device_snapshot_every = int(getattr(cfg, "sparse_device_snapshot_every", 0))
+        self._device_verify_every = int(getattr(cfg, "sparse_device_verify_every", 0))
+        self._device_holder = sparsedevice.DeviceHolder()
+        self._device: sparsedevice.DeviceReference | None = None
+        self._device_failures = 0
         self.done = False
         # Before anything is staged: a second process in this directory must fail
         # here, at start-up, not after it has trained a phase from a damaged file.
@@ -436,7 +495,8 @@ class DiLoCoRoundClient:
         """Score the global model. Returns (loss, tokens scored, metrics)."""
         reference = self._fetch_global(config)
         self._broadcast(CMD_EVAL, reference=str(reference))
-        stream_apply_global(self.trainer.model_parts, reference)
+        load_reference(self._device_holder, self.trainer.model_parts, str(reference),
+                       self._control_group)
 
         loss, tokens = self.federated.validate()
         if not math.isfinite(loss):
@@ -595,6 +655,73 @@ class DiLoCoRoundClient:
     # --- following the model by sparse rounds ----------------------------------
 
     _sparse_reference: "sparseround.SiteReference | None" = None
+    _outer_refused = False
+
+    # Failures in a row after which the device-resident reference is given up for
+    # this process and the file is used.
+    DEVICE_STRIKES = 3
+
+    def _reference_stem(self, config: dict) -> str:
+        run_id = str(config.get(proto.RUN_ID, "pww"))
+        return (f"{proto.sanitise(run_id, 'run')}-sref-"
+                f"{proto.sanitise(self.cluster_id, 'cluster')}")
+
+    def _device_sync(self, plan: list[dict]) -> list[dict]:
+        """Have every rank carry out `plan` on its shards; their reports."""
+        self._broadcast(CMD_SYNC, plan=plan)
+        return sparsedevice.run_plan(
+            self._device_holder, self.trainer.model_parts, plan, self._control_group)
+
+    def _reference_for(self, staging: Path, stem: str):
+        """The object that holds this site's copy of the model: on the devices
+        when that is configured and every rank can do it, else the file."""
+        if self._device_enabled:
+            device = self._device
+            if device is None or device.stem != stem:
+                device = sparsedevice.DeviceReference(
+                    staging, stem, self._device_sync, outer=self._device_outer,
+                    budget_bytes=self._device_budget,
+                    snapshot_every=self._device_snapshot_every,
+                    verify_every=self._device_verify_every)
+                problem = device.setup()
+                if problem:
+                    logger.warning(
+                        "sparse_device is set but the reference stays a file: %s",
+                        problem)
+                    self._device_enabled = False
+                    device = None
+                else:
+                    info = device.info
+                    logger.info(
+                        "the reference of sparse rounds is held on the devices: %d "
+                        "rank(s) on %s, at most %.2f GiB a rank (%.2f GiB in all%s); "
+                        "the start-up check of the device arithmetic passed on every "
+                        "rank and the layout was confirmed by a gather",
+                        info["ranks"], info["device"], info["needed_max"] / 2**30,
+                        info["needed_total"] / 2**30,
+                        ", outer-step state included" if self._device_outer else "")
+                    # The file a previous configuration of this job kept is not
+                    # followed any more.
+                    sparseround.SiteReference(staging, stem).discard()
+                self._device = device
+            if device is not None:
+                return device
+        return sparseround.SiteReference(staging, stem)
+
+    def _device_shards(self, reference: Any):
+        """This rank's shards when `reference` names the device-resident copy."""
+        if str(reference).endswith(sparsedevice.DEVICE_SUFFIX):
+            return self._device_holder.shards
+        return None
+
+    def _phase_plan(self, reference: Any) -> dict | None:
+        """What goes to every rank with a fit: a snapshot of the device-resident
+        reference to write while training, when one is due."""
+        device = self._device
+        if device is None or not str(reference).endswith(sparsedevice.DEVICE_SUFFIX):
+            return None
+        snapshot = device.snapshot_request()
+        return {"snapshot": snapshot} if snapshot else None
 
     def _own_upload(self, run_id: str, base_round: int) -> Path:
         return self._staging_dir() / proto.delta_blob(run_id, base_round, self.cluster_id)
@@ -623,16 +750,43 @@ class DiLoCoRoundClient:
         self._sparse_reference = None
         try:
             if int(config.get(proto.SPARSE_ROUND, -1)) != target_round or target_round < 0:
-                return None
+                raise KeyError(proto.SPARSE_ROUND)
             base_round = int(config[proto.SPARSE_BASE])
             log_from = int(config[proto.SPARSE_LOG_FROM])
         except (KeyError, TypeError, ValueError):
+            if self._device is not None and self._device.round is not None:
+                # The model is not held as base + log now: the copy on the
+                # devices follows nothing and its memory is given back.
+                self._device.discard()
+            if self._device_enabled and self._device is None \
+                    and str(config.get(proto.SPARSE, "")) == "1":
+                # Sparse rounds may come. The mode is started now (it takes no
+                # memory until a model is loaded) because what this site reports
+                # it can follow decides how the central node records a round.
+                self._reference_for(staging, self._reference_stem(config))
             return None
+        stem = self._reference_stem(config)
+        reference = self._reference_for(staging, stem)
+        followed = self._follow_sparse(
+            reference, config, staging, target_round, base_round, log_from)
+        if followed is None and isinstance(reference, sparsedevice.DeviceReference) \
+                and not self._outer_refused:
+            # The devices could not be brought to the round. The round is not
+            # lost for that: the reference is built as a file, now, and the
+            # devices are tried again with the next round.
+            followed = self._follow_sparse(
+                sparseround.SiteReference(staging, stem), config, staging,
+                target_round, base_round, log_from)
+        return followed
+
+    def _follow_sparse(self, reference: Any, config: dict, staging: Path,
+                       target_round: int, base_round: int, log_from: int) -> Path | None:
+        """Bring `reference` -- the file, or the copy on the devices -- to
+        `target_round`. Its name when that worked, None when it did not."""
         run_id = str(config.get(proto.RUN_ID, "pww"))
         instance = str(config.get(proto.SPARSE_INSTANCE, ""))
-        stem = (f"{proto.sanitise(run_id, 'run')}-sref-"
-                f"{proto.sanitise(self.cluster_id, 'cluster')}")
-        reference = sparseround.SiteReference(staging, stem)
+        on_device = isinstance(reference, sparsedevice.DeviceReference)
+        self._outer_refused = False
         if (reference.path.name == self._cached_global and self._cached_round == target_round
                 and reference.load() and reference.round == target_round):
             logger.info("reusing %s already at round %d", reference.path.name, target_round)
@@ -640,7 +794,13 @@ class DiLoCoRoundClient:
             return reference.path
 
         announced = None
-        round_text, _, digest = str(config.get(proto.SPARSE_DIGEST, "")).partition(":")
+        # A reference that holds the outer step's iterate as well is compared
+        # with the digest of both, when the central node sends one.
+        digest_key = proto.SPARSE_DIGEST
+        if getattr(reference, "holds_outer_state", False) \
+                and config.get(proto.SPARSE_STATE_DIGEST):
+            digest_key = proto.SPARSE_STATE_DIGEST
+        round_text, _, digest = str(config.get(digest_key, "")).partition(":")
         if digest and round_text.lstrip("-").isdigit():
             announced = (int(round_text), digest)
         dense = None
@@ -662,14 +822,35 @@ class DiLoCoRoundClient:
                 own_upload=lambda base: self._own_upload(run_id, base),
                 local_model=dense, announced=announced,
                 force=str(config.get(proto.SPARSE_RESYNC, "")) == "1",
+                momentum_blob=(
+                    proto.sparse_momentum_blob(run_id, base_round)
+                    if str(config.get(proto.SPARSE_BASE_MOMENTUM, "")) == "1" else ""),
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "could not follow round %d by sparse rounds (%s: %s); falling back to "
-                "the full model", target_round, type(exc).__name__, exc)
+                "%s", target_round, type(exc).__name__, exc,
+                "a reference kept as a file" if on_device else "the full model")
             for leftover in staging.glob("*.part-sync"):
                 leftover.unlink(missing_ok=True)
+            if isinstance(exc, sparseround.OuterStepNotKept):
+                # Not a fault of the copy or of the devices: this site does not
+                # keep the outer step's state, and no reference of its own gets
+                # it past such a round. The full model, this round.
+                self._outer_refused = True
+            elif on_device:
+                reference.discard()
+                self._device_failures += 1
+                if self._device_failures >= self.DEVICE_STRIKES:
+                    logger.warning(
+                        "the device-resident reference failed %d times in a row; "
+                        "this process keeps its reference in a file from here on",
+                        self._device_failures)
+                    self._device_enabled = False
+                    self._device = None
             return None
+        if on_device:
+            self._device_failures = 0
         if dense is not None and dense[0] != reference.path:
             dense[0].unlink(missing_ok=True)
         self._cached_global = reference.path.name
@@ -701,6 +882,8 @@ class DiLoCoRoundClient:
         """Tell the central node this site follows sparse rounds, and which model
         it trained from (see `fedproto.REF_DIGEST`)."""
         metrics[proto.SPARSE_OK] = 1
+        if self._device_enabled and self._device_outer and self._device is not None:
+            metrics[proto.SPARSE_OUTER_OK] = 1
         reference = self._sparse_reference
         if reference is not None and reference.round is not None:
             metrics[proto.REF_DIGEST] = f"{reference.round}:{reference.digest()}"
@@ -716,6 +899,35 @@ class DiLoCoRoundClient:
         local_eval = self._wants_local_eval(config)
         delta_dtype = self._blob_delta_dtype()
         error_feedback: ErrorFeedbackState | None = None
+        sparse_k = self.sparse_k
+        if delta_dtype == "sparseloco":
+            # What the central node announces for this round wins over the site's
+            # own setting, so that every cluster changes at the same merge.
+            announced = str(config.get(SPARSE_WIRE_DTYPE, "") or "").lower()
+            if announced == "int8":
+                # Dense warm-up. No residual is kept, and none an earlier sparse
+                # round left is allowed to wait for the first sparse upload.
+                delta_dtype = "int8"
+                self._error_feedback(run_id).reset()
+                self._last_feedback = None
+            elif announced not in ("", "sparseloco"):
+                logger.warning("the central node announced upload format %r, which "
+                               "this cluster does not switch to; uploading sparse",
+                               announced)
+            try:
+                wanted = int(config.get(SPARSE_K, 0) or 0)
+            except (TypeError, ValueError):
+                wanted = 0
+            if 1 <= wanted <= self.sparse_block:
+                if wanted != self._round_k:
+                    logger.info("this round uploads %d entries per block of %d "
+                                "(announced by the central node)", wanted,
+                                self.sparse_block)
+                sparse_k = wanted
+            elif wanted:
+                logger.warning("ignoring announced sparse k %r (block is %d); using %d",
+                               config.get(SPARSE_K), self.sparse_block, sparse_k)
+            self._round_k = sparse_k
         if delta_dtype == "sparseloco":
             # Settled before the phase rather than after it: the previous round's
             # residual is either promoted or gone by the time this one is written,
@@ -727,10 +939,15 @@ class DiLoCoRoundClient:
             instance = str(
                 config.get(RUN_INSTANCE, "")
                 or config.get(getattr(proto, "SPARSE_INSTANCE", "pww_sparse_instance"), "")
-                or self._run_identity.rpartition(":")[2])
+                or self._run_identity.rpartition(":")[2]
+                or self._known_instance)
+            # Kept once known: a round whose config does not carry it (a dense
+            # round between sparse ones) must not stamp "unknown" after a round
+            # that stamped the real value, or the other way round.
+            self._known_instance = instance
             self._ef_identity = ef_identity(
                 self.trainer.model_parts, run=f"{run_id}|{instance}",
-                cluster=self.cluster_id, block=self.sparse_block, k=self.sparse_k)
+                cluster=self.cluster_id, block=self.sparse_block, k=sparse_k)
             error_feedback = self._error_feedback(run_id)
             self._last_feedback = error_feedback
             carried = error_feedback.begin_round(base_round, self._merged_round(config))
@@ -763,12 +980,14 @@ class DiLoCoRoundClient:
             logger.info("seeded the global model from this cluster's initial weights")
         else:
             reference = self._fetch_global(config)
+            phase = self._phase_plan(reference)
             self._broadcast(CMD_FIT, reference=str(reference),
                             global_step=self._global_step_for(config),
                             inner_steps=inner_steps, local_eval=local_eval,
                             grad_accum=grad_accum, lr_mult=lr_mult,
-                            lr_mult_end=lr_mult_end)
-            stream_apply_global(self.trainer.model_parts, reference)
+                            lr_mult_end=lr_mult_end, plan=phase)
+            load_reference(self._device_holder, self.trainer.model_parts,
+                           str(reference), self._control_group, phase)
             self.federated.decay_inner_momentum()
             seeded = False
 
@@ -784,10 +1003,11 @@ class DiLoCoRoundClient:
             ef_path=error_feedback.path if error_feedback is not None else None,
             ef_beta=self.ef_beta,
             sparse_block=self.sparse_block,
-            sparse_k=self.sparse_k,
+            sparse_k=sparse_k,
             ef_meta=self._ef_identity if error_feedback is not None else None,
             ef_max_ratio=self.ef_max_ratio,
             ef_outlier_factor=self.ef_outlier_factor,
+            device_reference=self._device_shards(reference),
         )
         if seeded:
             # The float32 seed was this round's reference and nothing reads it again.
@@ -931,6 +1151,7 @@ class DiLoCoRoundClient:
         grad_accum: int = -1,
         lr_mult: float = -1.0,
         lr_mult_end: float = -1.0,
+        plan: Any = None,
     ) -> None:
         """Tell the other ranks which collectives to enter, and over which file.
 
@@ -958,7 +1179,8 @@ class DiLoCoRoundClient:
         if dist.is_initialized() and dist.get_world_size() > 1:
             dist.broadcast_object_list(
                 [(command, reference, write_full,
-                  global_step, inner_steps, local_eval, grad_accum, lr_mult, lr_mult_end)],
+                  global_step, inner_steps, local_eval, grad_accum, lr_mult, lr_mult_end,
+                  plan)],
                 src=0, group=self._control_group,
             )
 
@@ -999,7 +1221,7 @@ def broadcast_stop(control_group: Any | None = None) -> None:
     """
     if dist.is_initialized() and dist.get_world_size() > 1:
         dist.broadcast_object_list(
-            [(CMD_STOP, "", False, -1, -1, False, -1, -1.0, -1.0)],
+            [(CMD_STOP, "", False, -1, -1, False, -1, -1.0, -1.0, None)],
             src=0, group=control_group,
         )
 
@@ -1013,6 +1235,7 @@ def run_worker_loop(
     the same functions rank 0 does, with `is_writer=False` where bytes would be
     produced.
     """
+    holder = sparsedevice.DeviceHolder()
     while True:
         box: list[Any] = [None]
         # On the gloo control group: this wait spans the whole round barrier -- the slow
@@ -1020,10 +1243,18 @@ def run_worker_loop(
         # 300s watchdog SIGABRTed the fast site mid-run. See _broadcast.
         dist.broadcast_object_list(box, src=0, group=control_group)
         (command, reference, write_full,
-         global_step, inner_steps, local_eval, grad_accum, lr_mult, lr_mult_end) = box[0]
+         global_step, inner_steps, local_eval, grad_accum, lr_mult, lr_mult_end,
+         plan) = box[0]
 
         if command == CMD_NOOP:
             continue                 # a keep-alive from an idle leader; keep waiting
+
+        if command == CMD_SYNC:
+            # This rank's part of the device-resident reference: files read and
+            # tensors changed here, then one exchange of reports with every rank.
+            sparsedevice.run_plan(
+                holder, federated.trainer.model_parts, plan, control_group)
+            continue
 
         # Every rank owns an LR scheduler, so every rank has to be moved -- aligning only
         # rank 0 would leave the shards optimising at different learning rates within a
@@ -1050,12 +1281,14 @@ def run_worker_loop(
                     federated.trainer.model_parts, reference, is_writer=False
                 )
             else:
-                stream_apply_global(federated.trainer.model_parts, reference)
+                shards = load_reference(
+                    holder, federated.trainer.model_parts, reference, control_group, plan)
                 federated.decay_inner_momentum()
             federated.run_inner_phase()
             stream_gather_delta(
                 federated.trainer.model_parts, reference, "",
                 base_round=0, cluster="", tokens=0, is_writer=False,
+                device_reference=None if write_full else shards,
             )
             # The Jensen-gauge endpoint validation, mirroring rank 0's
             # `_local_endpoint_eval` -- same collectives, same position after the
@@ -1063,7 +1296,7 @@ def run_worker_loop(
             if local_eval:
                 federated.validate()
         elif command == CMD_EVAL:
-            stream_apply_global(federated.trainer.model_parts, reference)
+            load_reference(holder, federated.trainer.model_parts, reference, control_group)
             federated.validate()
         else:
             logger.error("unknown command %r from rank 0", command)
