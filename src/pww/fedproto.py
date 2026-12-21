@@ -55,6 +55,11 @@ hold global[r-1] cached locally. Clients without the base fall back to GLOBAL_BL
 GLOBAL_DELTA_FROM = "pww_global_delta_from"
 """Round index that GLOBAL_DELTA_BLOB is measured relative to (merge_round - 1)."""
 
+DELTA_MERGED_ROUND = "pww_delta_merged_round"
+"""Per cluster: the base round of the last delta of THIS cluster that was merged, -1
+if none has been. A cluster whose delta for round N was left out of the merge (late,
+stale, refused) keeps the value it had, so it can tell its delta was not applied."""
+
 NEED_INIT = "pww_need_init"
 """'1' when the central node has no global model yet and this cluster should upload
 its freshly initialised weights to `INIT_BLOB` to become the starting point."""

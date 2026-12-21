@@ -156,6 +156,21 @@ class Flower:
     Either way the central node holds its momentum state and the authoritative global
     model in its own storage dtype (see central/globalstate.py)."""
 
+    sparse_block: int = 256
+    """`wire_dtype = "sparseloco"` only: entries per block. At most 256, because the
+    position inside a block travels as one byte."""
+
+    sparse_k: int = 8
+    """`wire_dtype = "sparseloco"` only: entries sent per block (8 of 256 is 3.125%)."""
+
+    ef_beta: float = 1.0
+    """`wire_dtype = "sparseloco"` only: factor on the unsent remainder carried into the
+    next round's delta. 1.0 loses nothing; below 1 forgets old remainder."""
+
+    ef_max_age: int = 8
+    """`wire_dtype = "sparseloco"` only: a remainder older than this many merges is
+    dropped instead of being added to a model that has moved on."""
+
     inner_momentum_decay: float = 1.0
     """Factor in [0.0, 1.0] multiplying AdamW's first moment (`exp_avg`) after
     applying new global weights at an outer boundary, while preserving `exp_avg_sq`.

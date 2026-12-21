@@ -666,14 +666,16 @@ class PWWFedMom:
             )
 
         accums = self._dynamic_grad_accums(clients, server_round)
-        if accums:
-            return [
-                (client, FitIns((
-                    {**config, proto.GRAD_ACCUM: accums[client.cid]}
-                    if client.cid in accums else config)))
-                for client in clients
-            ]
-        return [(client, FitIns(config)) for client in clients]
+        instructions = []
+        for client in clients:
+            # Per cluster, from the durable record: whether ITS last delta was merged.
+            record = self.state.clusters.get(client.cid)
+            own = {**config, proto.DELTA_MERGED_ROUND: (
+                record.last_merged_base_round if record is not None else -1)}
+            if client.cid in accums:
+                own[proto.GRAD_ACCUM] = accums[client.cid]
+            instructions.append((client, FitIns(own)))
+        return instructions
 
     def configure_evaluate(
         self, server_round: int, client_manager: ClientManager

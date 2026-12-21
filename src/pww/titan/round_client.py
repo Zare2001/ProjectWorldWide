@@ -41,7 +41,13 @@ import torch
 import torch.distributed as dist
 
 from .. import fedproto as proto
-from ..delta import BlobClient, stream_apply_global, stream_gather_delta, stream_write_full
+from ..delta import (
+    BlobClient,
+    ErrorFeedbackState,
+    stream_apply_global,
+    stream_gather_delta,
+    stream_write_full,
+)
 from ..logging_utils import get_logger
 from ..tensorio import apply_delta_file
 from .trainer import FederatedTrainer
@@ -54,6 +60,13 @@ CMD_STOP = "stop"
 CMD_NOOP = "noop"
 """Nothing to do; sent so the workers' wait on the control group does not time out.
 See `DiLoCoRoundClient.keepalive`."""
+
+DELTA_MERGED_ROUND = getattr(proto, "DELTA_MERGED_ROUND", "pww_delta_merged_round")
+"""Round-config key, central node -> this cluster: the base round of the last merge
+that included THIS cluster's delta (negative if none). It is what tells a site using
+sparse uploads whether the residual of its previous delta may be carried forward; see
+`delta.ErrorFeedbackState`. A central node that does not send it leaves the site to
+infer the answer from the merge counter."""
 
 
 class DiLoCoRoundClient:
@@ -75,6 +88,23 @@ class DiLoCoRoundClient:
         self._control_group = control_group
         cfg = federated.job_config.flower
         self.wire_dtype = cfg.wire_dtype
+        # Sparse-upload settings. Read with defaults so a config section written
+        # before they existed still loads, and checked here: a bad value would
+        # otherwise first be noticed by the encoder, after a whole phase of training.
+        self.sparse_block = int(getattr(cfg, "sparse_block", 256))
+        self.sparse_k = int(getattr(cfg, "sparse_k", 8))
+        self.ef_beta = float(getattr(cfg, "ef_beta", 1.0))
+        self.ef_max_age = int(getattr(cfg, "ef_max_age", 8))
+        if not 1 <= self.sparse_block <= 256:
+            raise ValueError(
+                f"sparse_block must be in 1..256 (block indices are one byte), "
+                f"got {self.sparse_block}")
+        if not 1 <= self.sparse_k <= self.sparse_block:
+            raise ValueError(
+                f"sparse_k must be in 1..sparse_block ({self.sparse_block}), "
+                f"got {self.sparse_k}")
+        if not 0.0 <= self.ef_beta <= 1.0:
+            raise ValueError(f"ef_beta must be in [0, 1], got {self.ef_beta}")
         self.cluster_id = (
             federated.job_config.darl.cluster_id or federated.job_config.darl.site or "pww"
         )
@@ -251,6 +281,28 @@ class DiLoCoRoundClient:
             return torch.float32
         return torch.bfloat16
 
+    def _error_feedback(self, run_id: str) -> ErrorFeedbackState:
+        """This cluster's residual files for `run_id`, in the staging directory.
+
+        On scratch like everything else there, and named by run and cluster, so a
+        restarted job finds the residual its predecessor left and two replicas
+        sharing a dump folder cannot read each other's.
+        """
+        name = f"{proto.sanitise(run_id, 'run')}-ef-{proto.sanitise(self.cluster_id, 'cluster')}.pww"
+        return ErrorFeedbackState(self._staging_dir() / name, max_age=self.ef_max_age)
+
+    @staticmethod
+    def _merged_round(config: dict) -> int | None:
+        """What the central node says about this cluster's last merged delta, if it
+        says anything."""
+        raw = config.get(DELTA_MERGED_ROUND)
+        if raw is None or raw == "":
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
     def _fetch_global(self, config: dict) -> Path:
         """Download the round's global weights, preferring an int8 global delta when
         we already have the preceding global round cached locally."""
@@ -315,6 +367,17 @@ class DiLoCoRoundClient:
         grad_accum = self._apply_grad_accum(config)
         lr_mult, lr_mult_end = self._apply_lr_mult(config)
         local_eval = self._wants_local_eval(config)
+        delta_dtype = self._blob_delta_dtype()
+        error_feedback: ErrorFeedbackState | None = None
+        if delta_dtype == "sparseloco":
+            # Settled before the phase rather than after it: the previous round's
+            # residual is either promoted or gone by the time this one is written,
+            # so scratch never holds three of them.
+            error_feedback = self._error_feedback(run_id)
+            carried = error_feedback.begin_round(base_round, self._merged_round(config))
+            if carried is not None:
+                logger.info("carrying the error-feedback residual of round %d into "
+                            "round %d", carried, base_round)
         if str(config.get(proto.NEED_INIT, "")) == "1":
             # Cold start: this cluster's freshly initialised weights become the global
             # model. Written before any training so the delta below is measured against
@@ -350,14 +413,15 @@ class DiLoCoRoundClient:
 
         delta_name = proto.delta_blob(run_id, base_round, self.cluster_id)
         delta_path = staging / delta_name
-        delta_dtype = self._blob_delta_dtype()
-        ef_path = staging / f"{run_id}-ef-{self.cluster_id}.pww" if delta_dtype == "sparseloco" else None
-        _, drift = stream_gather_delta(
+        written, drift = stream_gather_delta(
             self.trainer.model_parts, reference, delta_path,
             base_round=base_round, cluster=self.cluster_id,
             tokens=int(result["tokens"]),
             dtype=delta_dtype,
-            ef_path=ef_path,
+            ef_path=error_feedback.path if error_feedback is not None else None,
+            ef_beta=self.ef_beta,
+            sparse_block=self.sparse_block,
+            sparse_k=self.sparse_k,
         )
 
         metrics = self._round_metrics(result, drift, base_round)
@@ -377,9 +441,30 @@ class DiLoCoRoundClient:
                 "uploading a delta", result["steps"], result["exhausted"], result.get("loss"),
             )
             delta_path.unlink(missing_ok=True)
+            if error_feedback is not None:
+                error_feedback.discard_staged()
             return 0, metrics
 
-        self._client_for(config).put(delta_name, delta_path)
+        if written is None:
+            # The sparse encoder refused a non-finite delta although the phase's loss
+            # was finite. Same answer as a diverged phase: nothing to merge.
+            logger.warning(
+                "round %d produced a non-finite delta; reporting 0 tokens and not "
+                "uploading it", base_round)
+            if error_feedback is not None:
+                error_feedback.discard_staged()
+            return 0, metrics
+
+        try:
+            self._client_for(config).put(delta_name, delta_path)
+        except BaseException:
+            # Not uploaded, so its residual must never be carried forward.
+            if error_feedback is not None:
+                error_feedback.discard_staged()
+            raise
+        if error_feedback is not None:
+            # Uploaded, not yet merged: the next round's config decides.
+            error_feedback.mark_uploaded()
         metrics[proto.DELTA_BLOB] = delta_name
         # The staged delta is the server's now; keeping it would grow the site's
         # scratch by one model per round.

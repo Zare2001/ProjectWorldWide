@@ -36,10 +36,15 @@ Without the check that stale delta would be averaged in as though it were curren
 from __future__ import annotations
 
 import json
+import math
+import mmap
 import os
+import queue
 import shutil
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -84,6 +89,10 @@ class ClusterRecord:
     rounds_contributed: int = 0
     tokens_total: int = 0
     stale_rejected: int = 0
+    # The round the cluster's last MERGED delta was computed against; -1 if none
+    # has been merged. A delta that was left out (late, stale, refused) does not
+    # move it, which is how the cluster learns its update was not applied.
+    last_merged_base_round: int = -1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -92,6 +101,7 @@ class ClusterRecord:
             "rounds_contributed": self.rounds_contributed,
             "tokens_total": self.tokens_total,
             "stale_rejected": self.stale_rejected,
+            "last_merged_base_round": self.last_merged_base_round,
         }
 
     @classmethod
@@ -107,8 +117,20 @@ class NonFiniteContribution(ValueError):
     """A delta contained NaN/Inf values or diverged beyond safe bounds."""
 
 
+class MalformedContribution(NonFiniteContribution):
+    """An upload that cannot be decoded, or does not describe the global model.
+
+    A kind of `NonFiniteContribution` so that a caller which already treats "the
+    round's deltas were unusable" as a round without a merge does the same here.
+    """
+
+
 class _BadContributorsError(Exception):
-    """Internal control-flow signal to drop non-finite contributors and retry once."""
+    """Internal control-flow signal to drop bad contributors and retry."""
+
+    def __init__(self, indices: set[int]):
+        super().__init__(f"bad contributors {sorted(indices)}")
+        self.indices = set(indices)
 
 
 class GlobalState:
@@ -428,11 +450,21 @@ class GlobalState:
         outer_wd_factor: float = 0.0,
         max_weight_growth: float = 0.0,
         step_policy: Any = None,
+        workers: int | None = None,
+        memory_budget: int | None = None,
+        direct_io: bool | None = None,
     ) -> int:
         """Apply FedMom to the deltas in `contributions`; returns the new round.
 
-        Streams key by key. `contributions` weights must already be normalised to
+        Streams tensor by tensor, `workers` of them at a time (default: see
+        `_default_workers`), holding at most about `memory_budget` bytes of tensors
+        (default 8 GiB, and never less than one tensor needs). `direct_io` writes
+        the new files past the page cache; left None it is decided by
+        `_direct_io_wanted`. `contributions` weights must already be normalised to
         sum to 1 -- see `normalise`.
+
+        An upload that cannot be read, or does not describe this model, is left
+        out and the others are merged; `MalformedContribution` if none is left.
         """
         items = list(contributions)
         if not items:
@@ -465,19 +497,11 @@ class GlobalState:
         # overflow float16 to inf.
         shares = [item.weight / total for item in fresh]
 
-        write_wire = self.wire_dtype != self.storage_dtype
-        write_gdelta = self.global_delta_wire
-        new_global = self.dir / f"{GLOBAL_NAME}.next"
-        new_wire = self.dir / f"{GLOBAL_WIRE_NAME}.next"
-        new_gdelta = self.dir / f"{GLOBAL_DELTA_WIRE_NAME}.next"
-        new_momentum = self.dir / f"{MOMENTUM_NAME}.next"
-
-        deltas = [TensorFile(item.path) for item in fresh]
+        admitted = self._admit(fresh)
+        deltas = [handle for _, handle in admitted]
         try:
-            self._check_shapes(deltas, fresh)
             started = time.monotonic()
-            peak_bytes = 0
-            active_pairs: list[tuple[Contribution, TensorFile]] = list(zip(fresh, deltas))
+            active_pairs: list[tuple[Contribution, TensorFile]] = list(admitted)
 
             while True:
                 cur_items = [p[0] for p in active_pairs]
@@ -495,163 +519,26 @@ class GlobalState:
                 if step_policy is not None:
                     server_learning_rate, server_momentum, outer_wd_factor = (
                         step_policy(cur_items))
-                has_momentum = self.momentum_path.is_file() and server_momentum != 0.0
 
-                bad_indices: set[int] = set()
-                clipped_tensors = 0
                 try:
-                    with self.open_global() as current, TensorWriter(
-                        new_global, meta={"round": self.round + 1, "kind": "global"}
-                    ) as out_global, TensorWriter(
-                        new_momentum, meta={"round": self.round + 1, "kind": "momentum"}
-                    ) as out_momentum:
-                        out_wire = (
-                            TensorWriter(new_wire, meta={"round": self.round + 1, "kind": "global"})
-                            if write_wire else None
-                        )
-                        out_gdelta = (
-                            TensorWriter(
-                                new_gdelta,
-                                meta={
-                                    "round": self.round + 1,
-                                    "from_round": self.round,
-                                    "kind": "global_delta",
-                                },
-                            )
-                            if write_gdelta else None
-                        )
-                        previous = TensorFile(self.momentum_path) if has_momentum else None
-                        # The model the sites hold now; see the closed loop below.
-                        held = (TensorFile(self.global_wire_path)
-                                if write_wire and write_gdelta
-                                and self.global_wire_path.is_file() else None)
-                        try:
-                            for key in current.keys:
-                                w_t = current.get(key, torch.float32)
-
-                                # Single-pass merge + finiteness check: healthy rounds read
-                                # each delta tensor exactly once.
-                                accumulator = torch.zeros_like(w_t)
-                                for idx, (share, delta) in enumerate(zip(shares, cur_deltas)):
-                                    d_t = delta.get(key, torch.float32)
-                                    if not torch.isfinite(d_t).all():
-                                        bad_indices.add(idx)
-                                        logger.error(
-                                            "rejecting delta from %r: non-finite values in "
-                                            "tensor %r; global model and momentum left "
-                                            "untouched for this contributor",
-                                            cur_items[idx].cluster, key,
-                                        )
-                                    elif max_weight_growth > 0.0 and float(
-                                            d_t.abs().max()) > max_weight_growth * max(
-                                            float(w_t.abs().max()), WEIGHT_FLOOR):
-                                        # Finite, and far outside anything training
-                                        # produces: a diverged site, a corrupted upload
-                                        # or a wrong model. Averaged in, it replaces
-                                        # the global model with garbage for good.
-                                        bad_indices.add(idx)
-                                        logger.error(
-                                            "rejecting delta from %r: tensor %r changes "
-                                            "by up to %.3g, more than %gx the global "
-                                            "model's largest weight there (%.3g); the "
-                                            "site diverged or its upload is corrupt",
-                                            cur_items[idx].cluster, key,
-                                            float(d_t.abs().max()), max_weight_growth,
-                                            float(w_t.abs().max()),
-                                        )
-                                    elif not bad_indices:
-                                        accumulator.add_(d_t, alpha=share)
-                                if bad_indices:
-                                    # Abort partial outputs and retry without bad contributors.
-                                    raise _BadContributorsError()
-
-                                if max_outer_rel > 0.0:
-                                    w_norm = float(w_t.norm().item())
-                                    d_norm = float(accumulator.norm().item())
-                                    if w_norm > 0.0 and d_norm > max_outer_rel * w_norm:
-                                        accumulator.mul_((max_outer_rel * w_norm) / d_norm)
-                                        clipped_tensors += 1
-
-                                v_next = accumulator.mul_(server_learning_rate).add_(w_t)
-
-                                if server_momentum == 0.0:
-                                    w_next = v_next.clone()
-                                else:
-                                    v_prev = previous.get(key, torch.float32) if previous else w_t.clone()
-                                    w_next = v_prev.mul_(-server_momentum).add_(
-                                        v_next, alpha=1.0 + server_momentum
-                                    )
-
-                                # Decoupled outer weight decay on >=2D weights only
-                                # (automatically excludes 1D RMSNorm scales and biases).
-                                # Applied identically to (v_next, w_next) so outer Nesterov
-                                # never compounds weight decay across rounds: after R rounds
-                                # pure decay is (1 - outer_wd_factor)^R regardless of beta.
-                                if outer_wd_factor > 0.0 and w_t.ndim >= 2:
-                                    wd_scale = 1.0 - min(0.25, float(outer_wd_factor))
-                                    w_next.mul_(wd_scale)
-                                    v_next.mul_(wd_scale)
-
-                                if not (torch.isfinite(w_next).all() and torch.isfinite(v_next).all()):
-                                    raise NonFiniteContribution(
-                                        f"merged tensor {key!r} became non-finite; aborting round "
-                                        f"{self.round} without modifying global state"
-                                    )
-
-                                out_global.add(key, w_next.to(self.storage_dtype))
-                                if out_gdelta is not None and out_wire is not None \
-                                        and held is not None:
-                                    # Closed loop. `held` is the model every site has:
-                                    # the wire file, which a new site downloads whole
-                                    # and a running site reaches by applying deltas.
-                                    # The delta is taken against THAT, and the next
-                                    # wire file is what a site computes from it, bit
-                                    # for bit (tensorio.apply_delta_file). The delta
-                                    # used to be taken against bf16(w_t), which a
-                                    # running site does not hold: whatever the int8
-                                    # step rounded away was never sent again. Chiefly
-                                    # that was the outer weight decay, a tiny uniform
-                                    # shrink, so sites following by delta kept larger
-                                    # weights than the server (+0.47% of the norm
-                                    # after a day), scored the model 0.005-0.009
-                                    # better than a site that had just downloaded it,
-                                    # and no two sites with different histories
-                                    # trained from the same weights. Here what one
-                                    # delta leaves out is part of the next one.
-                                    base = held.get(key, torch.float32)
-                                    sent = out_gdelta.add_quantized_int8(key, w_next - base)
-                                    out_wire.add(key, base.add_(sent).to(self.wire_dtype))
-                                else:
-                                    if out_wire is not None:
-                                        out_wire.add(key, w_next.to(self.wire_dtype))
-                                    if out_gdelta is not None:
-                                        # No wire file to close the loop on: against
-                                        # the wire-precision w_t, as before.
-                                        base_wire = (w_t.to(self.wire_dtype).to(torch.float32)
-                                                     if write_wire else w_t)
-                                        out_gdelta.add_quantized_int8(key, w_next - base_wire)
-                                out_momentum.add(key, v_next.to(self.storage_dtype))
-                                peak_bytes = max(peak_bytes, w_t.numel() * 4 * 4)
-                            if out_wire is not None:
-                                out_wire.close()
-                            if out_gdelta is not None:
-                                out_gdelta.close()
-                        except BaseException:
-                            if out_wire is not None:
-                                out_wire.abort()
-                            if out_gdelta is not None:
-                                out_gdelta.abort()
-                            raise
-                        finally:
-                            if previous is not None:
-                                previous.close()
-                            if held is not None:
-                                held.close()
+                    clipped_tensors, peak_bytes = self._merge_pass(
+                        cur_items, cur_deltas, shares,
+                        server_learning_rate=server_learning_rate,
+                        server_momentum=server_momentum,
+                        outer_wd_factor=outer_wd_factor,
+                        max_outer_rel=max_outer_rel,
+                        max_weight_growth=max_weight_growth,
+                        workers=workers,
+                        memory_budget=memory_budget,
+                        direct_io=direct_io,
+                    )
                     fresh = cur_items
                     break
-                except _BadContributorsError:
+                except _BadContributorsError as bad:
+                    # Partial outputs are gone; retry without the bad contributors.
                     active_pairs = [
-                        pair for idx, pair in enumerate(active_pairs) if idx not in bad_indices
+                        pair for idx, pair in enumerate(active_pairs)
+                        if idx not in bad.indices
                     ]
                     if not active_pairs:
                         raise NonFiniteContribution(
@@ -679,6 +566,7 @@ class GlobalState:
         for item in fresh:
             record = self.note_seen(item.cluster)
             record.rounds_contributed += 1
+            record.last_merged_base_round = self.round
             record.tokens_total += item.tokens
             self.total_tokens += item.tokens
 
@@ -717,6 +605,347 @@ class GlobalState:
             self.global_step,
         )
         return self.round
+
+    def _admit(self, items: list[Contribution]) -> list[tuple[Contribution, TensorFile]]:
+        """Open every upload, leaving out any that cannot be merged into this model.
+
+        An upload is written by another machine and arrives over a network. One
+        that is not a tensor file, whose index does not agree with its own bytes,
+        or that describes a different model used to raise out of the merge: the
+        round was lost for every site, and lost again the next round for as long
+        as that site kept sending it. It is refused on its own, with the reason
+        logged, and the rest of the round goes ahead.
+        """
+        admitted: list[tuple[Contribution, TensorFile]] = []
+        reasons: list[str] = []
+        try:
+            for item in items:
+                handle = None
+                try:
+                    handle = TensorFile(item.path)
+                    self._check_shapes([handle], [item])
+                except ValueError as exc:
+                    if handle is not None:
+                        handle.close()
+                    reasons.append(str(exc))
+                    logger.error(
+                        "rejecting delta from %r: %s. The rest of the round is "
+                        "merged without it.", item.cluster, exc)
+                    continue
+                admitted.append((item, handle))
+        except BaseException:
+            for _, handle in admitted:
+                handle.close()
+            raise
+        if not admitted:
+            raise MalformedContribution(
+                f"no delta for round {self.round} could be merged; global model "
+                f"unchanged: " + "; ".join(reasons))
+        return admitted
+
+    def _merge_pass(
+        self,
+        items: list[Contribution],
+        deltas: list[TensorFile],
+        shares: list[float],
+        *,
+        server_learning_rate: float,
+        server_momentum: float,
+        outer_wd_factor: float,
+        max_outer_rel: float,
+        max_weight_growth: float,
+        workers: int | None,
+        memory_budget: int | None,
+        direct_io: bool | None = None,
+    ) -> tuple[int, int]:
+        """Write the `.next` files of one outer step. Returns (clipped, peak bytes).
+
+        Nothing that is current is touched: the outputs are staged beside it and
+        `merge` promotes them. Raises `_BadContributorsError` naming the
+        contributors to leave out when a delta fails a check, with every staged
+        file of the attempt removed.
+
+        Each tensor is independent of the others, so `workers` of them are in
+        progress at once (reads included: `TensorFile` reads are positioned), and
+        each output file has a thread of its own that writes tensors in the
+        model's order as they are handed over. The disk therefore works on up to
+        four files while the next tensors are computed, where everything used to
+        wait on one write at a time. Memory is bounded by `memory_budget`: a
+        tensor is not started until the ones in progress or waiting to be written
+        leave room for it.
+        """
+        eta, beta = float(server_learning_rate), float(server_momentum)
+        wd_scale = 1.0 - min(0.25, float(outer_wd_factor)) if outer_wd_factor > 0.0 else 1.0
+        write_wire = self.wire_dtype != self.storage_dtype
+        write_gdelta = self.global_delta_wire
+        staged = {name: self.dir / f"{name}.next"
+                  for name in (GLOBAL_NAME, MOMENTUM_NAME, GLOBAL_WIRE_NAME,
+                               GLOBAL_DELTA_WIRE_NAME)}
+        next_round = self.round + 1
+        has_momentum = self.momentum_path.is_file() and beta != 0.0
+        # Without momentum v_next IS w_next, so momentum.pww would be a second copy
+        # of global.pww, value for value. It becomes a hard link to it instead of
+        # the model being written twice.
+        share_momentum = beta == 0.0
+
+        workers = max(1, int(workers) if workers else _default_workers())
+        all_threads = max(1, torch.get_num_threads())
+        inner_threads = max(1, all_threads // workers)
+        budget = _Budget(memory_budget if memory_budget else DEFAULT_MERGE_MEMORY)
+        abort = threading.Event()
+        lock = threading.Lock()
+        bad: set[int] = set()
+        failures: list[BaseException] = []
+        clipped = [0]
+        sinks: dict[str, _Sink] = {}
+        readers: list[TensorFile] = []
+        pool: ThreadPoolExecutor | None = None
+        done = False
+
+        try:
+            current = self.open_global()
+            readers.append(current)
+            if direct_io is None:
+                element = {GLOBAL_NAME: self.storage_dtype.itemsize,
+                           MOMENTUM_NAME: 0 if share_momentum else self.storage_dtype.itemsize,
+                           GLOBAL_WIRE_NAME: self.wire_dtype.itemsize if write_wire else 0,
+                           GLOBAL_DELTA_WIRE_NAME: 1 if write_gdelta else 0}
+                direct_io = _direct_io_wanted(current.numel() * sum(element.values()))
+            if direct_io:
+                # Files written past the page cache are not in it to be read from.
+                current.close()
+                current = TensorFile(self.global_path, direct=True)
+                readers[0] = current
+            previous = (TensorFile(self.momentum_path, direct=direct_io)
+                        if has_momentum else None)
+            if previous is not None:
+                readers.append(previous)
+            # The model the sites hold now; see the closed loop below.
+            held = (TensorFile(self.global_wire_path, direct=direct_io)
+                    if write_wire and write_gdelta
+                    and self.global_wire_path.is_file() else None)
+            if held is not None:
+                readers.append(held)
+
+            def open_sink(name: str, meta: dict[str, Any]) -> None:
+                writer = TensorWriter(staged[name], meta=meta)
+                if direct_io:
+                    _write_past_page_cache(writer)
+                sinks[name] = _Sink(writer, abort)
+
+            open_sink(GLOBAL_NAME, {"round": next_round, "kind": "global"})
+            if not share_momentum:
+                open_sink(MOMENTUM_NAME, {"round": next_round, "kind": "momentum"})
+            if write_wire:
+                open_sink(GLOBAL_WIRE_NAME, {"round": next_round, "kind": "global"})
+            if write_gdelta:
+                open_sink(GLOBAL_DELTA_WIRE_NAME, {
+                    "round": next_round, "from_round": self.round,
+                    "kind": "global_delta"})
+
+            def merge_one(key: str) -> list[tuple[str, torch.Tensor, dict | None]] | None:
+                w_t = current.get(key, torch.float32)
+
+                # One accumulator for all contributors. A sparse delta is added
+                # entry by entry, never built as a dense tensor of its own.
+                accumulator = torch.zeros_like(w_t)
+                w_peak: float | None = None
+                flagged: list[int] = []
+                for idx, (share, delta) in enumerate(zip(shares, deltas)):
+                    cluster = items[idx].cluster
+                    try:
+                        d_peak = _accumulate(delta, key, accumulator, share)
+                    except ValueError as exc:
+                        flagged.append(idx)
+                        logger.error(
+                            "rejecting delta from %r: tensor %r cannot be decoded "
+                            "(%s); global model and momentum left untouched for "
+                            "this contributor", cluster, key, exc)
+                        continue
+                    if not math.isfinite(d_peak):
+                        flagged.append(idx)
+                        logger.error(
+                            "rejecting delta from %r: non-finite values in "
+                            "tensor %r; global model and momentum left "
+                            "untouched for this contributor", cluster, key)
+                    elif max_weight_growth > 0.0:
+                        if w_peak is None:
+                            w_peak = _peak(w_t)
+                        if d_peak > max_weight_growth * max(w_peak, WEIGHT_FLOOR):
+                            # Finite, and far outside anything training
+                            # produces: a diverged site, a corrupted upload
+                            # or a wrong model. Averaged in, it replaces
+                            # the global model with garbage for good.
+                            flagged.append(idx)
+                            logger.error(
+                                "rejecting delta from %r: tensor %r changes "
+                                "by up to %.3g, more than %gx the global "
+                                "model's largest weight there (%.3g); the "
+                                "site diverged or its upload is corrupt",
+                                cluster, key, d_peak, max_weight_growth, w_peak)
+                if flagged:
+                    # Abort partial outputs and retry without bad contributors.
+                    with lock:
+                        bad.update(flagged)
+                    abort.set()
+                    return None
+
+                if max_outer_rel > 0.0:
+                    w_norm = float(w_t.norm().item())
+                    d_norm = float(accumulator.norm().item())
+                    if w_norm > 0.0 and d_norm > max_outer_rel * w_norm:
+                        accumulator.mul_((max_outer_rel * w_norm) / d_norm)
+                        with lock:
+                            clipped[0] += 1
+
+                if eta != 1.0:
+                    accumulator.mul_(eta)
+                v_next = accumulator.add_(w_t)
+
+                # w_t itself is needed again only where the global delta has no
+                # wire file to be taken against.
+                w_t_needed = write_gdelta and held is None
+                if beta == 0.0:
+                    w_next = v_next
+                else:
+                    if previous is not None:
+                        v_prev = previous.get(key, torch.float32)
+                    else:
+                        v_prev = w_t.clone() if w_t_needed else w_t
+                    w_next = v_prev.mul_(-beta).add_(v_next, alpha=1.0 + beta)
+
+                # Decoupled outer weight decay on >=2D weights only
+                # (automatically excludes 1D RMSNorm scales and biases).
+                # Applied identically to (v_next, w_next) so outer Nesterov
+                # never compounds weight decay across rounds: after R rounds
+                # pure decay is (1 - outer_wd_factor)^R regardless of beta.
+                if outer_wd_factor > 0.0 and w_next.ndim >= 2:
+                    w_next.mul_(wd_scale)
+                    if v_next is not w_next:
+                        v_next.mul_(wd_scale)
+
+                if not (_all_finite(w_next)
+                        and (v_next is w_next or _all_finite(v_next))):
+                    raise NonFiniteContribution(
+                        f"merged tensor {key!r} became non-finite; aborting round "
+                        f"{self.round} without modifying global state"
+                    )
+
+                outputs: list[tuple[str, torch.Tensor, dict | None]] = [
+                    (GLOBAL_NAME, w_next.to(self.storage_dtype), None)]
+                if not share_momentum:
+                    outputs.append((MOMENTUM_NAME, v_next.to(self.storage_dtype), None))
+                if write_gdelta and write_wire and held is not None:
+                    # Closed loop. `held` is the model every site has:
+                    # the wire file, which a new site downloads whole
+                    # and a running site reaches by applying deltas.
+                    # The delta is taken against THAT, and the next
+                    # wire file is what a site computes from it, bit
+                    # for bit (tensorio.apply_delta_file). The delta
+                    # used to be taken against bf16(w_t), which a
+                    # running site does not hold: whatever the int8
+                    # step rounded away was never sent again. Chiefly
+                    # that was the outer weight decay, a tiny uniform
+                    # shrink, so sites following by delta kept larger
+                    # weights than the server (+0.47% of the norm
+                    # after a day), scored the model 0.005-0.009
+                    # better than a site that had just downloaded it,
+                    # and no two sites with different histories
+                    # trained from the same weights. Here what one
+                    # delta leaves out is part of the next one.
+                    base = held.get(key, torch.float32)
+                    stored, extra, sent = _quantize_int8(torch.sub(w_next, base))
+                    outputs.append((GLOBAL_DELTA_WIRE_NAME, stored, extra))
+                    outputs.append(
+                        (GLOBAL_WIRE_NAME, base.add_(sent).to(self.wire_dtype), None))
+                else:
+                    if write_wire:
+                        outputs.append(
+                            (GLOBAL_WIRE_NAME, w_next.to(self.wire_dtype), None))
+                    if write_gdelta:
+                        # No wire file to close the loop on: against
+                        # the wire-precision w_t, as before.
+                        base_wire = (w_t.to(self.wire_dtype).to(torch.float32)
+                                     if write_wire else w_t)
+                        stored, extra, _ = _quantize_int8(torch.sub(w_next, base_wire))
+                        outputs.append((GLOBAL_DELTA_WIRE_NAME, stored, extra))
+                return outputs
+
+            ready: dict[int, tuple[str, list, _Ticket]] = {}
+            cursor = [0]
+
+            def run(position: int, key: str, cost: int, threads: int) -> None:
+                outputs = None
+                try:
+                    if not abort.is_set():
+                        # Per calling thread in torch, so set where the work is.
+                        torch.set_num_threads(threads)
+                        outputs = merge_one(key)
+                except BaseException as exc:                # noqa: BLE001
+                    with lock:
+                        failures.append(exc)
+                    abort.set()
+                if outputs is None:
+                    budget.release(cost)
+                    return
+                ticket = _Ticket(budget, cost, len(outputs))
+                # Tensors finish in any order and are written in the model's.
+                with lock:
+                    ready[position] = (key, outputs, ticket)
+                    while cursor[0] in ready:
+                        name, parts, held_ticket = ready.pop(cursor[0])
+                        cursor[0] += 1
+                        for sink_name, tensor, extra in parts:
+                            sinks[sink_name].put(name, tensor, extra, held_ticket)
+
+            keys = current.keys
+            pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pww-merge")
+            # torch's own loops are split so that workers x inner threads stays
+            # what the process had. A tensor that is a large part of the model by
+            # itself (the embedding) would then be the whole merge's pace on one
+            # thread, so it gets them all.
+            large = current.numel() // (4 * workers)
+            for position, key in enumerate(keys):
+                numel = 1
+                for dim in current.spec(key)["shape"]:
+                    numel *= dim
+                cost = numel * 4 * MERGE_COPIES
+                if not budget.acquire(cost, abort):
+                    break
+                pool.submit(run, position, key, cost,
+                            all_threads if numel > large else inner_threads)
+            pool.shutdown(wait=True)
+            pool = None
+
+            if bad:
+                raise _BadContributorsError(bad)
+            if failures:
+                raise failures[0]
+            for sink in sinks.values():
+                sink.finish()
+            for sink in sinks.values():
+                sink.join()
+            for sink in sinks.values():
+                if sink.error is not None:
+                    raise sink.error
+            if cursor[0] != len(keys):
+                raise RuntimeError(
+                    f"merge wrote {cursor[0]} of {len(keys)} tensors and stopped")
+            if share_momentum:
+                _link_or_copy(staged[GLOBAL_NAME], staged[MOMENTUM_NAME])
+            done = True
+            return clipped[0], budget.peak
+        finally:
+            if not done:
+                abort.set()
+                if pool is not None:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                for sink in sinks.values():
+                    sink.discard()
+                for path in staged.values():
+                    path.unlink(missing_ok=True)
+            for reader in readers:
+                reader.close()
 
     def _check_shapes(self, deltas: list[TensorFile], items: list[Contribution]) -> None:
         """Refuse to average tensors that do not correspond.
@@ -795,6 +1024,344 @@ class GlobalState:
             "storage_dtype": dtype_name(self.storage_dtype),
             "clusters": {name: rec.to_dict() for name, rec in self.clusters.items()},
         }
+
+
+# --- merge machinery ------------------------------------------------------
+
+MERGE_COPIES = 6
+"""Float32 copies of a tensor the merge may hold while it works on it: the weights,
+the accumulator, the momentum, the model the sites hold, the delta to it and the
+outputs on their way to disk. Sizes the memory budget; a little over the true
+figure."""
+
+DEFAULT_MERGE_MEMORY = 8 << 30
+"""Bytes of tensors in progress at once unless `merge` is told otherwise. One
+tensor is always allowed, so the floor is MERGE_COPIES times the largest tensor."""
+
+
+def _default_workers() -> int:
+    """Tensors merged at once: PWW_MERGE_WORKERS, or up to 4 of torch's threads."""
+    try:
+        chosen = int(os.environ.get("PWW_MERGE_WORKERS", "0"))
+    except ValueError:
+        chosen = 0
+    return chosen if chosen > 0 else max(1, min(4, torch.get_num_threads()))
+
+
+def _peak(tensor: torch.Tensor) -> float:
+    """Largest magnitude in `tensor`; nan or inf if it holds one."""
+    if tensor.numel() == 0:
+        return 0.0
+    low, high = tensor.aminmax()
+    return max(-float(low), float(high))
+
+
+def _all_finite(tensor: torch.Tensor) -> bool:
+    # A sum is one cheap reduction and propagates nan and inf; the exact test
+    # only runs when it trips, which also covers a finite sum overflowing.
+    return bool(torch.isfinite(tensor.sum())) or bool(torch.isfinite(tensor).all())
+
+
+def _accumulate(delta: TensorFile, key: str, accumulator: torch.Tensor,
+                share: float) -> float:
+    """`accumulator += share * delta[key]`; returns the delta's largest magnitude.
+
+    Nothing is added when that is not finite. ValueError if the data cannot be
+    decoded.
+    """
+    if delta.is_sparse(key):
+        return delta.add_sparse_into(key, accumulator, alpha=share)
+    d_t = delta.get(key, torch.float32)
+    d_peak = _peak(d_t)
+    if math.isfinite(d_peak):
+        accumulator.add_(d_t, alpha=share)
+    return d_peak
+
+
+def _quantize_int8(
+    difference: torch.Tensor, *, min_numel: int = 1024,
+    fallback_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[torch.Tensor, dict[str, Any] | None, torch.Tensor]:
+    """What `TensorWriter.add_quantized_int8` stores for `difference`, and returns.
+
+    (tensor to store, its extra index fields, the float32 a reader decodes), the
+    same values bit for bit, computed in the storage of `difference` instead of
+    through five temporaries of its size. `difference` is consumed.
+    """
+    if difference.numel() < min_numel:
+        stored = difference.to(fallback_dtype)
+        return stored, None, stored.to(torch.float32)
+    absmax = _peak(difference)
+    if absmax > 0.0:
+        scale = absmax / 127.0
+        difference.div_(scale).round_().clamp_(-127, 127)
+        quantized = difference.to(torch.int8)
+        # + 0.0 turns the -0.0 that rounding leaves into the 0.0 an int8 decodes to.
+        sent = difference.add_(0.0).mul_(scale)
+    else:
+        scale = 1.0
+        quantized = torch.zeros(difference.shape, dtype=torch.int8)
+        sent = difference.zero_()
+    return quantized, {"quant": "int8_sym", "scale": scale}, sent
+
+
+def _link_or_copy(source: Path, target: Path) -> None:
+    """Make `target` the same file as `source`: a hard link, or a durable copy."""
+    target.unlink(missing_ok=True)
+    try:
+        os.link(source, target)
+    except OSError:
+        staging = target.with_name(target.name + ".tmp")
+        with open(source, "rb") as src, open(staging, "wb") as dst:
+            shutil.copyfileobj(src, dst, 16 << 20)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(staging, target)
+
+
+def _direct_io_wanted(output_bytes: int) -> bool:
+    """Whether a merge writing `output_bytes` should bypass the page cache.
+
+    PWW_MERGE_DIRECT_IO=1 or 0 decides it. Otherwise: when the new files are more
+    than a quarter of this machine's memory. Below that the page cache holds them
+    and the next merge reads them back from memory, which is worth more than the
+    faster write; above it the cache cannot hold a round's files anyway, and a
+    buffered write of one file is limited by the cache, not the disk (measured
+    0.55 GiB/s against 2.4 GiB/s direct on the same volume).
+    """
+    choice = os.environ.get("PWW_MERGE_DIRECT_IO", "").strip().lower()
+    if choice in ("1", "true", "yes", "on"):
+        return True
+    if choice in ("0", "false", "no", "off"):
+        return False
+    try:
+        memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (ValueError, OSError, AttributeError):
+        return False
+    return output_bytes > memory // 4
+
+
+class _DirectFile:
+    """A write-only file whose data goes to the disk past the page cache.
+
+    O_DIRECT wants the memory, the length and the file offset of every write
+    aligned to the device's block. Data is therefore collected in one aligned
+    buffer and written a full buffer at a time; `flush` writes what is left, and
+    the unaligned end of it through an ordinary descriptor. After such a flush
+    everything else goes through that descriptor too, so any sequence of calls
+    produces the same bytes as a plain file would.
+    """
+
+    BLOCK = 4096
+    CHUNK = 16 << 20
+
+    def __init__(self, path: Path):
+        self._path = path
+        self._fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_DIRECT, 0o644)
+        self._plain_fd: int | None = None
+        self._buffer = mmap.mmap(-1, self.CHUNK)        # page-aligned
+        self._view = memoryview(self._buffer)
+        self._bytes = torch.frombuffer(self._buffer, dtype=torch.uint8)
+        self._fill = 0
+        self._position = 0
+        self.closed = False
+
+    @staticmethod
+    def _pwrite(fd: int, view: memoryview, position: int) -> None:
+        done = 0
+        while done < len(view):
+            wrote = os.pwrite(fd, view[done:], position + done)
+            if wrote <= 0:
+                raise OSError(f"write of {len(view)} bytes stopped at {done}")
+            done += wrote
+
+    def write(self, data) -> int:
+        view = memoryview(data).cast("B")
+        size = len(view)
+        if self._plain_fd is not None:
+            self._pwrite(self._plain_fd, view, self._position)
+            self._position += size
+            return size
+        done = 0
+        while done < size:
+            take = min(size - done, self.CHUNK - self._fill)
+            if take >= (1 << 16) and not view.readonly:
+                # torch's copy releases the interpreter lock; a slice assignment
+                # of this size would hold it against every other thread.
+                self._bytes[self._fill:self._fill + take].copy_(
+                    torch.frombuffer(view[done:done + take], dtype=torch.uint8))
+            else:
+                self._view[self._fill:self._fill + take] = view[done:done + take]
+            self._fill += take
+            done += take
+            if self._fill == self.CHUNK:
+                self._pwrite(self._fd, self._view, self._position)
+                self._position += self.CHUNK
+                self._fill = 0
+        return size
+
+    def flush(self) -> None:
+        if self._plain_fd is not None or self._fill == 0:
+            return
+        whole = self._fill - self._fill % self.BLOCK
+        if whole:
+            self._pwrite(self._fd, self._view[:whole], self._position)
+            self._position += whole
+        if whole < self._fill:
+            self._plain_fd = os.open(self._path, os.O_WRONLY)
+            self._pwrite(self._plain_fd, self._view[whole:self._fill], self._position)
+            self._position += self._fill - whole
+        self._fill = 0
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def close(self) -> None:
+        """Close the file. Does not flush: unwritten data is dropped, as wanted
+        when a writer is abandoned; a writer that completes flushes first."""
+        if self.closed:
+            return
+        self.closed = True
+        for fd in (self._fd, self._plain_fd):
+            if fd is not None:
+                os.close(fd)
+        self._bytes = None
+        self._view.release()
+        try:
+            self._buffer.close()
+        except BufferError:
+            pass                                   # freed with the last reference
+
+
+def _write_past_page_cache(writer: TensorWriter) -> bool:
+    """Put a `_DirectFile` under a writer that has not been given a tensor yet.
+
+    False, with the writer left as it was, where the volume has no O_DIRECT
+    (tmpfs) or the writer is not laid out as expected.
+    """
+    handle = getattr(writer, "_handle", None)
+    staging = getattr(writer, "_staging_path", None)
+    if handle is None or staging is None or getattr(writer, "_offset", None) != 0:
+        return False
+    try:
+        handle.flush()
+        prefix = Path(staging).read_bytes()        # the file's opening marker
+        direct = _DirectFile(Path(staging))
+    except OSError:
+        return False
+    handle.close()
+    direct.write(prefix)
+    writer._handle = direct
+    return True
+
+
+class _Budget:
+    """Bytes of tensors the merge may hold at once."""
+
+    def __init__(self, limit: int):
+        self.limit = int(limit)
+        self.used = 0
+        self.peak = 0
+        self._changed = threading.Condition()
+
+    def acquire(self, cost: int, abort: threading.Event) -> bool:
+        """Wait for room for `cost` bytes. False if the merge was abandoned."""
+        with self._changed:
+            # A tensor larger than the whole budget still has to be merged: it
+            # goes ahead alone.
+            while self.used > 0 and self.used + cost > self.limit:
+                if abort.is_set():
+                    return False
+                self._changed.wait(0.2)
+            if abort.is_set():
+                return False
+            self.used += cost
+            self.peak = max(self.peak, self.used)
+            return True
+
+    def release(self, cost: int) -> None:
+        with self._changed:
+            self.used -= cost
+            self._changed.notify_all()
+
+
+class _Ticket:
+    """Returns a tensor's share of the budget once all its outputs are written."""
+
+    def __init__(self, budget: _Budget, cost: int, parts: int):
+        self._budget, self._cost, self._left = budget, cost, parts
+        self._lock = threading.Lock()
+
+    def done(self) -> None:
+        with self._lock:
+            self._left -= 1
+            finished = self._left == 0
+        if finished:
+            self._budget.release(self._cost)
+
+
+class _Sink:
+    """One output file, and the thread that writes it in the order it is handed."""
+
+    _CLOSE, _DISCARD = object(), object()
+
+    def __init__(self, writer: TensorWriter, abort: threading.Event):
+        self.writer = writer
+        self.error: BaseException | None = None
+        self._abort = abort
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._ended = False
+        self._thread = threading.Thread(
+            target=self._run, name=f"pww-write-{writer.path.name}", daemon=True)
+        self._thread.start()
+
+    def put(self, key: str, tensor: torch.Tensor, extra: dict | None,
+            ticket: _Ticket) -> None:
+        self._queue.put((key, tensor, extra, ticket))
+
+    def _run(self) -> None:
+        torch.set_num_threads(1)
+        while True:
+            item = self._queue.get()
+            if item is self._CLOSE or item is self._DISCARD:
+                try:
+                    if item is self._CLOSE and self.error is None \
+                            and not self._abort.is_set():
+                        self.writer.close()             # flush, fsync, rename
+                    else:
+                        self.writer.abort()
+                except BaseException as exc:            # noqa: BLE001
+                    self.error = self.error or exc
+                    self._abort.set()
+                    self.writer.abort()
+                return
+            key, tensor, extra, ticket = item
+            try:
+                if self.error is None and not self._abort.is_set():
+                    self.writer.add(key, tensor, extra=extra)
+            except BaseException as exc:                # noqa: BLE001
+                self.error = exc
+                self._abort.set()
+            finally:
+                del item, tensor
+                ticket.done()
+
+    def finish(self) -> None:
+        """Ask for the file to be completed; `join` waits for it."""
+        if not self._ended:
+            self._ended = True
+            self._queue.put(self._CLOSE)
+
+    def join(self) -> None:
+        self._thread.join()
+
+    def discard(self) -> None:
+        """Stop, and leave no file behind."""
+        if not self._ended:
+            self._ended = True
+            self._queue.put(self._DISCARD)
+        self._thread.join()
+        self.writer.abort()
 
 
 def normalise(weights: list[float]) -> list[float]:
