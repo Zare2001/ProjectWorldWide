@@ -58,6 +58,7 @@ except ModuleNotFoundError:
 from pww import fedproto as proto                                  # noqa: E402
 from pww.central import globalstate as gs                          # noqa: E402
 from pww.central.globalstate import (                              # noqa: E402
+    BACKLOG_CAP,
     BACKLOG_MAX_SHARE,
     Contribution,
     GlobalState,
@@ -149,11 +150,13 @@ def contribution(cluster: str, path: Path, base_round: int, weight: float = 1.0,
                         carried_norm=carried_norm)
 
 
-def reference_step(w, v_prev, uploads, shares, stale, *, eta=ETA, beta=BETA, wd=0.0):
+def reference_step(w, v_prev, uploads, shares, stale, *, eta=ETA, beta=BETA, wd=0.0,
+                   cap=0.0):
     """One outer step with the backlog bypass, in float64, from its definition.
 
     `uploads` is a list of (decoded tensors, keys sent sparse); `stale` the part of
-    each upload that is backlog."""
+    each upload that is backlog; `cap` the bound on the bypass step of a tensor
+    relative to the tensor's norm (0: none), what exceeds it going to the momentum."""
     kappa = eta / (1.0 - beta)
     w_next, v_next = {}, {}
     for key, weight in w.items():
@@ -164,6 +167,10 @@ def reference_step(w, v_prev, uploads, shares, stale, *, eta=ETA, beta=BETA, wd=
             part = part if key in sparse else 0.0
             fresh += share * (1.0 - part) * decoded[key].double()
             backlog += share * part * decoded[key].double()
+        step, bound = kappa * float(backlog.norm()), cap * float(w64.norm())
+        if cap > 0.0 and step > bound:
+            moved = backlog * (1.0 - bound / step)
+            fresh, backlog = fresh + moved, backlog - moved
         v = w64 + eta * fresh
         previous = v_prev[key].double() if v_prev is not None else w64
         new = (1.0 + beta) * v - beta * previous
@@ -235,7 +242,7 @@ def _():
 
 def run_rounds(root: Path, mode: str, kinds: list[str], *, rounds: int = 5,
                wd: float = 0.0, options: dict | None = None,
-               reopen: bool = False) -> GlobalState:
+               reopen: bool = False, cap: float = 0.0) -> GlobalState:
     """Merge `rounds` rounds with invented norms and hold each to the reference."""
     state = new_state(root, **(options or {}))
     weights = [1000.0 + 500.0 * i for i in range(len(kinds))]
@@ -267,14 +274,20 @@ def run_rounds(root: Path, mode: str, kinds: list[str], *, rounds: int = 5,
                                  [shares[i] for i in sparse_sites])
             stale = [ratio if i in sparse_sites else 0.0 for i in range(len(kinds))]
         state.merge(items, server_learning_rate=ETA, server_momentum=BETA,
-                    outer_wd_factor=wd, max_weight_growth=1.0e3, backlog=mode)
+                    outer_wd_factor=wd, max_weight_growth=1.0e3, backlog=mode,
+                    backlog_cap=cap)
         assert state.round == index + 1 and not leftovers(state.dir)
         told = state.last_backlog_shares
         if any(stale):
             assert all(abs(told[f"site{i}"] - stale[i]) < 1e-12 for i in range(len(kinds)))
         else:
             assert told == {}, told
-        want_w, want_v = reference_step(w, v_prev, uploads, shares, stale, wd=wd)
+        want_w, want_v = reference_step(w, v_prev, uploads, shares, stale, wd=wd, cap=cap)
+        if any(stale):
+            took = state.last_backlog_step
+            assert took["tensors"] == len(SPARSE_KEYS), took
+            if cap > 0.0:
+                assert took["step_rel"] <= cap * (1.0 + 1e-6), took
         got_w, got_v = tensors_of(state.global_path), tensors_of(state.momentum_path)
         for key in SHAPES:
             close(got_w[key], want_w[key], f"{mode} round {index + 1} model {key}")
@@ -289,6 +302,49 @@ def _():
             run_rounds(Path(tmp), mode, ["sparse", "sparse", "sparse"])
         with scratch() as tmp:
             run_rounds(Path(tmp), mode, ["sparse", "sparse"], wd=1.0e-3)
+
+
+@check("the bypass step on a tensor is held to a fraction of the tensor's norm")
+def _():
+    """What exceeds the bound goes to the momentum; nothing of an upload is lost."""
+    for cap in (0.005, 0.001):
+        for mode in ("pooled", "site"):
+            with scratch() as tmp:
+                state = run_rounds(Path(tmp), mode, ["sparse", "sparse", "sparse"],
+                                   wd=1.0e-3, cap=cap)
+                assert state.last_backlog_step["capped"] > 0, \
+                    "the bound never applied: the case tests nothing"
+    # A bound next to nothing is the ordinary momentum step.
+    with scratch() as tmp:
+        root = Path(tmp)
+        results = []
+        for label, kwargs in (("plain", {}), ("bound", {"backlog": "pooled",
+                                                         "backlog_cap": 1.0e-12})):
+            (root / label).mkdir()
+            state = new_state(root / label)
+            for index in range(3):
+                paths = [write_upload(root / label / f"d{index}-{s}.pww",
+                                      update(10 * index + s), base_round=index)
+                         for s in range(2)]
+                state.merge([contribution(f"s{s}", paths[s], index, delta_norm=1.0,
+                                          carried_norm=4.0) for s in range(2)],
+                            server_learning_rate=ETA, server_momentum=BETA, **kwargs)
+            results.append(tensors_of(state.global_path))
+        for key in SHAPES:
+            close(results[1][key], results[0][key], f"bound of nothing {key}")
+    with scratch() as tmp:
+        state = new_state(Path(tmp))
+        path = write_upload(Path(tmp) / "d.pww", update(1), base_round=0)
+        for bad in (-0.1, float("nan"), float("inf")):
+            try:
+                state.merge([contribution("a", path, 0, delta_norm=1.0, carried_norm=2.0),
+                             contribution("b", path, 0, delta_norm=1.0, carried_norm=2.0)],
+                            server_learning_rate=ETA, server_momentum=BETA,
+                            backlog="pooled", backlog_cap=bad)
+            except ValueError:
+                assert state.round == 0 and not leftovers(state.dir)
+            else:
+                raise AssertionError(f"a bound of {bad} was accepted")
 
 
 @check("an int8 site in the round has no backlog and is not counted in the ratio")
@@ -341,7 +397,8 @@ def _():
                     paths = [write_upload(root / label / f"d{index}-{s}.pww",
                                           update(10 * index + s), base_round=index)
                              for s in range(2)]
-                    kwargs = {} if label == "plain" else {"backlog": case["backlog"]}
+                    kwargs = {} if label == "plain" else {"backlog": case["backlog"],
+                                                          "backlog_cap": 0.0}
                     norms = (0.0, 0.0) if label == "plain" else case["norms"]
                     state.merge([contribution(f"s{s}", paths[s], index,
                                               delta_norm=norms[0], carried_norm=norms[1])
@@ -368,7 +425,7 @@ def _():
     the first round and is not carried on by the iterate."""
     zeros = {key: torch.zeros(shape) for key, shape in SHAPES.items()}
     ends = {}
-    for carried in (0.0, 3.0, 1.0e9):
+    for carried, cap in ((0.0, 0.0), (3.0, 0.0), (1.0e9, 0.0), (3.0, BACKLOG_CAP)):
         with scratch() as tmp:
             root = Path(tmp)
             state = new_state(root)
@@ -378,10 +435,14 @@ def _():
             items = [contribution(name, path, 0, delta_norm=1.0, carried_norm=carried)
                      for name in ("a", "b")]
             state.merge(items, server_learning_rate=ETA, server_momentum=BETA,
-                        backlog="pooled")
+                        backlog="pooled", backlog_cap=cap)
             part = min(BACKLOG_MAX_SHARE, carried / (1.0 + carried))
             first = tensors_of(state.global_path)
             for key in SPARSE_KEYS:
+                if cap > 0.0:
+                    # Bounded: the first step is smaller, the total below is not.
+                    assert state.last_backlog_step["capped"] == len(SPARSE_KEYS)
+                    continue
                 gain = ETA * (1.0 + BETA) * (1.0 - part) + KAPPA * part
                 close(first[key], w0[key].double() + gain * sent[key].double(),
                       f"carried {carried}: first step of {key}")
@@ -390,7 +451,7 @@ def _():
                 quiet = write_upload(root / "quiet.pww", zeros, base_round=index)
                 state.merge([contribution(name, quiet, index) for name in ("a", "b")],
                             server_learning_rate=ETA, server_momentum=BETA,
-                            backlog="pooled")
+                            backlog="pooled", backlog_cap=cap)
             end = tensors_of(state.global_path)
             iterate = tensors_of(state.momentum_path)
             for key in SHAPES:
@@ -398,9 +459,12 @@ def _():
                       f"carried {carried}: total of {key}", rel=TOTAL)
                 close(iterate[key], end[key], f"carried {carried}: iterate {key}",
                       rel=TOTAL)
-            ends[carried] = end
+            ends[(carried, cap)] = end
     for key in SHAPES:
-        close(ends[0.0][key], ends[3.0][key], f"same total {key}", rel=2 * TOTAL)
+        close(ends[(0.0, 0.0)][key], ends[(3.0, 0.0)][key], f"same total {key}",
+              rel=2 * TOTAL)
+        close(ends[(0.0, 0.0)][key], ends[(3.0, BACKLOG_CAP)][key],
+              f"same total under the bound {key}", rel=2 * TOTAL)
 
 
 # --- durability -------------------------------------------------------------------
@@ -499,7 +563,8 @@ def _():
                     backlog="pooled")
         assert state.round == 1 and not state.sparse.active, \
             "the round was recorded as a sparse round"
-        want_w, want_v = reference_step(w, None, uploads, [0.5, 0.5], [0.75, 0.75])
+        want_w, want_v = reference_step(w, None, uploads, [0.5, 0.5], [0.75, 0.75],
+                                        cap=BACKLOG_CAP)
         got_w, got_v = tensors_of(state.global_path), tensors_of(state.momentum_path)
         for key in SHAPES:
             close(got_w[key], want_w[key], f"model {key}")
@@ -604,7 +669,9 @@ class Site:
 class Lab:
     """Three sites, a blob directory, and `FedMom` over a `GlobalState`."""
 
-    def __init__(self, root: Path, mode: str = "pooled") -> None:
+    def __init__(self, root: Path, mode: str = "pooled", *, cap: float = BACKLOG_CAP,
+                 ef_decay: float = 1.0, warmup: int = 0) -> None:
+        self.cap, self.ef_decay, self.warmup = cap, ef_decay, warmup
         self.root = root
         self.blobs = root / "blobs"
         self.blobs.mkdir()
@@ -625,7 +692,9 @@ class Lab:
 
         return FedMom(state=self.state, blob_root=self.blobs, blob_url="http://vm:1",
                       run_id=RUN_ID, keep_rounds=0, server_learning_rate=ETA,
-                      server_momentum=BETA, sparse_backlog=self.mode)
+                      server_momentum=BETA, sparse_backlog=self.mode,
+                      sparse_backlog_cap=self.cap, sparse_ef_decay=self.ef_decay,
+                      momentum_warmup_rounds=self.warmup)
 
     def restart_central(self) -> None:
         self.state = GlobalState(self.root / "state")
@@ -638,10 +707,12 @@ class Lab:
 
     def config(self, cluster: str) -> dict:
         record = self.state.clusters.get(cluster)
-        return {proto.ROUND: self.state.round, proto.RUN_ID: RUN_ID, proto.BLOB_URL: "x",
-                proto.GLOBAL_BLOB: proto.global_blob(RUN_ID, self.state.round),
-                DELTA_MERGED_ROUND: (record.last_merged_base_round
-                                     if record is not None else -1)}
+        config = {proto.ROUND: self.state.round, proto.RUN_ID: RUN_ID, proto.BLOB_URL: "x",
+                  proto.GLOBAL_BLOB: proto.global_blob(RUN_ID, self.state.round),
+                  DELTA_MERGED_ROUND: (record.last_merged_base_round
+                                       if record is not None else -1)}
+        self.strategy._attach_ef_decay(config)      # as `configure_fit` does
+        return config
 
     def round(self, training: tuple[str, ...] = ("a", "b", "c"),
               withheld: tuple[str, ...] = ()) -> dict:
@@ -677,7 +748,8 @@ class Lab:
                 site.intended[key] += site.last[key]
         shares = [1.0 / len(merged)] * len(merged)
         solo = len(merged) == 1
-        if solo or self.mode == "off" or not any(c > 0.0 for _, c in norms):
+        plain = solo or base < self.warmup
+        if plain or self.mode == "off" or not any(c > 0.0 for _, c in norms):
             stale = [0.0] * len(merged)
         elif self.mode == "site":
             stale = [c / (d + c) for d, c in norms]
@@ -686,8 +758,8 @@ class Lab:
         told = self.state.last_backlog_shares
         assert set(told) == (set(merged) if any(stale) else set()), (told, merged)
         want_w, want_v = reference_step(
-            w, v_prev, uploads, shares, stale,
-            eta=1.0 if solo else ETA, beta=0.0 if solo else BETA)
+            w, v_prev, uploads, shares, stale, cap=self.cap,
+            eta=1.0 if solo else ETA, beta=0.0 if plain else BETA)
         got_w = tensors_of(self.state.global_path)
         got_v = tensors_of(self.state.momentum_path)
         for key in got_w:
@@ -796,6 +868,76 @@ def _():
             assert out["stale"] == [0.0, 0.0, 0.0]
             assert lab.state.last_backlog_shares == {}
         assert lab.checked == 0
+
+
+@check("rounds: the remainder factor follows the outer step and the sites obey it")
+def _():
+    from pww.central.strategy import FedMom
+
+    with scratch() as tmp:
+        root = Path(tmp)
+        (root / "b").mkdir()
+        state = new_state(root)
+
+        def strategy(**kw):
+            return FedMom(state=state, blob_root=root / "b", blob_url="http://vm:1",
+                          run_id="t", server_learning_rate=ETA, server_momentum=BETA, **kw)
+
+        # Off: nothing is announced and a site keeps its own setting.
+        config: dict = {}
+        strategy()._attach_ef_decay(config)
+        assert proto.EF_BETA not in config
+        # Warm-up rounds are plain averaging: the remainder is kept whole.
+        warm = strategy(sparse_ef_decay=0.5, momentum_warmup_rounds=3)
+        assert warm.ef_decay_for_round() == 1.0
+        # An annealed step: the factor moves to 1 with the momentum.
+        annealed = strategy(sparse_ef_decay=0.5, outer_anneal_tokens=1000.0)
+        for tokens, want in ((0, 0.5), (500, 0.75), (1000, 1.0), (5000, 1.0)):
+            state.total_tokens = tokens
+            assert abs(annealed.ef_decay_for_round() - want) < 1e-9, (tokens, want)
+        state.total_tokens = 0
+        # No momentum configured: nothing to follow.
+        plain = FedMom(state=state, blob_root=root / "b", blob_url="http://vm:1",
+                       run_id="t", server_learning_rate=1.0, server_momentum=0.0,
+                       sparse_ef_decay=0.5)
+        assert plain.ef_decay_for_round() == 1.0
+        for bad in (-0.1, 1.5):
+            try:
+                strategy(sparse_ef_decay=bad)
+            except ValueError:
+                continue
+            raise AssertionError(f"sparse_ef_decay {bad} was accepted")
+        for bad in (-1.0, float("nan")):
+            try:
+                strategy(sparse_backlog="pooled", sparse_backlog_cap=bad)
+            except ValueError:
+                continue
+            raise AssertionError(f"sparse_backlog_cap {bad} was accepted")
+
+    with scratch() as tmp:
+        lab = Lab(Path(tmp), "pooled", ef_decay=0.5, warmup=2)
+        held = {}
+        for index in range(5):
+            out = lab.round()
+            for name in lab.sites:
+                carried = float(out["reported"][name]["ef_carried_norm"])
+                if index == 0:
+                    assert carried == 0.0
+                else:
+                    # Whole through the warm-up (merge rounds 0 and 1), halved after.
+                    factor = 1.0 if index < 2 else 0.5
+                    assert abs(carried - factor * held[name]) < 1e-6 * held[name], \
+                        (index, name, carried, held[name])
+                held[name] = float(out["reported"][name]["ef_norm"])
+            assert (out["stale"] == [0.0] * 3) == (index < 2), (index, out["stale"])
+        assert lab.checked == 3
+
+        # A factor that is not one is ignored, not obeyed and not fatal.
+        site = lab.sites["a"]
+        for bad in ("x", -0.5, 3.0, float("nan")):
+            assert site.client._round_ef_beta({proto.EF_BETA: bad}) == site.client.ef_beta
+        assert site.client._round_ef_beta({}) == site.client.ef_beta
+        assert site.client._round_ef_beta({proto.EF_BETA: 0.25}) == 0.25
 
 
 @check("the strategy refuses an unknown mode when it is built")

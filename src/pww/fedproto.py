@@ -67,6 +67,13 @@ changes at the same merge and a restarted one is told the current value. Absent:
 cluster uses its own `flower.sparse_k`. The unsent remainder a cluster carries is a
 dense tensor and stays valid across a change."""
 
+EF_BETA = "pww_ef_beta"
+"""Factor a cluster uploading `sparseloco` puts on its unsent remainder THIS round, in
+[0, 1]. Decided by the central node from the outer step the round will be merged with
+(`--sparse-ef-decay`): 1 under plain averaging, lower the more outer momentum there
+is, so that it follows the momentum warm-up and an annealed step. Absent: the cluster
+uses its own `flower.ef_beta`."""
+
 WIRE_DTYPE = "pww_wire_dtype"
 """Upload format for THIS round, announced by the central node (`--sparse-after-tokens`):
 'int8' during a dense warm-up. Honoured only by a cluster whose own `flower.wire_dtype`

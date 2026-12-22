@@ -94,6 +94,14 @@ class Contribution:
 
 
 BACKLOG_MODES = ("off", "pooled", "site")
+BACKLOG_CAP = 0.02
+"""Default trust region of the backlog bypass: the plain step it takes on a tensor is
+at most this fraction of that tensor's norm; what does not fit goes to the momentum
+like the rest of the upload. Without a bound the step is eta/(1-beta) times a sparse
+mean in one round. On the 0.6B model (200 inner steps a round, drift 4-11% of the
+weight norm) that was 15-29% of the weight norm every round, from the first round
+after the momentum warm-up on, and the merged model was damaged for as long as it
+lasted; a dense momentum step there is about 9%, most of it the smooth tail."""
 BACKLOG_MAX_SHARE = 0.95
 """Upper bound on the part of an upload treated as backlog. The norms it is worked
 out from are the site's word; this keeps a wrong one from switching momentum off."""
@@ -233,6 +241,8 @@ class GlobalState:
         self.last_clipped_tensors = 0
         # Cluster -> the part of its upload the last merge treated as backlog.
         self.last_backlog_shares: dict[str, float] = {}
+        # What the last merge's backlog step came to; see `_merge_pass`.
+        self.last_backlog_step: dict[str, float] = {}
         # Identity of THIS global state: minted once, persisted, and kept across a
         # server restart that resumes it. Standing lanes compare it to the run they
         # last trained in, so "same run, resumed" and "a new run on the same
@@ -547,12 +557,14 @@ class GlobalState:
         memory_budget: int | None = None,
         direct_io: bool | None = None,
         backlog: str = "off",
+        backlog_cap: float = BACKLOG_CAP,
     ) -> int:
         """Apply FedMom to the deltas in `contributions`; returns the new round.
 
         `backlog` ("off", "pooled" or "site"): with outer momentum, give the part
         of a sparse upload that is backlog a plain step of the momentum's whole
-        gain instead of feeding it to the momentum; see `_merge_pass`.
+        gain instead of feeding it to the momentum, as far as that step stays
+        within `backlog_cap` of each tensor's norm (0: unbounded); see `_merge_pass`.
 
         Streams tensor by tensor, `workers` of them at a time (default: see
         `_default_workers`), holding at most about `memory_budget` bytes of tensors
@@ -677,7 +689,15 @@ class GlobalState:
                         memory_budget=memory_budget,
                         direct_io=direct_io,
                         stale_shares=stale_shares,
+                        backlog_cap=backlog_cap,
                     )
+                    if stale_shares is not None:
+                        took = self.last_backlog_step
+                        logger.info(
+                            "round %d: the backlog step is %.4f of the weight norm "
+                            "(%d of %d tensor(s) held to the bound of %g)",
+                            self.round + 1, took["step_rel"], took["capped"],
+                            took["tensors"], backlog_cap)
                     fresh = cur_items
                     break
                 except _BadContributorsError as bad:
@@ -818,6 +838,7 @@ class GlobalState:
         memory_budget: int | None,
         direct_io: bool | None = None,
         stale_shares: list[float] | None = None,
+        backlog_cap: float = BACKLOG_CAP,
     ) -> tuple[int, int]:
         """Write the `.next` files of one outer step. Returns (clipped, peak bytes).
 
@@ -838,6 +859,15 @@ class GlobalState:
         total weight as under dense momentum, each delayed once. Tensors a site
         sends whole have no backlog. With beta = 0 this is the plain step.
 
+        The bound (`backlog_cap`). kappa*S is a step with no memory: nothing
+        averages it over rounds the way the momentum averages F, and it is
+        eta/(1-beta) times a sparse mean. It is only sound while it is small
+        against the weights. Per tensor, S is scaled down until
+        ||kappa*S|| <= backlog_cap * ||w||, and what is taken off S is left in F,
+        so no part of an upload is dropped and the total weight is unchanged: at
+        a bound of 0 this is the ordinary momentum step, without one the step
+        above. `last_backlog_step` says what the round's step came to.
+
         Nothing that is current is touched: the outputs are staged beside it and
         `merge` promotes them. Raises `_BadContributorsError` naming the
         contributors to leave out when a delta fails a check, with every staged
@@ -856,6 +886,11 @@ class GlobalState:
         if stale_shares is not None and not 0.0 <= beta < 1.0:
             raise ValueError(f"the backlog bypass needs 0 <= momentum < 1, got {beta}")
         kappa = eta / (1.0 - beta) if stale_shares is not None else 0.0
+        backlog_cap = float(backlog_cap)
+        if stale_shares is not None and not (math.isfinite(backlog_cap)
+                                             and backlog_cap >= 0.0):
+            raise ValueError(f"backlog_cap must be a number >= 0, got {backlog_cap}")
+        took = {"step_sq": 0.0, "w_sq": 0.0, "capped": 0, "tensors": 0}
         wd_scale = 1.0 - min(0.25, float(outer_wd_factor)) if outer_wd_factor > 0.0 else 1.0
         write_wire = self.wire_dtype != self.storage_dtype
         write_gdelta = self.global_delta_wire
@@ -1021,6 +1056,19 @@ class GlobalState:
                 if backlog is not None:
                     # The fresh part is what the momentum sees; the backlog is
                     # added to model and iterate below, after the step.
+                    w_sq = float(w_t.double().pow(2).sum())
+                    step = kappa * float(backlog.double().pow(2).sum()) ** 0.5
+                    held_back = False
+                    if backlog_cap > 0.0 and step > backlog_cap * w_sq ** 0.5:
+                        # Only what fits jumps; the rest stays in the accumulator.
+                        backlog.mul_(backlog_cap * w_sq ** 0.5 / step)
+                        step = backlog_cap * w_sq ** 0.5
+                        held_back = True
+                    with lock:
+                        took["step_sq"] += step * step
+                        took["w_sq"] += w_sq
+                        took["capped"] += int(held_back)
+                        took["tensors"] += 1
                     accumulator.sub_(backlog)
                     backlog.mul_(kappa)
                 if eta != 1.0:
@@ -1175,6 +1223,9 @@ class GlobalState:
             if share_momentum:
                 _link_or_copy(staged[GLOBAL_NAME], staged[MOMENTUM_NAME])
             done = True
+            self.last_backlog_step = {
+                "step_rel": (took["step_sq"] / took["w_sq"]) ** 0.5 if took["w_sq"] > 0.0 else 0.0,
+                "capped": took["capped"], "tensors": took["tensors"]}
             return clipped[0], budget.peak
         finally:
             if not done:

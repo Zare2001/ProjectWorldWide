@@ -231,6 +231,22 @@ def build_parser() -> argparse.ArgumentParser:
              "Such a round is merged densely. 'off' (default) changes nothing.",
     )
     g.add_argument(
+        "--sparse-backlog-cap", type=float, default=0.02,
+        help="With --sparse-backlog: the plain step on a tensor is at most this "
+             "fraction of the tensor's norm; the backlog that does not fit goes to "
+             "the momentum with the rest of the upload. 0 removes the bound, which "
+             "on the 0.6B model made a step of 15-29%% of the weight norm every "
+             "round and damaged the merged model.",
+    )
+    g.add_argument(
+        "--sparse-ef-decay", type=float, default=1.0,
+        help="Sparse uploads under outer momentum: announce to the sites, per round, "
+             "the factor on their unsent remainder. This value at the configured "
+             "--server-momentum, 1 on rounds merged without momentum (warm-up, the "
+             "end of an anneal), linear in between. 1.0 (default) announces nothing "
+             "and the sites use their own flower.ef_beta.",
+    )
+    g.add_argument(
         "--momentum-warmup-rounds", type=int, default=0,
         help="Run the first N merges with outer beta=0 (plain FedAvg while populating "
              "the momentum buffer), avoiding Nesterov extrapolation across basins from "
@@ -1058,6 +1074,8 @@ def main() -> None:
         momentum_warmup_rounds=args.momentum_warmup_rounds,
         outer_anneal_tokens=args.outer_anneal_tokens,
         sparse_backlog=args.sparse_backlog,
+        sparse_backlog_cap=args.sparse_backlog_cap,
+        sparse_ef_decay=args.sparse_ef_decay,
         max_outer_rel=args.max_outer_rel,
         outer_weight_decay=args.outer_weight_decay,
         dynamic_balance=args.dynamic_balance,

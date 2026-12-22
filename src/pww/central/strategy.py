@@ -98,6 +98,7 @@ EVAL_TREND_EVALS = 6
 EVAL_TREND_RISE = 0.015
 
 from .globalstate import (
+    BACKLOG_CAP,
     BACKLOG_MODES,
     Contribution,
     GlobalState,
@@ -174,6 +175,14 @@ class PWWFedMom:
         # the momentum's whole gain instead of feeding it to the momentum; "off"
         # leaves the outer step as it is. See `GlobalState._merge_pass`.
         sparse_backlog: str = "off",
+        # The bypass step on a tensor is at most this fraction of the tensor's
+        # norm; the rest of the backlog goes to the momentum. 0 removes the bound.
+        sparse_backlog_cap: float = BACKLOG_CAP,
+        # Sparse uploads under outer momentum: the factor the sites put on their
+        # unsent remainder while the step has the configured momentum, announced
+        # per round and moved towards 1 in proportion as the round's momentum is
+        # lower (warm-up, anneal). 1.0 announces nothing. See `_attach_ef_decay`.
+        sparse_ef_decay: float = 1.0,
         # Per-tensor relative outer pseudo-gradient clip: ||delta|| <= max_outer_rel * ||w||.
         # 0.0 disables clipping.
         max_outer_rel: float = 0.0,
@@ -267,6 +276,15 @@ class PWWFedMom:
         if self.sparse_backlog not in BACKLOG_MODES:
             raise ValueError(
                 f"sparse_backlog must be one of {BACKLOG_MODES}, got {sparse_backlog!r}")
+        self.sparse_backlog_cap = float(sparse_backlog_cap)
+        if not (math.isfinite(self.sparse_backlog_cap) and self.sparse_backlog_cap >= 0.0):
+            raise ValueError(
+                f"sparse_backlog_cap must be a number >= 0, got {sparse_backlog_cap!r}")
+        self.sparse_ef_decay = float(sparse_ef_decay)
+        if not 0.0 <= self.sparse_ef_decay <= 1.0:
+            raise ValueError(
+                f"sparse_ef_decay must be in [0, 1], got {sparse_ef_decay!r}")
+        self._announced_ef_decay: float | None = None
         self.max_outer_rel = max(0.0, float(max_outer_rel))
         self.outer_weight_decay = max(0.0, float(outer_weight_decay))
         self.dynamic_balance = bool(dynamic_balance)
@@ -806,6 +824,7 @@ class PWWFedMom:
             )
 
         self._attach_upload_format(config)
+        self._attach_ef_decay(config)
         accums = self._dynamic_grad_accums(clients, server_round)
         if self._has_global:
             self._ensure_full_model(clients)
@@ -851,6 +870,35 @@ class PWWFedMom:
             logger.log(INFO, "dense warm-up over at %s tokens: sparse uploads from "
                        "this round on", f"{tokens:,}")
         self._dense_warmup = tokens < self.sparse_after_tokens
+
+    def ef_decay_for_round(self) -> float:
+        """The factor on the sites' unsent remainder for the round about to be
+        trained, from the outer step it will be merged with.
+
+        An upload's backlog reaches the model late once, and under momentum a
+        second time; the remainder is worth keeping whole only as long as nothing
+        downstream remembers. So the factor is 1 while the step is plain (the
+        momentum warm-up rounds, the end of an anneal) and `sparse_ef_decay` at
+        the configured momentum, linear in the momentum in between. Plain
+        averaging with a factor below 1 loses loss; momentum with 1 does.
+        """
+        if self.sparse_ef_decay >= 1.0 or self.server_momentum <= 0.0:
+            return 1.0
+        if self.merge_round < self.momentum_warmup_rounds:
+            return 1.0
+        _, beta = self.annealed_outer_step()
+        part = min(1.0, max(0.0, beta / self.server_momentum))
+        return 1.0 - (1.0 - self.sparse_ef_decay) * part
+
+    def _attach_ef_decay(self, config: dict[str, Scalar]) -> None:
+        if self.sparse_ef_decay >= 1.0:
+            return
+        value = round(self.ef_decay_for_round(), 6)
+        config[proto.EF_BETA] = value
+        if self._announced_ef_decay != value:
+            logger.log(INFO, "sparse uploads carry their unsent remainder at a factor "
+                       "of %g from merge round %d on", value, self.merge_round)
+        self._announced_ef_decay = value
 
     def configure_evaluate(
         self, server_round: int, client_manager: ClientManager
@@ -1518,6 +1566,7 @@ class PWWFedMom:
                 max_weight_growth=MAX_WEIGHT_GROWTH,
                 step_policy=step_policy,
                 backlog=self.sparse_backlog,
+                backlog_cap=self.sparse_backlog_cap,
             )
         except (StaleContribution, NonFiniteContribution) as exc:
             logger.log(WARNING, "Round %s: %s", server_round, exc)

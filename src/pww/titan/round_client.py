@@ -120,6 +120,7 @@ infer the answer from the merge counter."""
 
 
 SPARSE_K = getattr(proto, "SPARSE_K", "pww_sparse_k")
+EF_BETA = getattr(proto, "EF_BETA", "pww_ef_beta")
 SPARSE_WIRE_DTYPE = getattr(proto, "WIRE_DTYPE", "pww_wire_dtype")
 """Per-round upload settings the central node may announce; see `fedproto`."""
 
@@ -581,6 +582,27 @@ class DiLoCoRoundClient:
             for key in reader.keys:
                 writer.add(key, reader.get(key, torch.float32).to(torch.bfloat16))
 
+    def _round_ef_beta(self, config: dict) -> float:
+        """The factor on the carried remainder for this round: the central node's,
+        when it announces one that is a number in [0, 1], else this cluster's own."""
+        raw = config.get(EF_BETA)
+        if raw is None or raw == "":
+            return self.ef_beta
+        try:
+            announced = float(raw)
+        except (TypeError, ValueError):
+            announced = float("nan")
+        if not 0.0 <= announced <= 1.0:
+            logger.warning("ignoring announced error-feedback factor %r; using %g",
+                           raw, self.ef_beta)
+            return self.ef_beta
+        if announced != getattr(self, "_announced_ef_beta", None):
+            logger.info("this round carries the unsent remainder at a factor of %g "
+                        "(announced by the central node; own setting %g)",
+                        announced, self.ef_beta)
+            self._announced_ef_beta = announced
+        return announced
+
     @staticmethod
     def _merged_round(config: dict) -> int | None:
         """What the central node says about this cluster's last merged delta, if it
@@ -1001,7 +1023,7 @@ class DiLoCoRoundClient:
             tokens=int(result["tokens"]),
             dtype=delta_dtype,
             ef_path=error_feedback.path if error_feedback is not None else None,
-            ef_beta=self.ef_beta,
+            ef_beta=self._round_ef_beta(config),
             sparse_block=self.sparse_block,
             sparse_k=sparse_k,
             ef_meta=self._ef_identity if error_feedback is not None else None,
