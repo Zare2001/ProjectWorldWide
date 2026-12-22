@@ -238,7 +238,7 @@ def build_parser() -> argparse.ArgumentParser:
              "Such a round is merged densely. 'off' (default) changes nothing.",
     )
     g.add_argument(
-        "--sparse-backlog-cap", type=float, default=0.02,
+        "--sparse-backlog-cap", type=float, default=0.10,
         help="With --sparse-backlog: the plain step on a tensor is at most this "
              "fraction of the tensor's norm; the backlog that does not fit goes to "
              "the momentum with the rest of the upload. 0 removes the bound, which "

@@ -425,7 +425,8 @@ def _():
     the first round and is not carried on by the iterate."""
     zeros = {key: torch.zeros(shape) for key, shape in SHAPES.items()}
     ends = {}
-    for carried, cap in ((0.0, 0.0), (3.0, 0.0), (1.0e9, 0.0), (3.0, BACKLOG_CAP)):
+    tight = 0.02            # a bound this impulse exceeds on every sparse tensor
+    for carried, cap in ((0.0, 0.0), (3.0, 0.0), (1.0e9, 0.0), (3.0, tight)):
         with scratch() as tmp:
             root = Path(tmp)
             state = new_state(root)
@@ -463,7 +464,7 @@ def _():
     for key in SHAPES:
         close(ends[(0.0, 0.0)][key], ends[(3.0, 0.0)][key], f"same total {key}",
               rel=2 * TOTAL)
-        close(ends[(0.0, 0.0)][key], ends[(3.0, BACKLOG_CAP)][key],
+        close(ends[(0.0, 0.0)][key], ends[(3.0, tight)][key],
               f"same total under the bound {key}", rel=2 * TOTAL)
 
 

@@ -94,14 +94,17 @@ class Contribution:
 
 
 BACKLOG_MODES = ("off", "pooled", "site")
-BACKLOG_CAP = 0.02
+BACKLOG_CAP = 0.10
 """Default trust region of the backlog bypass: the plain step it takes on a tensor is
 at most this fraction of that tensor's norm; what does not fit goes to the momentum
 like the rest of the upload. Without a bound the step is eta/(1-beta) times a sparse
 mean in one round. On the 0.6B model (200 inner steps a round, drift 4-11% of the
 weight norm) that was 15-29% of the weight norm every round, from the first round
 after the momentum warm-up on, and the merged model was damaged for as long as it
-lasted; a dense momentum step there is about 9%, most of it the smooth tail."""
+lasted; a dense momentum step there is about 9%, most of it the smooth tail.
+Measured there with two sites and a remainder factor of 0.5, held-out loss against
+int8 at 1.05 B tokens: bound 0.02 +0.094, 0.05 +0.024, 0.10 +0.007, 0.20 +0.007; at
+2.83 B tokens 0.05 and 0.10 both ended level with int8."""
 BACKLOG_MAX_SHARE = 0.95
 """Upper bound on the part of an upload treated as backlog. The norms it is worked
 out from are the site's word; this keeps a wrong one from switching momentum off."""
