@@ -170,6 +170,8 @@ class PWWFedMom:
         # Tokens over which the outer step is annealed from (server_learning_rate,
         # server_momentum) to plain averaging (1.0, 0.0). 0 keeps it fixed.
         outer_anneal_tokens: float = 0.0,
+        # Tokens at which that anneal begins; the configured step holds until then.
+        outer_anneal_start_tokens: float = 0.0,
         # Sparse uploads under outer momentum: "pooled" or "site" gives the part of
         # an upload that waited in a site's error-feedback residual a plain step of
         # the momentum's whole gain instead of feeding it to the momentum; "off"
@@ -272,6 +274,7 @@ class PWWFedMom:
         )
         self.momentum_warmup_rounds = max(0, int(momentum_warmup_rounds))
         self.outer_anneal_tokens = max(0.0, float(outer_anneal_tokens))
+        self.outer_anneal_start_tokens = max(0.0, float(outer_anneal_start_tokens))
         self.sparse_backlog = str(sparse_backlog or "off")
         if self.sparse_backlog not in BACKLOG_MODES:
             raise ValueError(
@@ -1012,10 +1015,15 @@ class PWWFedMom:
         So the step is annealed linearly in tokens from the configured values to
         plain averaging over `outer_anneal_tokens`. Communication is untouched: the
         same rounds, the same blobs.
+
+        `outer_anneal_start_tokens` delays the anneal: the configured step holds up
+        to that many tokens and the anneal runs over the `outer_anneal_tokens` after
+        it, for example over the learning-rate cooldown.
         """
         if self.outer_anneal_tokens <= 0.0:
             return self.server_learning_rate, self.server_momentum
-        done = min(1.0, float(self.total_tokens) / self.outer_anneal_tokens)
+        since_start = float(self.total_tokens) - self.outer_anneal_start_tokens
+        done = min(1.0, max(0.0, since_start) / self.outer_anneal_tokens)
         eta = self.server_learning_rate + (1.0 - self.server_learning_rate) * done
         beta = self.server_momentum * (1.0 - done)
         return eta, beta

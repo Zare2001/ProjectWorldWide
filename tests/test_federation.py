@@ -1380,6 +1380,18 @@ def _():
     eta, beta = strategy.annealed_outer_step()
     assert abs(eta - 0.85) < 1e-9 and abs(beta - 0.45) < 1e-9, (eta, beta)
 
+    # With a start point the configured step holds until it, then anneals after it.
+    late = _seeded_strategy(outer_anneal_tokens=1_000_000,
+                            outer_anneal_start_tokens=2_000_000, **options)
+    for tokens in (0, 1_000_000, 2_000_000):
+        late.state.total_tokens = tokens
+        assert late.annealed_outer_step() == (0.7, 0.9), tokens
+    late.state.total_tokens = 2_500_000
+    eta, beta = late.annealed_outer_step()
+    assert abs(eta - 0.85) < 1e-9 and abs(beta - 0.45) < 1e-9, (eta, beta)
+    late.state.total_tokens = 3_000_000
+    assert late.annealed_outer_step() == (1.0, 0.0)
+
     # At the start the decay is the configured one.
     start = _seeded_strategy(outer_anneal_tokens=10**15, **options)
     assert abs(decay_of(start, ["lumi", "snellius"]) - full) < 2e-4

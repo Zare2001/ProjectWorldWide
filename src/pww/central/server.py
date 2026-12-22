@@ -221,6 +221,13 @@ def build_parser() -> argparse.ArgumentParser:
              "FedMom.annealed_outer_step.",
     )
     g.add_argument(
+        "--outer-anneal-start-tokens", type=float, default=0.0,
+        help="With --outer-anneal-tokens: hold the configured outer step up to this "
+             "many tokens and anneal over the --outer-anneal-tokens after it. Set it "
+             "to the start of the learning-rate cooldown to anneal during the "
+             "cooldown only. 0 (default) anneals from the first token.",
+    )
+    g.add_argument(
         "--sparse-backlog", choices=("off", "pooled", "site"), default="off",
         help="Sparse uploads under outer momentum. A sparse upload is this round's "
              "delta plus what earlier rounds left unsent; fed to the momentum, the "
@@ -1073,6 +1080,7 @@ def main() -> None:
         solo_momentum=args.solo_momentum,
         momentum_warmup_rounds=args.momentum_warmup_rounds,
         outer_anneal_tokens=args.outer_anneal_tokens,
+        outer_anneal_start_tokens=args.outer_anneal_start_tokens,
         sparse_backlog=args.sparse_backlog,
         sparse_backlog_cap=args.sparse_backlog_cap,
         sparse_ef_decay=args.sparse_ef_decay,
