@@ -1,0 +1,127 @@
+# Qwen3 0.6B on C4 -- MuLoCo: the DiLoCo v2 28B-token recipe with Muon as the inner
+# optimizer (arXiv 2505.23725).
+#
+# Identical to qwen3_0.6b_c4_diloco_v2_28b.toml except for [optimizer] (and the dump
+# folder / description): same model, schedule, batch geometry, H, wire format and
+# boundary control, so a run of this against a run of that isolates the inner
+# optimizer. tests/test_muon.py asserts that nothing else differs.
+#
+# Starting point, to be swept from the command line:
+#   --optimizer.lr              Muon LR. 0.02 here; the paper's runs sit at 0.02-0.09.
+#   --optimizer.weight_decay    0.0 here, as in the AdamW recipe (decay is done by the
+#                               server's --outer-weight-decay).
+#   --optimizer.muon_adamw_lr   LR of the AdamW groups; 0.0 follows optimizer.lr.
+#   --optimizer.beta2           AdamW-group beta2 (0.99 in the paper).
+#
+# Server side, before pairing this with configs/central_aggregator_v2_28b.yaml: the
+# outer weight decay is applied as (1 - lambda * H * lr) with the lr this site reports,
+# which is now the Muon rate -- 0.02 instead of 4.5e-4, i.e. 44x the decay per round at
+# the same lambda (0.1 * 200 * 0.02 = 0.4, which the server caps at 0.25: a quarter of
+# every matrix removed each round). Scale --outer-weight-decay down accordingly
+# (0.1 * 4.5e-4 / 0.02 = 0.00225 reproduces the AdamW recipe's decay per round) or
+# disable it. QSR's H schedule uses the reported lr only as a ratio to the largest one
+# seen, so it is unaffected unless --qsr-lr-max is pinned to an AdamW-scale value.
+#
+# inner_momentum_decay = 0.5 scales the Muon momentum buffer as well as AdamW's
+# exp_avg at each outer boundary.
+
+[job]
+dump_folder = "./outputs/qwen3-0.6b-c4-muloco"
+description = "Qwen3 0.6B C4 MuLoCo (Muon inner optimizer, DiLoCo v2 outer step)"
+custom_config_module = "pww.titan.config"
+
+[experimental]
+custom_import = "pww.titan"
+
+[model]
+name = "pww_qwen3"
+flavor = "0.6B"
+hf_assets_path = "./data/tokenizers/tokenizer-128k"
+
+[metrics]
+log_freq = 10
+
+[optimizer]
+# Muon on the hidden matrices; AdamW (beta1, beta2, eps below) on the tied
+# embedding / output head and on every 1-D tensor. See src/pww/titan/muon.py.
+name = "Muon"
+lr = 0.02
+weight_decay = 0.0
+beta1 = 0.9
+beta2 = 0.99
+eps = 1e-8
+muon_momentum = 0.9
+muon_nesterov = false
+muon_ns_steps = 5
+muon_ns_coefficients = "paper"
+muon_ns_dtype = "auto"
+muon_adjust_lr = "spectral_norm"
+# auto: each hidden matrix is orthogonalised on one rank when the backend passes the
+# start-up probe, on every rank otherwise. "all" forces the every-rank scheme.
+muon_distributed = "auto"
+# 0.0 = the AdamW groups use optimizer.lr, as in the release. That is 0.02 on the
+# embedding; sweep --optimizer.muon_adamw_lr (e.g. 4.5e-4 .. 3e-3) alongside lr.
+muon_adamw_lr = 0.0
+muon_embedding_lr_factor = 1.0
+muon_scalar_lr_factor = 1.0
+
+[lr_scheduler]
+warmup_steps = 300
+decay_ratio = 0.2
+decay_type = "linear"
+min_lr_factor = 0.01
+
+[training]
+dtype = "bfloat16"
+local_batch_size = 8
+seq_len = 2048
+steps = 250000
+max_norm = 1.0
+dataset = "pww_tokens"
+dataset_path = "./data/c4-oellm128k-2048"
+
+[parallelism]
+data_parallel_shard_degree = -1
+tensor_parallel_degree = 1
+
+[activation_checkpoint]
+mode = "selective"
+
+[checkpoint]
+enable = true
+interval = 100
+last_save_model_only = false
+keep_latest_k = 2
+
+[comm]
+train_timeout_seconds = 1800
+
+[validation]
+enable = true
+dataset = "c4_test"
+dataset_path = "./third_party/torchtitan/tests/assets/c4_test"
+freq = 500
+steps = 20
+
+[fault_tolerance]
+enable = false
+
+[titan]
+pad_vocab_to_multiple_of = 256
+exclude_1d_weight_decay = true
+
+[darl]
+url = ""
+site = ""
+inner_steps = 200
+block_size = 1024
+blocks_per_phase = 0
+epochs = 5
+space_seed = 42
+
+[flower]
+enable = true
+server_address = ""
+wire_dtype = "int8"
+inner_momentum_decay = 0.5
+rejoin_warmup_steps = 10

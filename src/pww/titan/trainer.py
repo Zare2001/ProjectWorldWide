@@ -42,6 +42,10 @@ STALE_OPTIMIZER_ROUNDS = 5
 state on hand belongs to a different point of the run; the rejoin ramp then applies."""
 from .wandb_metrics import cluster_sum, install_metric_hooks
 
+_FIRST_MOMENT_KEYS = ("exp_avg", "momentum_buffer")
+"""Optimizer state entries `decay_inner_momentum` scales: AdamW's first moment and
+Muon's momentum buffer (see muon.py)."""
+
 logger = get_logger("pww.titan.trainer")
 
 class FederatedTrainer:
@@ -663,6 +667,13 @@ class FederatedTrainer:
         Called after applying new global weights at an outer boundary so stale inner
         momentum from the pre-merge trajectory does not fight the post-merge direction,
         while keeping the second-moment preconditioner (`exp_avg_sq`) intact.
+
+        Muon's `momentum_buffer` is a first moment too and gets the same factor. It is
+        an un-normalised sum (m <- mu * m + g) rather than an average, but the update
+        is the orthogonalisation of it and so depends only on its direction: scaling
+        the buffer by `factor` weights the pre-merge direction by `factor` against the
+        gradients that follow, which is what scaling `exp_avg` does under AdamW. Muon
+        has no second moment to preserve. Returns the number of tensors scaled.
         """
         if factor is None:
             factor = float(
@@ -680,19 +691,24 @@ class FederatedTrainer:
         with torch.no_grad():
             for opt in self._iter_optimizers():
                 for pstate in getattr(opt, "state", {}).values():
-                    exp_avg = pstate.get("exp_avg") if isinstance(pstate, dict) else None
-                    if exp_avg is None:
+                    if not isinstance(pstate, dict):
                         continue
-                    local = exp_avg.to_local() if hasattr(exp_avg, "to_local") else exp_avg
-                    if factor == 0.0:
-                        local.zero_()
-                    else:
-                        local.mul_(factor)
-                    decayed += 1
+                    # A parameter has one or the other: AdamW's `exp_avg`, or the
+                    # `momentum_buffer` of a Muon hidden matrix.
+                    for key in _FIRST_MOMENT_KEYS:
+                        moment = pstate.get(key)
+                        if moment is None:
+                            continue
+                        local = moment.to_local() if hasattr(moment, "to_local") else moment
+                        if factor == 0.0:
+                            local.zero_()
+                        else:
+                            local.mul_(factor)
+                        decayed += 1
         if decayed:
             logger.info(
-                "decayed inner AdamW exp_avg by %.3g across %d parameter tensor(s) "
-                "(exp_avg_sq preserved)",
+                "decayed inner first moments (AdamW exp_avg / Muon momentum_buffer) by "
+                "%.3g across %d parameter tensor(s) (exp_avg_sq preserved)",
                 factor, decayed,
             )
         return decayed

@@ -11,6 +11,9 @@ Two train specs, differing only in where their data comes from:
     pww_qwen3_local  stock Qwen3 + torchtitan's own text dataloader (single-site
                      baseline, no coordinator needed)
 
+Both build their optimizer through `optimizers.build_optimizers`: torchtitan's own
+builder for AdamW/Adam, and Muon for `[optimizer] name = "Muon"`.
+
 Both use torchtitan's built-in Qwen3 flavors -- this repo does not hand-roll a
 model shape -- wrapped in `PWWQwen3ModelArgs` so that vocabulary size and EOS id
 follow the tokenizer instead of staying pinned to Qwen's own 151936/151645.
@@ -26,7 +29,6 @@ from dataclasses import dataclass, fields
 
 from torchtitan.components.loss import build_cross_entropy_loss
 from torchtitan.components.lr_scheduler import build_lr_schedulers
-from torchtitan.components.optimizer import build_optimizers
 from torchtitan.components.tokenizer import build_hf_tokenizer
 from torchtitan.components.validate import build_validator
 from torchtitan.config import JobConfig
@@ -42,6 +44,7 @@ from torchtitan.protocols.train_spec import register_train_spec, TrainSpec
 
 from ..logging_utils import get_logger
 from .darl_dataloader import build_darl_dataloader
+from .optimizers import build_optimizers
 
 logger = get_logger("pww.titan")
 
