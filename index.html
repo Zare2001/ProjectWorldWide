@@ -3,222 +3,183 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ProjectWorldWide</title>
-<meta name="description" content="We trained one AI model on three supercomputers at the same time: Snellius, LUMI and Frontier.">
+<title>Cross-Facility LLM Pre-training on HPC</title>
+<meta name="description" content="Pre-training one language model across three supercomputers: Snellius, LUMI and Frontier.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;700;900&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#ffffff;--ink:#0b0b0f;--grey:#5d6068;--soft:#f2f3f6;--line:#dfe1e7;--blue:#2457ff;--yellow:#ffe500;--green:#0a8f4d;--red:#d92b2b;color-scheme:light}
+:root{--ink:#363636;--dark:#222;--grey:#6b6b6b;--line:#e3e3e3;--band:#f5f5f5;--link:#2b6cb0;--ok:#1e7e45;--bad:#c0392b;color-scheme:light}
 *{box-sizing:border-box}
-html{scroll-behavior:smooth}
-body{margin:0;background:var(--bg);color:var(--ink);font:400 18px/1.5 "Archivo",system-ui,-apple-system,"Segoe UI",Arial,sans-serif}
-a{color:var(--blue)}
-.w{max-width:1080px;margin:0 auto;padding:0 22px}
-.top{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:18px 0;font-weight:700;font-size:16px}
-.top nav{display:flex;gap:20px;flex-wrap:wrap}
-.top nav a{color:var(--ink);text-decoration:none;font-weight:500}
-.top nav a:hover{color:var(--blue)}
-h1{font-weight:900;font-size:clamp(40px,8.2vw,104px);line-height:.98;letter-spacing:-.03em;margin:46px 0 26px;max-width:13ch}
-mark{background:var(--yellow);color:inherit;padding:0 .12em}
-.lead{font-size:clamp(19px,2.2vw,25px);max-width:36ch;margin:0 0 30px;font-weight:500}
-.btns{display:flex;gap:12px;flex-wrap:wrap}
-.btn{display:inline-block;background:var(--blue);color:#fff;font-weight:700;text-decoration:none;padding:14px 22px;border-radius:999px;font-size:17px}
-.btn.alt{background:var(--ink)}
-.btn:hover{opacity:.85}
-.nums{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:64px 0 0}
-.num{background:var(--soft);border-radius:18px;padding:26px}
-.num b{display:block;font-weight:900;font-size:clamp(44px,6vw,76px);line-height:1;letter-spacing:-.03em;color:var(--blue)}
-.num span{display:block;margin-top:10px;font-weight:500}
-section{padding:96px 0 0}
-h2{font-weight:900;font-size:clamp(32px,5.2vw,60px);line-height:1.02;letter-spacing:-.025em;margin:0 0 20px;max-width:18ch}
-.p{max-width:60ch;margin:0 0 16px;color:var(--ink)}
-.cols{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:start;margin-top:30px}
-.probs{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:30px}
-.prob{border:2px solid var(--ink);border-radius:18px;padding:24px}
-.prob h3{font-weight:900;font-size:24px;line-height:1.1;margin:0 0 10px}
-.prob p{margin:0 0 14px;color:var(--grey);font-size:17px}
-.prob .fix{font-weight:700;color:var(--blue)}
-ol.steps{margin:0;padding:0;list-style:none;counter-reset:s}
-ol.steps li{counter-increment:s;display:grid;grid-template-columns:52px 1fr;gap:6px 14px;padding:16px 0;border-bottom:1px solid var(--line)}
-ol.steps li::before{content:counter(s);font-weight:900;font-size:34px;line-height:1;color:var(--blue)}
-ol.steps b{font-weight:700}
-ol.steps span{grid-column:2;color:var(--grey);font-size:17px}
-.dia{background:var(--soft);border-radius:18px;padding:18px}
-.dia svg{display:block;width:100%;height:auto}
-.dia text{font-family:"Archivo",Arial,sans-serif;fill:var(--ink)}
-.time{margin-top:18px;background:var(--soft);border-radius:18px;padding:22px}
-.time .bar{display:flex;height:22px;border-radius:999px;overflow:hidden;margin:12px 0 10px}
-.time .bar i{width:96.5%;background:var(--blue)} .time .bar u{flex:1;background:var(--yellow)}
-.time .k{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:15px;font-weight:500}
-.tw{overflow-x:auto;margin-top:26px}
-table{border-collapse:collapse;width:100%;min-width:560px}
-caption{text-align:left;font-weight:900;font-size:22px;padding-bottom:10px}
-caption small{font-weight:500;font-size:15px;color:var(--grey);margin-left:8px}
-th{text-align:left;font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--grey);padding:10px 14px;border-bottom:2px solid var(--ink)}
-td{padding:14px;border-bottom:1px solid var(--line);font-size:17px}
-td.n{font-weight:900;font-size:21px;white-space:nowrap}
-tr.ref td{background:var(--soft)}
-.ok{color:var(--green);font-weight:700}.bad{color:var(--red);font-weight:700}.ref2{color:var(--grey);font-weight:700}
-.note{font-size:16px;color:var(--grey);max-width:74ch;margin:14px 0 0}
-.note b{color:var(--ink)}
-.qa{margin-top:26px;border-top:2px solid var(--ink)}
-.qa div{display:grid;grid-template-columns:1fr 1.4fr;gap:24px;padding:18px 0;border-bottom:1px solid var(--line)}
-.qa h3{margin:0;font-weight:900;font-size:22px;line-height:1.15}
-.qa p{margin:0;color:var(--grey)}
-.qa p b{color:var(--ink)}
-ul.plain{margin:22px 0 0;padding:0;list-style:none;max-width:76ch}
-ul.plain li{padding:14px 0;border-bottom:1px solid var(--line)}
-ul.plain b{font-weight:700}
-.paper{margin-top:30px;background:var(--blue);color:#fff;border-radius:22px;padding:34px}
-.paper h3{font-weight:900;font-size:clamp(24px,3.4vw,38px);line-height:1.08;margin:0 0 12px;max-width:22ch}
-.paper p{margin:0 0 20px;max-width:62ch}
-.paper .btn{background:var(--yellow);color:var(--ink)}
-pre{background:var(--soft);border-radius:18px;padding:20px;overflow-x:auto;font:14px/1.55 ui-monospace,Menlo,Consolas,monospace;margin:18px 0 0}
-footer{padding:60px 0 70px;color:var(--grey);font-size:16px;display:flex;gap:18px;flex-wrap:wrap}
-footer a{color:var(--grey)}
-@media (max-width:820px){
-  .nums,.probs,.cols{grid-template-columns:1fr}
-  .qa div{grid-template-columns:1fr;gap:6px}
-  .top nav a:not(.k){display:none}
-  section{padding-top:70px}
-  h1{margin-top:26px}
-}
+body{margin:0;background:#fff;color:var(--ink);font:400 16px/1.65 "Noto Sans",system-ui,-apple-system,"Segoe UI",Arial,sans-serif}
+a{color:var(--link);text-decoration:none} a:hover{text-decoration:underline}
+.c{max-width:960px;margin:0 auto;padding:0 24px}
+.narrow{max-width:760px;margin:0 auto}
+header{padding:56px 0 30px;text-align:center}
+h1{font-weight:700;font-size:clamp(26px,3.6vw,40px);line-height:1.2;color:var(--dark);margin:0 auto 8px;max-width:22em}
+.subt{font-size:clamp(17px,2vw,21px);color:var(--grey);margin:0 0 22px}
+.authors{font-size:18px;margin:0 0 6px;line-height:1.9}
+.authors span{white-space:nowrap;margin:0 9px}
+.aff{color:var(--grey);margin:0 0 4px}
+.venue{color:var(--grey);font-size:15px;margin:0 0 24px}
+sup{font-size:.7em}
+.links{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+.links a{background:var(--dark);color:#fff;border-radius:999px;padding:9px 20px;font-weight:500;font-size:15px}
+.links a:hover{background:#000;text-decoration:none}
+figure{margin:34px auto 0;max-width:820px}
+figure svg{display:block;width:100%;height:auto}
+figure text{font-family:"Noto Sans",Arial,sans-serif}
+figcaption{font-size:15px;color:var(--grey);text-align:center;margin-top:12px}
+section{padding:46px 0}
+section.band{background:var(--band)}
+h2{font-weight:700;font-size:26px;color:var(--dark);text-align:center;margin:0 0 20px}
+h3{font-weight:600;font-size:18px;color:var(--dark);margin:26px 0 6px}
+p{margin:0 0 14px}
+.just{text-align:justify}
+.three{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;margin-top:8px}
+.box{background:#fff;border:1px solid var(--line);border-radius:8px;padding:18px}
+.box h3{margin-top:0;font-size:17px}
+.box p{font-size:15px;margin:0 0 8px;color:var(--ink)}
+.box p:last-child{margin:0;color:var(--dark);font-weight:500}
+ol{padding-left:22px;margin:0 0 14px} ol li{margin:5px 0}
+.tw{overflow-x:auto;margin:10px 0 6px}
+table{border-collapse:collapse;width:100%;min-width:520px;font-size:15px}
+caption{caption-side:top;text-align:left;font-weight:600;color:var(--dark);padding-bottom:8px}
+th{text-align:left;font-weight:600;color:var(--dark);padding:8px 12px;border-bottom:2px solid #cfcfcf}
+td{padding:8px 12px;border-bottom:1px solid var(--line)}
+td.n{font-variant-numeric:tabular-nums;white-space:nowrap}
+tr.b td{font-weight:600;color:var(--dark)}
+.ok{color:var(--ok)} .bad{color:var(--bad)}
+.cap{font-size:14px;color:var(--grey);margin:6px 0 0}
+.bar{display:flex;height:16px;border-radius:4px;overflow:hidden;margin:8px 0 6px;max-width:560px}
+.bar i{width:96.5%;background:#4a78c2}.bar u{flex:1;background:#e0a13a}
+ul{padding-left:20px;margin:0 0 14px} ul li{margin:6px 0}
+pre{background:var(--band);border:1px solid var(--line);border-radius:6px;padding:16px;overflow-x:auto;font:13.5px/1.55 ui-monospace,Menlo,Consolas,monospace;margin:0;text-align:left}
+footer{padding:28px 0 44px;text-align:center;color:var(--grey);font-size:14px;border-top:1px solid var(--line)}
+@media (max-width:760px){.three{grid-template-columns:1fr}.just{text-align:left}header{padding-top:36px}}
 </style>
 </head>
 <body>
-<div class="w">
 
-<div class="top">
-  <span>ProjectWorldWide</span>
-  <nav><a href="#how">How</a><a href="#results">Results</a><a href="#answers">Answers</a><a class="k" href="https://arxiv.org/abs/2610.03457">Paper</a><a class="k" href="https://github.com/Zare2001/ProjectWorldWide">GitHub</a></nav>
-</div>
-
-<h1>We trained one AI model on <mark>3 supercomputers</mark> at once.</h1>
-<p class="lead">Snellius in Amsterdam. LUMI in Finland. Frontier in the US. They share nothing. It works anyway.</p>
-<div class="btns">
-  <a class="btn" href="https://arxiv.org/abs/2610.03457">Read the paper</a>
-  <a class="btn alt" href="https://github.com/Zare2001/ProjectWorldWide">Code on GitHub</a>
-</div>
-
-<div class="nums">
-  <div class="num"><b>7,400 km</b><span>between the two sites that are furthest apart</span></div>
-  <div class="num"><b>5 min</b><span>of training between two syncs. Not every step.</span></div>
-  <div class="num"><b>0</b><span>pieces of training data used twice or lost</span></div>
-</div>
-
-<section id="why">
-  <h2>Why this is hard</h2>
-  <p class="p">You usually train a model in one place. We had computing time in three places and wanted to use all of it for one model. Three things get in the way.</p>
-  <div class="probs">
-    <div class="prob"><h3>They are too far apart</h3><p>Normal training makes all GPUs compare notes after every step. Across an ocean that takes longer than the step.</p><div class="fix">So they only sync every 200 steps.</div></div>
-    <div class="prob"><h3>They would read the same data</h3><p>Run the same training script in two places and both train on the same text.</p><div class="fix">So a server hands each site its own part of the data.</div></div>
-    <div class="prob"><h3>They are never online together</h3><p>Supercomputers have queues. A job can wait for hours, then gets cut off at its time limit.</p><div class="fix">So the run continues with whoever is there.</div></div>
+<header><div class="c">
+  <h1>Cross-Facility LLM Pre-training on HPC</h1>
+  <p class="subt">Elastic Aggregation, Lease-Based Data Allocation, and Queue-Aware Placement</p>
+  <p class="authors"><span>Zarè Palanciyan<sup>1</sup></span><span>Thomas van Osch<sup>1</sup></span><span>Douwe van der Wal<sup>1</sup></span><span>Olivera Kotevska<sup>2</sup></span><span>Tim Kok<sup>1</sup></span></p>
+  <p class="aff"><sup>1</sup>SURF &nbsp;&nbsp; <sup>2</sup>Oak Ridge National Laboratory</p>
+  <p class="venue">arXiv preprint, 2026</p>
+  <div class="links">
+    <a href="https://arxiv.org/pdf/2610.03457">Paper</a>
+    <a href="https://arxiv.org/abs/2610.03457">arXiv</a>
+    <a href="https://github.com/Zare2001/ProjectWorldWide">Code</a>
+    <a href="https://github.com/Zare2001/ProjectWorldWide/blob/main/docs/CONCEPTS.md">Docs</a>
   </div>
-</section>
 
-<section id="how">
-  <h2>How it works</h2>
-  <p class="p">There is one small server in the middle. It has no GPU. The supercomputers never talk to each other, only to that server.</p>
-  <div class="cols">
-    <ol class="steps">
-      <li><b>Get data</b><span>Each site asks the server for a part of the text that nobody else has.</span></li>
-      <li><b>Get the model</b><span>Each site downloads the current shared model.</span></li>
-      <li><b>Train alone</b><span>200 steps on its own GPUs. About five and a half minutes.</span></li>
-      <li><b>Send what changed</b><span>Not the whole model. Only the difference, compressed. About half a gigabyte.</span></li>
-      <li><b>The server merges</b><span>It averages the changes from all sites and updates the shared model. Then it starts again.</span></li>
+  <figure>
+    <svg viewBox="0 0 820 300" role="img" aria-label="Snellius, LUMI and Frontier each exchange model updates with one central server">
+      <defs><marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#555"/></marker></defs>
+      <g fill="#fff" stroke="#555" stroke-width="1.5">
+        <rect x="20" y="14" width="220" height="92" rx="8"/><rect x="300" y="14" width="220" height="92" rx="8"/><rect x="580" y="14" width="220" height="92" rx="8"/>
+      </g>
+      <g text-anchor="middle" fill="#222">
+        <text x="130" y="44" font-size="18" font-weight="700">Snellius</text><text x="410" y="44" font-size="18" font-weight="700">LUMI</text><text x="690" y="44" font-size="18" font-weight="700">Frontier</text>
+      </g>
+      <g text-anchor="middle" fill="#555" font-size="13.5">
+        <text x="130" y="66">Amsterdam, Netherlands</text><text x="410" y="66">Kajaani, Finland</text><text x="690" y="66">Oak Ridge, United States</text>
+        <text x="130" y="88">4 × NVIDIA H100 per node</text><text x="410" y="88">8 × AMD MI250X per node</text><text x="690" y="88">8 × AMD MI250X per node</text>
+      </g>
+      <g stroke="#555" stroke-width="1.5" fill="none" marker-start="url(#a)" marker-end="url(#a)">
+        <path d="M130 112 L300 198"/><path d="M410 112 L410 194"/><path d="M690 112 L520 198"/>
+      </g>
+      <text x="410" y="160" text-anchor="middle" font-size="13" fill="#555" style="paint-order:stroke" stroke="#fff" stroke-width="6">model updates up, global model down, once per round</text>
+      <rect x="250" y="200" width="320" height="86" rx="8" fill="#eef3fb" stroke="#4a78c2" stroke-width="1.5"/>
+      <text x="410" y="230" text-anchor="middle" font-size="18" font-weight="700" fill="#222">Central server</text>
+      <text x="410" y="252" text-anchor="middle" font-size="13.5" fill="#555">15 CPU cores, no GPU</text>
+      <text x="410" y="272" text-anchor="middle" font-size="13.5" fill="#555">data leasing · aggregation · model store</text>
+    </svg>
+    <figcaption>One model is trained by three supercomputers that share no filesystem. Each site trains locally and exchanges weights with a small central server once per round. The sites never contact each other.</figcaption>
+  </figure>
+</div></header>
+
+<section class="band"><div class="c"><div class="narrow">
+  <h2>Summary</h2>
+  <p class="just">Compute for research is spread over many HPC centres, each with its own queue, hardware and network rules. We pre-train a single language model across three such centres at once: Snellius (NVIDIA H100), LUMI and Frontier (both AMD MI250X), on two continents and up to 7,400 km apart. The system builds on DiLoCo, in which sites train locally and synchronise only every few hundred steps, and adds what batch-scheduled supercomputers need: an aggregation step that lets sites join and leave between rounds, a coordinator that leases disjoint parts of the corpus to each site, balancing between fast and slow sites, and job placement that takes the queues into account.</p>
+  <p class="just">We train Qwen3-0.6B from scratch on C4. The system ran for 23.8 hours across all three sites with no training data duplicated or lost. A follow-up study then tuned the training recipe, after which two federated sites reach the same loss as a single job with the same total batch size.</p>
+</div></div></section>
+
+<section><div class="c">
+  <h2>Method</h2>
+  <div class="three">
+    <div class="box"><h3>Low-communication training</h3><p>Data-parallel training exchanges gradients at every step, which is too slow between distant centres.</p><p>Sites train locally for 100 to 200 steps and then exchange weights (DiLoCo).</p></div>
+    <div class="box"><h3>Data leasing</h3><p>Independent sites would otherwise train on the same data.</p><p>A coordinator leases disjoint blocks of the corpus and reclaims them if a site fails.</p></div>
+    <div class="box"><h3>Elastic aggregation</h3><p>Batch queues mean sites are rarely available at the same time.</p><p>The server merges whichever sites finished the round, and rejects outdated updates.</p></div>
+  </div>
+  <div class="narrow">
+    <h3>One round</h3>
+    <ol>
+      <li>The site leases blocks of data that no other site holds.</li>
+      <li>It downloads the current global model.</li>
+      <li>It trains locally for 200 steps, about 5.5 minutes on one LUMI node.</li>
+      <li>It uploads the change in its weights, compressed to 8 bits per weight (0.54 GiB).</li>
+      <li>The server averages the changes of all sites, applies an outer optimiser step and publishes the new global model.</li>
     </ol>
-    <div>
-      <div class="dia">
-        <svg viewBox="0 0 440 250" role="img" aria-label="Snellius, LUMI and Frontier each connect to one server in the middle">
-          <g fill="#fff" stroke="#0b0b0f" stroke-width="2.5"><rect x="6" y="8" width="130" height="64" rx="14"/><rect x="155" y="8" width="130" height="64" rx="14"/><rect x="304" y="8" width="130" height="64" rx="14"/></g>
-          <g text-anchor="middle" font-size="18" font-weight="900"><text x="71" y="38">Snellius</text><text x="220" y="38">LUMI</text><text x="369" y="38">Frontier</text></g>
-          <g text-anchor="middle" font-size="12.5" font-weight="500"><text x="71" y="57">4 NVIDIA GPUs</text><text x="220" y="57">8 AMD GPUs</text><text x="369" y="57">8 AMD GPUs</text></g>
-          <g stroke="#2457ff" stroke-width="4" stroke-linecap="round"><path d="M71 78 L165 162"/><path d="M220 78 L220 162"/><path d="M369 78 L275 162"/></g>
-          <rect x="110" y="166" width="220" height="74" rx="14" fill="#2457ff"/>
-          <text x="220" y="198" text-anchor="middle" font-size="19" font-weight="900" style="fill:#fff">Server</text>
-          <text x="220" y="220" text-anchor="middle" font-size="13" font-weight="500" style="fill:#fff">15 CPU cores, no GPU</text>
-        </svg>
-      </div>
-      <div class="time">
-        <b>One round is almost all training</b>
-        <div class="bar"><i></i><u></u></div>
-        <div class="k"><span>Training: 336 seconds</span><span>Merging: 12 seconds</span></div>
-      </div>
-    </div>
+    <div class="bar" title="336 s local training, 12 s merge"><i></i><u></u></div>
+    <p class="cap">Time in one round: 336 s of local training (blue) and 12 s of merging on the server (orange).</p>
   </div>
-</section>
+</div></section>
 
-<section id="results">
-  <h2>Does it work? <mark>Yes.</mark></h2>
-  <p class="p">We trained a 0.6-billion-parameter model from scratch. The score is the loss on text the model has never seen. Lower is better.</p>
+<section class="band"><div class="c"><div class="narrow">
+  <h2>Results</h2>
 
   <div class="tw"><table>
-    <caption>Latest runs <small>2.8 billion tokens, LUMI nodes as sites</small></caption>
-    <thead><tr><th>Run</th><th>Loss</th><th>Compared with one job</th></tr></thead>
+    <caption>Published runs (about 4 B tokens, 20,000 steps)</caption>
+    <thead><tr><th>Run</th><th>Sites</th><th>Perplexity ↓</th><th>Wall-clock</th></tr></thead>
     <tbody>
-      <tr class="ref"><td>One normal job</td><td class="n">3.329</td><td class="ref2">The baseline</td></tr>
-      <tr><td>Two sites, default settings</td><td class="n">3.336</td><td class="ok">Same</td></tr>
-      <tr><td>Two sites, better merge settings</td><td class="n">3.209</td><td class="ok">Better</td></tr>
-      <tr><td>Two sites, higher learning rate</td><td class="n">3.194</td><td class="ok">Better</td></tr>
-      <tr><td>Two sites, Muon optimizer</td><td class="n">3.168</td><td class="ok">Better</td></tr>
-      <tr><td>Two sites, Muon and better merge settings</td><td class="n">3.000</td><td class="ok">Best</td></tr>
+      <tr><td>Centralised</td><td>Snellius</td><td class="n">28.2</td><td class="n">5 h 41 m</td></tr>
+      <tr><td>One site through the server, plain averaging</td><td>Snellius</td><td class="n">27.9</td><td class="n">10 h 21 m</td></tr>
+      <tr><td>Two sites</td><td>LUMI + Snellius</td><td class="n">32.6</td><td class="n">21 h 20 m</td></tr>
+      <tr><td>Three sites</td><td>Snellius + LUMI + Frontier</td><td class="n">33.4</td><td class="n">23.8 h</td></tr>
     </tbody>
   </table></div>
-  <p class="note">One run per setting. The two Muon runs stopped a little early, at 2.73 billion tokens, because our computing time ran out.</p>
+  <p class="cap">One site through the server matches centralised training, so the system itself costs no quality. The multi-site runs were behind; the same gap appears with one site under the same outer-step settings, which points to those settings and not to the distance between sites.</p>
 
-  <div class="tw" style="margin-top:44px"><table>
-    <caption>First runs, from the paper <small>about 4 billion tokens</small></caption>
-    <thead><tr><th>Run</th><th>Perplexity</th><th>Compared with one job</th></tr></thead>
+  <div class="tw" style="margin-top:30px"><table>
+    <caption>Follow-up recipe study (2.8 B tokens, LUMI nodes as sites)</caption>
+    <thead><tr><th>Run</th><th>Held-out loss ↓</th><th>Against the single job</th></tr></thead>
     <tbody>
-      <tr class="ref"><td>One normal job on Snellius</td><td class="n">28.2</td><td class="ref2">The baseline</td></tr>
-      <tr><td>One site, through our server</td><td class="n">27.9</td><td class="ok">Same</td></tr>
-      <tr><td>Two sites: LUMI + Snellius</td><td class="n">32.6</td><td class="bad">Worse</td></tr>
-      <tr><td>Three sites: Snellius + LUMI + Frontier</td><td class="n">33.4</td><td class="bad">Worse</td></tr>
+      <tr><td>Single job, one node, batch 128</td><td class="n">3.329</td><td>reference</td></tr>
+      <tr><td>Two sites, outer step 0.7 / 0.9</td><td class="n">3.336</td><td>+0.007 (same)</td></tr>
+      <tr><td>Two sites, outer momentum faded during cooldown</td><td class="n">3.300</td><td class="ok">−0.029</td></tr>
+      <tr><td>Two sites, outer step 1.0 / 0.6</td><td class="n">3.209</td><td class="ok">−0.120</td></tr>
+      <tr><td>Two sites, AdamW learning rate 1.8e-3</td><td class="n">3.194</td><td class="ok">−0.135</td></tr>
+      <tr><td>Two sites, Muon inner optimiser*</td><td class="n">3.168</td><td class="ok">−0.161</td></tr>
+      <tr class="b"><td>Two sites, Muon, outer step 1.0 / 0.6*</td><td class="n">3.000</td><td class="ok">−0.329</td></tr>
     </tbody>
   </table></div>
-  <p class="note"><b>The first multi-site runs were worse than a normal job.</b> The system was fine: one site through the server scored the same as a normal job. The merge settings were wrong. We fixed them in the latest runs. Those latest runs are on LUMI only, so the three-supercomputer run with the fixed settings still has to be done. <a href="https://github.com/Zare2001/ProjectWorldWide/blob/main/docs/RESULTS.md">All numbers</a></p>
-</section>
+  <p class="cap">One run per setting. *Stopped at 2.73 B tokens when the allocation ended. The tuned recipe has not yet been repeated across different HPC centres. <a href="https://github.com/Zare2001/ProjectWorldWide/blob/main/docs/RESULTS.md">All measurements</a></p>
 
-<section id="answers">
-  <h2>Quick answers</h2>
-  <div class="qa">
-    <div><h3>What if a supercomputer drops out?</h3><p><b>Nothing breaks.</b> The run goes on with the others. When it comes back, it downloads the current model and joins again.</p></div>
-    <div><h3>Does any data get used twice?</h3><p><b>No.</b> In a 24-hour run where sites dropped out four times, 1.2% of the data had to be handed out again. None was used twice.</p></div>
-    <div><h3>One site is much faster. Problem?</h3><p><b>Not any more.</b> The fast site does more work per step. Waiting time went from 75% to 8%.</p></div>
-    <div><h3>How much goes over the internet?</h3><p><b>About half a gigabyte</b> per site, every five minutes. A smaller format cuts that to 0.04 gigabytes with the same result.</p></div>
-    <div><h3>Does it work behind a firewall?</h3><p><b>Yes.</b> Sites only make outgoing web requests. Frontier only allows traffic through a proxy and it still works.</p></div>
-    <div><h3>Is it faster than one supercomputer?</h3><p><b>Not at this size.</b> For a small model, one site is quicker. The point is that you can use computing time you could not combine before.</p></div>
-  </div>
-</section>
-
-<section id="others">
-  <h2>Who else does this</h2>
-  <ul class="plain">
-    <li><b>Google</b> came up with the method of syncing rarely, called <a href="https://arxiv.org/abs/2311.08105">DiLoCo</a>. They use it inside their own data centres.</li>
-    <li><b>Prime Intellect</b> trained a 10-billion-parameter model, <a href="https://arxiv.org/abs/2412.01152">INTELLECT-1</a>, on rented cloud machines on three continents. Cloud machines start when you want. Supercomputers do not.</li>
-    <li><b>Photon</b> is a system that trained models from scratch across separate organisations. <a href="https://arxiv.org/abs/2411.02908">Paper</a></li>
-    <li><b>University of Torino</b> trained an existing model across two European supercomputers with <a href="https://doi.org/10.1016/j.procs.2024.07.003">xFFL</a>. <b>US national labs</b> did <a href="https://arxiv.org/abs/2609.39803">something similar</a> across theirs.</li>
-    <li><b>What is different here:</b> training from scratch, on supercomputers with queues, with different hardware at each site.</li>
+  <h3>Other findings</h3>
+  <ul>
+    <li><b>Data.</b> In the 23.8-hour three-site run, four leases expired and 1.2% of granted blocks were re-issued. No block was trained twice or lost.</li>
+    <li><b>Balancing.</b> Gradient accumulation on the fast site cut waiting at the end of a round from 75% to 8%.</li>
+    <li><b>Transport.</b> Short HTTP requests with a blob store work behind Frontier's proxy and are 8% faster per round than inline gRPC.</li>
+    <li><b>Compression.</b> Sparse uploads are 13 times smaller than 8-bit uploads (0.04 GiB against 0.54 GiB) at the same final loss.</li>
+    <li><b>Placement.</b> Queue-aware placement is projected to reach a token target 18 to 43% sooner. This is a simulation.</li>
   </ul>
-</section>
+</div></div></section>
 
-<section id="todo">
-  <h2>Not done yet</h2>
-  <ul class="plain">
-    <li><b>The fixed settings on three real supercomputers.</b> So far only on LUMI.</li>
-    <li><b>Bigger models.</b> 1.7 and 4 billion parameters are prepared.</li>
-    <li><b>Repeats.</b> Every setting ran once. Small differences could be luck.</li>
-    <li><b>Testing what the model can do.</b> We only measured loss, not real tasks.</li>
+<section><div class="c"><div class="narrow">
+  <h2>Related work</h2>
+  <ul>
+    <li><b>Low-communication training.</b> <a href="https://arxiv.org/abs/2311.08105">DiLoCo</a>, <a href="https://arxiv.org/abs/2501.18512">Streaming DiLoCo</a> and <a href="https://arxiv.org/abs/2503.09799">scaling laws for DiLoCo</a>.</li>
+    <li><b>Decentralised training over the internet.</b> <a href="https://arxiv.org/abs/2407.07852">OpenDiLoCo</a> and <a href="https://arxiv.org/abs/2412.01152">INTELLECT-1</a>, on cloud machines that start on demand.</li>
+    <li><b>Federated pre-training.</b> <a href="https://arxiv.org/abs/2411.02908">Photon</a> and <a href="https://arxiv.org/abs/2405.14446">WorldLM</a>.</li>
+    <li><b>Federated training on HPC.</b> <a href="https://doi.org/10.1016/j.procs.2024.07.003">xFFL</a> across two EuroHPC systems; federated <a href="https://arxiv.org/abs/2603.19544">fine-tuning</a> and <a href="https://arxiv.org/abs/2609.39803">continued pre-training</a> across US national laboratories.</li>
+    <li><b>Optimisers and compression.</b> <a href="https://arxiv.org/abs/2505.23725">MuLoCo</a> and <a href="https://arxiv.org/abs/2508.15706">SparseLoCo</a>, both implemented and tested here.</li>
   </ul>
-</section>
+</div></div></section>
 
-<section id="paper">
-  <div class="paper">
-    <h3>Cross-Facility LLM Pre-training on HPC</h3>
-    <p>Zarè Palanciyan, Thomas van Osch, Douwe van der Wal, Olivera Kotevska, Tim Kok. SURF and Oak Ridge National Laboratory. arXiv 2610.03457.</p>
-    <a class="btn" href="https://arxiv.org/abs/2610.03457">Open the paper</a>
-  </div>
+<section class="band"><div class="c"><div class="narrow">
+  <h2>BibTeX</h2>
 <pre>@article{palanciyan2026crossfacility,
   title   = {Cross-Facility LLM Pre-training on HPC: Elastic Aggregation,
              Lease-Based Data Allocation, and Queue-Aware Placement},
@@ -227,15 +188,11 @@ footer a{color:var(--grey)}
   journal = {arXiv preprint arXiv:2610.03457},
   year    = {2026}
 }</pre>
-</section>
+</div></div></section>
 
-<footer>
-  <span>ProjectWorldWide</span>
-  <a href="https://github.com/Zare2001/ProjectWorldWide">GitHub</a>
-  <a href="https://github.com/Zare2001/ProjectWorldWide/blob/main/docs/CONCEPTS.md">How it works, in detail</a>
-  <a href="https://github.com/Zare2001/ProjectWorldWide/blob/main/RUNBOOK.md">How to run it</a>
-</footer>
+<footer><div class="c">
+  ProjectWorldWide · code under Apache-2.0 · page layout follows the common academic project page format
+</div></footer>
 
-</div>
 </body>
 </html>
