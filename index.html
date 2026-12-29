@@ -4,378 +4,238 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ProjectWorldWide</title>
-<meta name="description" content="One language model, trained on three supercomputers at once. Snellius, LUMI and Frontier, 7,400 km apart, one round trip every five minutes.">
+<meta name="description" content="We trained one AI model on three supercomputers at the same time: Snellius, LUMI and Frontier.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@600;800;900&family=DM+Mono:wght@400;500&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;700;900&display=swap" rel="stylesheet">
 <style>
-:root{
-  --night:#08090b; --tar:#101216; --slab:#16191f; --rule:#2a2f38;
-  --amber:#ffb300; --amber-dim:#8a6200; --paper:#f1ede2; --fog:#8d939e;
-  --go:#3ddc84; --stop:#ff4d3d; --sky:#5ec8ff;
-  --display:"Big Shoulders Display","Arial Narrow",Impact,sans-serif;
-  --mono:"DM Mono",ui-monospace,Menlo,Consolas,monospace;
-  --body:"Instrument Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
-  color-scheme:dark;
-}
+:root{--bg:#ffffff;--ink:#0b0b0f;--grey:#5d6068;--soft:#f2f3f6;--line:#dfe1e7;--blue:#2457ff;--yellow:#ffe500;--green:#0a8f4d;--red:#d92b2b;color-scheme:light}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
-body{margin:0;background:var(--night);color:var(--paper);font:16px/1.55 var(--body);overflow-x:hidden}
-a{color:var(--amber);text-decoration:none;border-bottom:1px solid var(--amber-dim)}
-a:hover{color:var(--paper);border-color:var(--paper)}
-.w{max-width:1180px;margin:0 auto;padding-inline:max(20px,env(safe-area-inset-left))}
-.mono{font-family:var(--mono)}
-
-/* top strip */
-.strip{display:flex;justify-content:space-between;gap:16px;align-items:center;padding:14px 0;font:500 12.5px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--fog)}
-.strip b{color:var(--amber)}
-.strip nav{display:flex;gap:20px;flex-wrap:wrap}
-.strip nav a{border:0;color:var(--fog)} .strip nav a:hover{color:var(--amber)}
-
-/* hero */
-.hero{border-block:1px solid var(--rule);background:
-  radial-gradient(1200px 500px at 70% 30%,#1a2230 0,transparent 60%),var(--night)}
-.hero svg.map{display:block;width:100%;height:auto;opacity:.95}
-.head{padding-top:44px;padding-bottom:46px}
-h1{font:900 clamp(42px,10.4vw,150px)/.86 var(--display);letter-spacing:-.01em;text-transform:uppercase;margin:0}
-h1 em{font-style:normal;color:var(--amber)}
-h1 span{display:block}
-.tag{max-width:56ch;margin:22px 0 0;font-size:clamp(16px,1.6vw,19px);color:var(--paper);opacity:.86}
-.cta{display:flex;gap:10px;flex-wrap:wrap;margin-top:24px}
-.cta a{font:500 13px var(--mono);letter-spacing:.08em;text-transform:uppercase;padding:12px 16px;border:1px solid var(--amber);color:var(--night);background:var(--amber)}
-.cta a.ghost{background:transparent;color:var(--amber)}
-.cta a:hover{background:var(--paper);border-color:var(--paper);color:var(--night)}
-svg .grat{stroke:#1f252e;stroke-width:1}
-svg .lab{font:500 11px var(--mono);fill:#566070;letter-spacing:.08em}
-svg .arc{fill:none;stroke:var(--amber-dim);stroke-width:1.5;stroke-dasharray:3 7}
-svg .stn{fill:var(--night);stroke:var(--amber);stroke-width:2}
-svg .code{font:800 26px var(--display);fill:var(--paper);letter-spacing:.04em}
-svg .sub{font:500 11px var(--mono);fill:var(--fog);letter-spacing:.06em}
-svg .hub{fill:var(--amber)}
-svg .pkt{fill:var(--sky)}
-
-/* ticker */
-.ticker{overflow:hidden;border-bottom:1px solid var(--rule);background:var(--amber);color:var(--night)}
-.ticker div{display:inline-block;white-space:nowrap;padding:9px 0;font:800 20px var(--display);letter-spacing:.06em;text-transform:uppercase;animation:roll 38s linear infinite}
-.ticker span{margin:0 22px}
-.ticker i{font-style:normal;opacity:.45}
-@keyframes roll{to{transform:translateX(-50%)}}
-
-section{padding:86px 0 30px}
-.eyebrow{font:500 12.5px var(--mono);letter-spacing:.16em;text-transform:uppercase;color:var(--amber);display:flex;gap:12px;align-items:center}
-.eyebrow::after{content:"";flex:1;height:1px;background:var(--rule)}
-h2{font:800 clamp(38px,6.4vw,84px)/.92 var(--display);text-transform:uppercase;margin:18px 0 18px;max-width:16ch}
-h2 em{font-style:normal;color:var(--amber)}
-.say{max-width:62ch;color:var(--fog);font-size:17px;margin:0 0 34px}
-.say b{color:var(--paper);font-weight:500}
-
-/* tickets */
-.tix{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
-.tk{background:var(--paper);color:var(--night);display:grid;grid-template-rows:auto 1fr auto;position:relative}
-.tk::before,.tk::after{content:"";position:absolute;width:22px;height:22px;border-radius:50%;background:var(--night);left:-11px}
-.tk::before{bottom:86px}.tk::after{bottom:86px;left:auto;right:-11px}
-.tk .top{display:flex;justify-content:space-between;padding:14px 18px;font:500 11.5px var(--mono);letter-spacing:.12em;text-transform:uppercase;border-bottom:1px solid #cfc8b6}
-.tk .mid{padding:18px 18px 26px}
-.tk h3{font:900 40px/.95 var(--display);text-transform:uppercase;margin:0 0 10px}
-.tk p{margin:0;font-size:15px;color:#3a3d42}
-.tk .stub{border-top:2px dashed #b9b19c;padding:16px 18px 18px;height:97px}
-.tk .stub small{display:block;font:500 11px var(--mono);letter-spacing:.12em;text-transform:uppercase;color:#77705f}
-.tk .stub b{font:800 24px/1.1 var(--display);text-transform:uppercase;letter-spacing:.02em}
-
-/* itinerary */
-.legs{display:grid;grid-template-columns:repeat(6,1fr);border-top:2px solid var(--amber);counter-reset:l}
-.leg{counter-increment:l;padding:18px 16px 8px 0;position:relative}
-.leg::before{content:"";position:absolute;top:-8px;left:0;width:14px;height:14px;border-radius:50%;background:var(--night);border:2px solid var(--amber)}
-.leg small{font:500 11.5px var(--mono);letter-spacing:.12em;color:var(--amber)}
-.leg small::before{content:"LEG 0" counter(l) " · "}
-.leg h3{font:800 26px/1 var(--display);text-transform:uppercase;margin:8px 0 6px}
-.leg p{margin:0;font-size:14.5px;color:var(--fog)}
-.clock{margin-top:44px;display:grid;grid-template-columns:auto 1fr;gap:22px;align-items:center}
-.clock .big{font:900 clamp(60px,9vw,120px)/.8 var(--display);color:var(--amber)}
-.clock .bar{display:flex;height:16px;background:var(--slab)}
-.clock .bar i{width:96.5%;background:repeating-linear-gradient(90deg,var(--amber) 0 10px,transparent 10px 13px)}
-.clock .bar u{flex:1;background:var(--sky)}
-.clock .k{display:flex;justify-content:space-between;font:500 12px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--fog);margin-top:8px;gap:12px;flex-wrap:wrap}
-
-/* boards */
-.boardwrap{overflow-x:auto;background:var(--tar);border:1px solid var(--rule);padding:6px 0 10px}
-.board{border-collapse:collapse;width:100%;min-width:760px;font-family:var(--mono)}
-.board caption{caption-side:top;text-align:left;padding:14px 20px 12px;font:800 28px var(--display);letter-spacing:.06em;text-transform:uppercase;color:var(--paper)}
-.board caption small{font:500 12px var(--mono);color:var(--fog);letter-spacing:.1em;margin-left:14px}
-.board th{font:500 11px var(--mono);letter-spacing:.16em;text-transform:uppercase;color:var(--fog);text-align:left;padding:8px 20px;border-bottom:1px solid var(--rule)}
-.board td{padding:11px 20px;border-bottom:1px solid #1b1f26;color:var(--amber);font-size:15px;letter-spacing:.04em;text-transform:uppercase;white-space:nowrap}
-.board td.n{font-weight:500;color:var(--paper)}
-.board td.wrap{white-space:normal;min-width:260px}
-.st{display:inline-block;padding:2px 9px;font-size:12px;letter-spacing:.12em;border:1px solid currentColor}
-.st.go{color:var(--go)} .st.stop{color:var(--stop)} .st.ref{color:var(--fog)} .st.sky{color:var(--sky)}
-.fine{font:400 13px/1.6 var(--mono);color:var(--fog);margin:14px 0 0;max-width:92ch}
-
-/* descent plot */
-.descent{margin-top:54px}
-.descent h3{font:800 30px var(--display);text-transform:uppercase;margin:0 0 4px}
-.d-row{display:grid;grid-template-columns:minmax(160px,330px) 1fr 64px;gap:16px;align-items:center;padding:9px 0;font-size:14.5px;border-bottom:1px solid #15181d}
-.d-row .t{position:relative;height:18px}
-.d-row .t::before{content:"";position:absolute;inset:8px 0 auto 0;border-top:1px dotted #323843}
-.d-row .t::after{content:"";position:absolute;left:84.2%;top:-10px;bottom:-10px;border-left:1px solid var(--fog);opacity:.5}
-.d-row .t b{position:absolute;left:var(--x);top:2px;width:14px;height:14px;margin-left:-7px;background:var(--amber);transform:rotate(45deg)}
-.d-row.ref .t b{background:var(--fog)} .d-row.win .t b{background:var(--go)}
-.d-row .v{font-family:var(--mono);text-align:right;color:var(--paper)}
-.d-ax{display:grid;grid-template-columns:minmax(160px,330px) 1fr 64px;gap:16px;font:500 11.5px var(--mono);color:var(--fog);letter-spacing:.08em;margin-top:8px}
-.d-ax div:nth-child(2){display:flex;justify-content:space-between}
-
-/* log */
-.log{border-top:1px solid var(--rule)}
-.q{display:grid;grid-template-columns:64px minmax(200px,1fr) 1.3fr;gap:20px;padding:20px 0;border-bottom:1px solid var(--rule);align-items:baseline}
-.q i{font:800 34px/1 var(--display);font-style:normal;color:var(--amber-dim)}
-.q h3{font:800 25px/1.05 var(--display);text-transform:uppercase;margin:0;letter-spacing:.01em}
-.q p{margin:0;color:var(--fog)}
-.q p b{color:var(--paper);font-weight:500}
-
-/* carriers */
-.car{display:grid;grid-template-columns:repeat(2,1fr);gap:0 46px}
-.c{padding:20px 0;border-bottom:1px solid var(--rule)}
-.c small{font:500 11.5px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--sky)}
-.c p{margin:6px 0 0;color:var(--fog);font-size:15.5px}
-.c p b{color:var(--paper);font-weight:500}
-.notice{margin-top:40px;border:1px solid var(--stop);padding:22px 24px;display:grid;grid-template-columns:auto 1fr;gap:22px;align-items:start}
-.notice strong{font:900 44px/.9 var(--display);color:var(--stop);text-transform:uppercase}
-.notice ul{margin:0;padding-left:18px;color:var(--fog)} .notice li{margin:3px 0} .notice li b{color:var(--paper);font-weight:500}
-
-/* tag */
-.bag{display:grid;grid-template-columns:1fr 1.25fr;gap:0;background:var(--paper);color:var(--night);margin-top:8px}
-.bag .l{padding:28px;border-right:2px dashed #b9b19c}
-.bag .l small{font:500 11.5px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:#77705f}
-.bag .l h3{font:900 clamp(30px,4vw,50px)/.92 var(--display);text-transform:uppercase;margin:10px 0 14px}
-.bag .l p{margin:0 0 16px;font-size:15px;color:#3a3d42}
-.bag .l a{color:var(--night);border-color:var(--night);font:500 13px var(--mono);letter-spacing:.08em;text-transform:uppercase}
-.bag pre{margin:0;padding:28px;font:12.5px/1.6 var(--mono);overflow-x:auto;color:#2b2e33}
-footer{padding:60px 0 70px;font:500 12px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--fog);display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
-footer a{border:0;color:var(--fog)} footer a:hover{color:var(--amber)}
-
-@media (max-width:900px){
-  .tix,.car{grid-template-columns:1fr}
-  .legs{grid-template-columns:1fr 1fr;row-gap:10px}
-  .q{grid-template-columns:44px 1fr} .q p{grid-column:2}
-  .bag{grid-template-columns:1fr} .bag .l{border-right:0;border-bottom:2px dashed #b9b19c}
-  .head{padding-top:26px;padding-bottom:32px}
-  .clock,.notice{grid-template-columns:1fr}
-  .d-row,.d-ax{grid-template-columns:1fr 60px} .d-row .t{grid-column:1/-1;grid-row:2} .d-ax div:first-child{display:none} .d-ax div:nth-child(2){grid-column:1/-1}
-  .strip nav a:not(.k){display:none}
-  section{padding-top:64px}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 18px/1.5 "Archivo",system-ui,-apple-system,"Segoe UI",Arial,sans-serif}
+a{color:var(--blue)}
+.w{max-width:1080px;margin:0 auto;padding:0 22px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:18px 0;font-weight:700;font-size:16px}
+.top nav{display:flex;gap:20px;flex-wrap:wrap}
+.top nav a{color:var(--ink);text-decoration:none;font-weight:500}
+.top nav a:hover{color:var(--blue)}
+h1{font-weight:900;font-size:clamp(40px,8.2vw,104px);line-height:.98;letter-spacing:-.03em;margin:46px 0 26px;max-width:13ch}
+mark{background:var(--yellow);color:inherit;padding:0 .12em}
+.lead{font-size:clamp(19px,2.2vw,25px);max-width:36ch;margin:0 0 30px;font-weight:500}
+.btns{display:flex;gap:12px;flex-wrap:wrap}
+.btn{display:inline-block;background:var(--blue);color:#fff;font-weight:700;text-decoration:none;padding:14px 22px;border-radius:999px;font-size:17px}
+.btn.alt{background:var(--ink)}
+.btn:hover{opacity:.85}
+.nums{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:64px 0 0}
+.num{background:var(--soft);border-radius:18px;padding:26px}
+.num b{display:block;font-weight:900;font-size:clamp(44px,6vw,76px);line-height:1;letter-spacing:-.03em;color:var(--blue)}
+.num span{display:block;margin-top:10px;font-weight:500}
+section{padding:96px 0 0}
+h2{font-weight:900;font-size:clamp(32px,5.2vw,60px);line-height:1.02;letter-spacing:-.025em;margin:0 0 20px;max-width:18ch}
+.p{max-width:60ch;margin:0 0 16px;color:var(--ink)}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:start;margin-top:30px}
+.probs{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:30px}
+.prob{border:2px solid var(--ink);border-radius:18px;padding:24px}
+.prob h3{font-weight:900;font-size:24px;line-height:1.1;margin:0 0 10px}
+.prob p{margin:0 0 14px;color:var(--grey);font-size:17px}
+.prob .fix{font-weight:700;color:var(--blue)}
+ol.steps{margin:0;padding:0;list-style:none;counter-reset:s}
+ol.steps li{counter-increment:s;display:grid;grid-template-columns:52px 1fr;gap:6px 14px;padding:16px 0;border-bottom:1px solid var(--line)}
+ol.steps li::before{content:counter(s);font-weight:900;font-size:34px;line-height:1;color:var(--blue)}
+ol.steps b{font-weight:700}
+ol.steps span{grid-column:2;color:var(--grey);font-size:17px}
+.dia{background:var(--soft);border-radius:18px;padding:18px}
+.dia svg{display:block;width:100%;height:auto}
+.dia text{font-family:"Archivo",Arial,sans-serif;fill:var(--ink)}
+.time{margin-top:18px;background:var(--soft);border-radius:18px;padding:22px}
+.time .bar{display:flex;height:22px;border-radius:999px;overflow:hidden;margin:12px 0 10px}
+.time .bar i{width:96.5%;background:var(--blue)} .time .bar u{flex:1;background:var(--yellow)}
+.time .k{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:15px;font-weight:500}
+.tw{overflow-x:auto;margin-top:26px}
+table{border-collapse:collapse;width:100%;min-width:560px}
+caption{text-align:left;font-weight:900;font-size:22px;padding-bottom:10px}
+caption small{font-weight:500;font-size:15px;color:var(--grey);margin-left:8px}
+th{text-align:left;font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--grey);padding:10px 14px;border-bottom:2px solid var(--ink)}
+td{padding:14px;border-bottom:1px solid var(--line);font-size:17px}
+td.n{font-weight:900;font-size:21px;white-space:nowrap}
+tr.ref td{background:var(--soft)}
+.ok{color:var(--green);font-weight:700}.bad{color:var(--red);font-weight:700}.ref2{color:var(--grey);font-weight:700}
+.note{font-size:16px;color:var(--grey);max-width:74ch;margin:14px 0 0}
+.note b{color:var(--ink)}
+.qa{margin-top:26px;border-top:2px solid var(--ink)}
+.qa div{display:grid;grid-template-columns:1fr 1.4fr;gap:24px;padding:18px 0;border-bottom:1px solid var(--line)}
+.qa h3{margin:0;font-weight:900;font-size:22px;line-height:1.15}
+.qa p{margin:0;color:var(--grey)}
+.qa p b{color:var(--ink)}
+ul.plain{margin:22px 0 0;padding:0;list-style:none;max-width:76ch}
+ul.plain li{padding:14px 0;border-bottom:1px solid var(--line)}
+ul.plain b{font-weight:700}
+.paper{margin-top:30px;background:var(--blue);color:#fff;border-radius:22px;padding:34px}
+.paper h3{font-weight:900;font-size:clamp(24px,3.4vw,38px);line-height:1.08;margin:0 0 12px;max-width:22ch}
+.paper p{margin:0 0 20px;max-width:62ch}
+.paper .btn{background:var(--yellow);color:var(--ink)}
+pre{background:var(--soft);border-radius:18px;padding:20px;overflow-x:auto;font:14px/1.55 ui-monospace,Menlo,Consolas,monospace;margin:18px 0 0}
+footer{padding:60px 0 70px;color:var(--grey);font-size:16px;display:flex;gap:18px;flex-wrap:wrap}
+footer a{color:var(--grey)}
+@media (max-width:820px){
+  .nums,.probs,.cols{grid-template-columns:1fr}
+  .qa div{grid-template-columns:1fr;gap:6px}
+  .top nav a:not(.k){display:none}
+  section{padding-top:70px}
+  h1{margin-top:26px}
 }
-@media (prefers-reduced-motion:reduce){.ticker div{animation:none}}
 </style>
 </head>
 <body>
+<div class="w">
 
-<div class="w strip">
-  <span><b>PWW</b> · ProjectWorldWide · <span id="utc">UTC</span></span>
-  <nav><a href="#why">Why</a><a href="#round">Round trip</a><a href="#board">Results</a><a href="#log">Findings</a><a class="k" href="https://arxiv.org/abs/2610.03457">Paper</a><a class="k" href="https://github.com/Zare2001/ProjectWorldWide">Code</a></nav>
+<div class="top">
+  <span>ProjectWorldWide</span>
+  <nav><a href="#how">How</a><a href="#results">Results</a><a href="#answers">Answers</a><a class="k" href="https://arxiv.org/abs/2610.03457">Paper</a><a class="k" href="https://github.com/Zare2001/ProjectWorldWide">GitHub</a></nav>
 </div>
 
-<header class="w head">
-    <h1><span>One model.</span><span>Three <em>supercomputers.</em></span></h1>
-    <p class="tag">We pre-train a single language model across Snellius, LUMI and Frontier at the same time. No shared filesystem, two GPU vendors, three batch queues. The sites train on their own and meet at a small server every five minutes.</p>
-    <div class="cta"><a href="https://arxiv.org/abs/2610.03457">Read the paper</a><a class="ghost" href="https://github.com/Zare2001/ProjectWorldWide">Get the code</a><a class="ghost" href="#board">See the numbers</a></div>
-</header>
-
-<div class="hero">
-  <svg class="map" viewBox="0 0 1000 470" role="img" aria-label="Route map: Frontier in Oak Ridge, Snellius in Amsterdam and LUMI in Kajaani all connect to one central server in Amsterdam">
-    <g class="grat">
-      <path d="M31 0V470M100 0V470M169 0V470M238 0V470M307 0V470M376 0V470M445 0V470M514 0V470M583 0V470M652 0V470M721 0V470M790 0V470M859 0V470M928 0V470M997 0V470"/>
-      <path d="M0 17H1000M0 101H1000M0 185H1000M0 269H1000M0 353H1000M0 437H1000"/>
-    </g>
-    <g class="lab"><text x="8" y="13">70°N</text><text x="8" y="97">60°N</text><text x="8" y="181">50°N</text><text x="8" y="265">40°N</text><text x="8" y="349">30°N</text>
-      <text x="104" y="462">90°W</text><text x="311" y="462">60°W</text><text x="518" y="462">30°W</text><text x="725" y="462">0°</text><text x="932" y="462">30°E</text></g>
-    <path id="rF" class="arc" d="M108 303 Q 400 70 690 196"/>
-    <path id="rL" class="arc" d="M881 65 Q 830 170 690 196"/>
-    <path id="rS" class="arc" d="M723 165 Q 728 190 690 196"/>
-    <text class="lab" x="330" y="150" transform="rotate(-17 330 150)">7,400 KM</text>
-    <rect class="hub" x="682" y="188" width="16" height="16" transform="rotate(45 690 196)"/>
-    <text class="sub" x="596" y="226">CENTRAL VM · NO GPU</text>
-    <circle class="stn" cx="108" cy="303" r="7"/><text class="code" x="124" y="300">FRONTIER</text><text class="sub" x="124" y="316">OAK RIDGE · 8 × MI250X · PROXY ONLY</text>
-    <circle class="stn" cx="723" cy="165" r="7"/><text class="code" x="712" y="142" text-anchor="end">SNELLIUS</text><text class="sub" x="712" y="118" text-anchor="end">AMSTERDAM · 4 × H100</text>
-    <circle class="stn" cx="881" cy="65" r="7"/><text class="code" x="866" y="52" text-anchor="end">LUMI</text><text class="sub" x="866" y="28" text-anchor="end">KAJAANI · 8 × MI250X</text>
-    <circle class="pkt" r="5"><animateMotion dur="7s" repeatCount="indefinite" keyPoints="0;0;1;1;0;0" keyTimes="0;0.5;0.68;0.76;0.94;1" calcMode="linear"><mpath href="#rF"/></animateMotion></circle>
-    <circle class="pkt" r="5"><animateMotion dur="7s" repeatCount="indefinite" keyPoints="0;0;1;1;0;0" keyTimes="0;0.5;0.62;0.76;0.88;1" calcMode="linear"><mpath href="#rL"/></animateMotion></circle>
-    <circle class="pkt" r="5"><animateMotion dur="7s" repeatCount="indefinite" keyPoints="0;0;1;1;0;0" keyTimes="0;0.5;0.56;0.76;0.82;1" calcMode="linear"><mpath href="#rS"/></animateMotion></circle>
-  </svg>
+<h1>We trained one AI model on <mark>3 supercomputers</mark> at once.</h1>
+<p class="lead">Snellius in Amsterdam. LUMI in Finland. Frontier in the US. They share nothing. It works anyway.</p>
+<div class="btns">
+  <a class="btn" href="https://arxiv.org/abs/2610.03457">Read the paper</a>
+  <a class="btn alt" href="https://github.com/Zare2001/ProjectWorldWide">Code on GitHub</a>
 </div>
 
-<div class="ticker" aria-hidden="true"><div>
-  <span>575 M parameters</span><i>✦</i><span>3 sites</span><i>✦</i><span>2 continents</span><i>✦</i><span>7,400 km</span><i>✦</i><span>one sync every 200 steps</span><i>✦</i><span>0.54 GiB per upload</span><i>✦</i><span>0 data blocks lost</span><i>✦</i><span>no GPU in the middle</span><i>✦</i>
-  <span>575 M parameters</span><i>✦</i><span>3 sites</span><i>✦</i><span>2 continents</span><i>✦</i><span>7,400 km</span><i>✦</i><span>one sync every 200 steps</span><i>✦</i><span>0.54 GiB per upload</span><i>✦</i><span>0 data blocks lost</span><i>✦</i><span>no GPU in the middle</span><i>✦</i>
-</div></div>
+<div class="nums">
+  <div class="num"><b>7,400 km</b><span>between the two sites that are furthest apart</span></div>
+  <div class="num"><b>5 min</b><span>of training between two syncs. Not every step.</span></div>
+  <div class="num"><b>0</b><span>pieces of training data used twice or lost</span></div>
+</div>
 
-<section id="why"><div class="w">
-  <div class="eyebrow">01 · Why this is hard</div>
-  <h2>Three reasons it <em>shouldn't</em> work.</h2>
-  <p class="say">Research compute is scattered: a bit at one centre, a bit at another. Normal training cannot add those bits together. <b>Each problem below needed its own fix.</b></p>
-  <div class="tix">
-    <div class="tk"><div class="top"><span>Problem 01</span><span>Distance</span></div>
-      <div class="mid"><h3>Too far to talk every step</h3><p>Normal multi-GPU training swaps gradients at every step. Across an ocean, one swap takes longer than the step itself.</p></div>
-      <div class="stub"><small>Fix</small><b>DiLoCo: sync every 200 steps</b></div></div>
-    <div class="tk"><div class="top"><span>Problem 02</span><span>Data</span></div>
-      <div class="mid"><h3>Everyone reads the same pages</h3><p>Each site only splits data among its own GPUs. Run the same script twice and you train on the same text twice.</p></div>
-      <div class="stub"><small>Fix</small><b>Data leasing: every block goes out once</b></div></div>
-    <div class="tk"><div class="top"><span>Problem 03</span><span>Queues</span></div>
-      <div class="mid"><h3>Nobody shows up on time</h3><p>HPC jobs wait for hours, then get stopped at their time limit. The sites are almost never all there together.</p></div>
-      <div class="stub"><small>Fix</small><b>Elastic rounds: merge whoever made it</b></div></div>
+<section id="why">
+  <h2>Why this is hard</h2>
+  <p class="p">You usually train a model in one place. We had computing time in three places and wanted to use all of it for one model. Three things get in the way.</p>
+  <div class="probs">
+    <div class="prob"><h3>They are too far apart</h3><p>Normal training makes all GPUs compare notes after every step. Across an ocean that takes longer than the step.</p><div class="fix">So they only sync every 200 steps.</div></div>
+    <div class="prob"><h3>They would read the same data</h3><p>Run the same training script in two places and both train on the same text.</p><div class="fix">So a server hands each site its own part of the data.</div></div>
+    <div class="prob"><h3>They are never online together</h3><p>Supercomputers have queues. A job can wait for hours, then gets cut off at its time limit.</p><div class="fix">So the run continues with whoever is there.</div></div>
   </div>
-</div></section>
+</section>
 
-<section id="round"><div class="w">
-  <div class="eyebrow">02 · How it works</div>
-  <h2>One round trip, <em>six legs.</em></h2>
-  <p class="say">The sites never talk to each other. Each one only calls out to a small central server, which has no GPU. <b>That works even from behind a proxy.</b></p>
-  <div class="legs">
-    <div class="leg"><small>Site</small><h3>Lease data</h3><p>Ask for blocks of the corpus nobody else holds.</p></div>
-    <div class="leg"><small>Site</small><h3>Load the model</h3><p>Always the current global one. Late joiners never start stale.</p></div>
-    <div class="leg"><small>Site</small><h3>Train alone</h3><p>200 ordinary optimiser steps on the site's own GPUs.</p></div>
-    <div class="leg"><small>Site</small><h3>Save, then commit</h3><p>In that order, so a crash loses the same work on both sides.</p></div>
-    <div class="leg"><small>Site → server</small><h3>Send the change</h3><p>Only the difference, squeezed to 8 bits per weight.</p></div>
-    <div class="leg"><small>Server</small><h3>Merge</h3><p>Average the changes, take one outer step, publish.</p></div>
-  </div>
-  <div class="clock">
-    <div class="big">5:48</div>
+<section id="how">
+  <h2>How it works</h2>
+  <p class="p">There is one small server in the middle. It has no GPU. The supercomputers never talk to each other, only to that server.</p>
+  <div class="cols">
+    <ol class="steps">
+      <li><b>Get data</b><span>Each site asks the server for a part of the text that nobody else has.</span></li>
+      <li><b>Get the model</b><span>Each site downloads the current shared model.</span></li>
+      <li><b>Train alone</b><span>200 steps on its own GPUs. About five and a half minutes.</span></li>
+      <li><b>Send what changed</b><span>Not the whole model. Only the difference, compressed. About half a gigabyte.</span></li>
+      <li><b>The server merges</b><span>It averages the changes from all sites and updates the shared model. Then it starts again.</span></li>
+    </ol>
     <div>
-      <div class="bar" title="336 seconds of local training, 12 seconds of merging"><i></i><u></u></div>
-      <div class="k"><span>Training on site · 336 s</span><span>Merging on the server · 12 s</span></div>
+      <div class="dia">
+        <svg viewBox="0 0 440 250" role="img" aria-label="Snellius, LUMI and Frontier each connect to one server in the middle">
+          <g fill="#fff" stroke="#0b0b0f" stroke-width="2.5"><rect x="6" y="8" width="130" height="64" rx="14"/><rect x="155" y="8" width="130" height="64" rx="14"/><rect x="304" y="8" width="130" height="64" rx="14"/></g>
+          <g text-anchor="middle" font-size="18" font-weight="900"><text x="71" y="38">Snellius</text><text x="220" y="38">LUMI</text><text x="369" y="38">Frontier</text></g>
+          <g text-anchor="middle" font-size="12.5" font-weight="500"><text x="71" y="57">4 NVIDIA GPUs</text><text x="220" y="57">8 AMD GPUs</text><text x="369" y="57">8 AMD GPUs</text></g>
+          <g stroke="#2457ff" stroke-width="4" stroke-linecap="round"><path d="M71 78 L165 162"/><path d="M220 78 L220 162"/><path d="M369 78 L275 162"/></g>
+          <rect x="110" y="166" width="220" height="74" rx="14" fill="#2457ff"/>
+          <text x="220" y="198" text-anchor="middle" font-size="19" font-weight="900" style="fill:#fff">Server</text>
+          <text x="220" y="220" text-anchor="middle" font-size="13" font-weight="500" style="fill:#fff">15 CPU cores, no GPU</text>
+        </svg>
+      </div>
+      <div class="time">
+        <b>One round is almost all training</b>
+        <div class="bar"><i></i><u></u></div>
+        <div class="k"><span>Training: 336 seconds</span><span>Merging: 12 seconds</span></div>
+      </div>
     </div>
   </div>
-</div></section>
+</section>
 
-<section id="board"><div class="w">
-  <div class="eyebrow">03 · Results</div>
-  <h2>Two sites land where <em>one job</em> lands.</h2>
-  <p class="say">Qwen3 0.6B, trained from scratch on C4. The number is held-out loss: <b>lower is better.</b> One run per setting.</p>
+<section id="results">
+  <h2>Does it work? <mark>Yes.</mark></h2>
+  <p class="p">We trained a 0.6-billion-parameter model from scratch. The score is the loss on text the model has never seen. Lower is better.</p>
 
-  <div class="boardwrap"><table class="board">
-    <caption>Follow-up study <small>2.8 B tokens · LUMI nodes as sites</small></caption>
-    <thead><tr><th>Run</th><th>Setup</th><th>What changed</th><th>Loss</th><th>Status</th></tr></thead>
+  <div class="tw"><table>
+    <caption>Latest runs <small>2.8 billion tokens, LUMI nodes as sites</small></caption>
+    <thead><tr><th>Run</th><th>Loss</th><th>Compared with one job</th></tr></thead>
     <tbody>
-      <tr><td>PW 100</td><td>One job · batch 128</td><td class="wrap">Nothing. The reference.</td><td class="n flap">3.329</td><td><span class="st ref">Reference</span></td></tr>
-      <tr><td>PW 201</td><td>Two sites</td><td class="wrap">Default outer step 0.7 / 0.9</td><td class="n flap">3.336</td><td><span class="st go">Matches</span></td></tr>
-      <tr><td>PW 202</td><td>Two sites</td><td class="wrap">Outer momentum faded out at the end</td><td class="n flap">3.300</td><td><span class="st go">Ahead</span></td></tr>
-      <tr><td>PW 203</td><td>Two sites</td><td class="wrap">Outer step 1.0 / 0.6</td><td class="n flap">3.209</td><td><span class="st go">Ahead</span></td></tr>
-      <tr><td>PW 204</td><td>Two sites</td><td class="wrap">Higher learning rate</td><td class="n flap">3.194</td><td><span class="st go">Ahead</span></td></tr>
-      <tr><td>PW 301</td><td>Two sites</td><td class="wrap">Muon optimiser</td><td class="n flap">3.168</td><td><span class="st sky">Cut short at 2.73 B</span></td></tr>
-      <tr><td>PW 302</td><td>Two sites</td><td class="wrap">Muon + outer step 1.0 / 0.6</td><td class="n flap">3.000</td><td><span class="st sky">Best · cut short at 2.73 B</span></td></tr>
+      <tr class="ref"><td>One normal job</td><td class="n">3.329</td><td class="ref2">The baseline</td></tr>
+      <tr><td>Two sites, default settings</td><td class="n">3.336</td><td class="ok">Same</td></tr>
+      <tr><td>Two sites, better merge settings</td><td class="n">3.209</td><td class="ok">Better</td></tr>
+      <tr><td>Two sites, higher learning rate</td><td class="n">3.194</td><td class="ok">Better</td></tr>
+      <tr><td>Two sites, Muon optimizer</td><td class="n">3.168</td><td class="ok">Better</td></tr>
+      <tr><td>Two sites, Muon and better merge settings</td><td class="n">3.000</td><td class="ok">Best</td></tr>
     </tbody>
   </table></div>
+  <p class="note">One run per setting. The two Muon runs stopped a little early, at 2.73 billion tokens, because our computing time ran out.</p>
 
-  <div class="descent">
-    <h3>Same runs, as a descent</h3>
-    <p class="fine">Further left is better. The vertical line is the single-job reference.</p>
-    <div class="d-row ref"><div>One job, batch 128</div><div class="t"><b style="--x:84.2%"></b></div><div class="v">3.329</div></div>
-    <div class="d-row"><div>Two sites, default outer step</div><div class="t"><b style="--x:85.8%"></b></div><div class="v">3.336</div></div>
-    <div class="d-row"><div>Two sites, momentum faded out</div><div class="t"><b style="--x:77.8%"></b></div><div class="v">3.300</div></div>
-    <div class="d-row"><div>Two sites, outer step 1.0 / 0.6</div><div class="t"><b style="--x:57.6%"></b></div><div class="v">3.209</div></div>
-    <div class="d-row"><div>Two sites, higher learning rate</div><div class="t"><b style="--x:54.2%"></b></div><div class="v">3.194</div></div>
-    <div class="d-row"><div>Two sites, Muon</div><div class="t"><b style="--x:48.4%"></b></div><div class="v">3.168</div></div>
-    <div class="d-row win"><div>Two sites, Muon + 1.0 / 0.6</div><div class="t"><b style="--x:11.1%"></b></div><div class="v">3.000</div></div>
-    <div class="d-ax"><div></div><div><span>2.95</span><span>3.10</span><span>3.25</span><span>3.40</span></div><div></div></div>
-  </div>
-
-  <div class="boardwrap" style="margin-top:54px"><table class="board">
-    <caption>Published runs <small>about 4 B tokens · from the paper</small></caption>
-    <thead><tr><th>Run</th><th>Sites</th><th>Perplexity</th><th>Time</th><th>Status</th></tr></thead>
+  <div class="tw" style="margin-top:44px"><table>
+    <caption>First runs, from the paper <small>about 4 billion tokens</small></caption>
+    <thead><tr><th>Run</th><th>Perplexity</th><th>Compared with one job</th></tr></thead>
     <tbody>
-      <tr><td>Centralised</td><td>Snellius</td><td class="n flap">28.2</td><td>5 h 41 m</td><td><span class="st ref">Reference</span></td></tr>
-      <tr><td>One site via the server</td><td>Snellius</td><td class="n flap">27.9</td><td>10 h 21 m</td><td><span class="st go">Matches</span></td></tr>
-      <tr><td>Two sites</td><td>LUMI + Snellius</td><td class="n flap">32.6</td><td>21 h 20 m</td><td><span class="st stop">Behind</span></td></tr>
-      <tr><td>Three sites</td><td>Snellius + LUMI + Frontier</td><td class="n flap">33.4</td><td>23.8 h</td><td><span class="st stop">Behind</span></td></tr>
+      <tr class="ref"><td>One normal job on Snellius</td><td class="n">28.2</td><td class="ref2">The baseline</td></tr>
+      <tr><td>One site, through our server</td><td class="n">27.9</td><td class="ok">Same</td></tr>
+      <tr><td>Two sites: LUMI + Snellius</td><td class="n">32.6</td><td class="bad">Worse</td></tr>
+      <tr><td>Three sites: Snellius + LUMI + Frontier</td><td class="n">33.4</td><td class="bad">Worse</td></tr>
     </tbody>
   </table></div>
-  <p class="fine">Straight talk: in the paper, the three-site run worked but finished behind centralised training. The plumbing was not the problem (one site through the server matches, 27.9 against 28.2). The outer-step settings were. The follow-up study above fixes that on LUMI nodes; it has not yet been repeated across different centres. <a href="https://github.com/Zare2001/ProjectWorldWide/blob/main/docs/RESULTS.md">Every measurement</a></p>
-</div></section>
+  <p class="note"><b>The first multi-site runs were worse than a normal job.</b> The system was fine: one site through the server scored the same as a normal job. The merge settings were wrong. We fixed them in the latest runs. Those latest runs are on LUMI only, so the three-supercomputer run with the fixed settings still has to be done. <a href="https://github.com/Zare2001/ProjectWorldWide/blob/main/docs/RESULTS.md">All numbers</a></p>
+</section>
 
-<section id="log"><div class="w">
-  <div class="eyebrow">04 · Findings</div>
-  <h2>Things we <em>poked at.</em></h2>
-  <div class="log">
-    <div class="q"><i>01</i><h3>Can sites come and go mid-run?</h3><p><b>Yes.</b> The server merges whoever finished and throws out anything computed against an old model.</p></div>
-    <div class="q"><i>02</i><h3>Can they share one corpus cleanly?</h3><p><b>Yes.</b> In a 23.8-hour run with four site departures, 1.2% of blocks were handed out again and none was trained twice.</p></div>
-    <div class="q"><i>03</i><h3>Fast site, slow site?</h3><p>Fast sites stack up gradients. <b>Waiting at the end of a round dropped from 75% to 8%.</b></p></div>
-    <div class="q"><i>04</i><h3>Through a proxy?</h3><p>Short HTTP requests plus a file store. <b>8% faster per round</b> than holding one long connection open.</p></div>
-    <div class="q"><i>05</i><h3>Are the textbook settings right?</h3><p><b>No.</b> The default outer momentum overshoots on this model. Less of it, or fading it out at the end, is better.</p></div>
-    <div class="q"><i>06</i><h3>Does Muon help?</h3><p><b>Every time we tried it,</b> at about 3% lower throughput.</p></div>
-    <div class="q"><i>07</i><h3>Can uploads shrink?</h3><p>A sparse format sends <b>0.04 GiB instead of 0.54 GiB</b> and ends at the same loss.</p></div>
-    <div class="q"><i>08</i><h3>Does precision matter?</h3><p>Weights kept in float32: <b>about 0.18 lower loss</b> at the same speed.</p></div>
-    <div class="q"><i>09</i><h3>Which queue to join?</h3><p>A planner that reads queue estimates is projected to finish <b>18 to 43% sooner.</b> Simulated so far, not flown.</p></div>
+<section id="answers">
+  <h2>Quick answers</h2>
+  <div class="qa">
+    <div><h3>What if a supercomputer drops out?</h3><p><b>Nothing breaks.</b> The run goes on with the others. When it comes back, it downloads the current model and joins again.</p></div>
+    <div><h3>Does any data get used twice?</h3><p><b>No.</b> In a 24-hour run where sites dropped out four times, 1.2% of the data had to be handed out again. None was used twice.</p></div>
+    <div><h3>One site is much faster. Problem?</h3><p><b>Not any more.</b> The fast site does more work per step. Waiting time went from 75% to 8%.</p></div>
+    <div><h3>How much goes over the internet?</h3><p><b>About half a gigabyte</b> per site, every five minutes. A smaller format cuts that to 0.04 gigabytes with the same result.</p></div>
+    <div><h3>Does it work behind a firewall?</h3><p><b>Yes.</b> Sites only make outgoing web requests. Frontier only allows traffic through a proxy and it still works.</p></div>
+    <div><h3>Is it faster than one supercomputer?</h3><p><b>Not at this size.</b> For a small model, one site is quicker. The point is that you can use computing time you could not combine before.</p></div>
   </div>
-</div></section>
+</section>
 
-<section id="others"><div class="w">
-  <div class="eyebrow">05 · Related work</div>
-  <h2>Who else is <em>up here.</em></h2>
-  <p class="say">Others federate finished models on supercomputers, or train from scratch on cloud machines that start on demand. <b>We do the from-scratch part on batch-queued supercomputers.</b></p>
-  <div class="car">
-    <div class="c"><small>Low-communication training</small><p><b><a href="https://arxiv.org/abs/2311.08105">DiLoCo</a>, <a href="https://arxiv.org/abs/2501.18512">Streaming DiLoCo</a>, <a href="https://arxiv.org/abs/2503.09799">scaling laws</a></b> (Google). Sync hundreds of times less often. Inside one organisation's machines.</p></div>
-    <div class="c"><small>Over the open internet</small><p><b><a href="https://arxiv.org/abs/2407.07852">OpenDiLoCo</a>, <a href="https://arxiv.org/abs/2412.01152">INTELLECT-1</a></b> (Prime Intellect). A 10 B model from 30 compute providers on three continents. Cloud machines, no queues.</p></div>
-    <div class="c"><small>Federated pre-training</small><p><b><a href="https://arxiv.org/abs/2411.02908">Photon</a></b> trains up to 7 B parameters across silos. <b><a href="https://arxiv.org/abs/2405.14446">WorldLM</a></b> studies federations of federations.</p></div>
-    <div class="c"><small>Federated on HPC</small><p><b><a href="https://doi.org/10.1016/j.procs.2024.07.003">xFFL</a></b> ran LLaMA-2 7B across two EuroHPC systems. US labs report <b><a href="https://arxiv.org/abs/2603.19544">fine-tuning</a></b> and <b><a href="https://arxiv.org/abs/2609.39803">continued pre-training</a></b> across DOE machines.</p></div>
-    <div class="c"><small>Optimisers</small><p><b><a href="https://arxiv.org/abs/2505.23725">MuLoCo</a></b> puts Muon inside DiLoCo. We built it in and tested it.</p></div>
-    <div class="c"><small>Compression</small><p><b><a href="https://arxiv.org/abs/2508.15706">SparseLoCo</a></b> sends sparse, 2-bit updates. We built that in too, and made it work with outer momentum.</p></div>
-  </div>
-  <div class="notice">
-    <strong>Not yet flown</strong>
-    <ul>
-      <li><b>The tuned recipe across real centres,</b> with a plain centralised control run next to it.</li>
-      <li><b>Bigger models.</b> Configs for 1.7 B and 4 B are ready.</li>
-      <li><b>Sites joining and leaving while using Muon.</b></li>
-      <li><b>The queue planner, live.</b></li>
-      <li><b>Second seeds.</b> Differences under 0.02 in loss are not established.</li>
-    </ul>
-  </div>
-</div></section>
+<section id="others">
+  <h2>Who else does this</h2>
+  <ul class="plain">
+    <li><b>Google</b> came up with the method of syncing rarely, called <a href="https://arxiv.org/abs/2311.08105">DiLoCo</a>. They use it inside their own data centres.</li>
+    <li><b>Prime Intellect</b> trained a 10-billion-parameter model, <a href="https://arxiv.org/abs/2412.01152">INTELLECT-1</a>, on rented cloud machines on three continents. Cloud machines start when you want. Supercomputers do not.</li>
+    <li><b>Photon</b> is a system that trained models from scratch across separate organisations. <a href="https://arxiv.org/abs/2411.02908">Paper</a></li>
+    <li><b>University of Torino</b> trained an existing model across two European supercomputers with <a href="https://doi.org/10.1016/j.procs.2024.07.003">xFFL</a>. <b>US national labs</b> did <a href="https://arxiv.org/abs/2609.39803">something similar</a> across theirs.</li>
+    <li><b>What is different here:</b> training from scratch, on supercomputers with queues, with different hardware at each site.</li>
+  </ul>
+</section>
 
-<section id="cite"><div class="w">
-  <div class="eyebrow">06 · Paper</div>
-  <div class="bag">
-    <div class="l">
-      <small>arXiv 2610.03457 · SURF × Oak Ridge National Laboratory</small>
-      <h3>Cross-Facility LLM Pre-training on HPC</h3>
-      <p>Elastic Aggregation, Lease-Based Data Allocation, and Queue-Aware Placement. Zarè Palanciyan, Thomas van Osch, Douwe van der Wal, Olivera Kotevska, Tim Kok.</p>
-      <a href="https://arxiv.org/abs/2610.03457">Open on arXiv</a>
-    </div>
+<section id="todo">
+  <h2>Not done yet</h2>
+  <ul class="plain">
+    <li><b>The fixed settings on three real supercomputers.</b> So far only on LUMI.</li>
+    <li><b>Bigger models.</b> 1.7 and 4 billion parameters are prepared.</li>
+    <li><b>Repeats.</b> Every setting ran once. Small differences could be luck.</li>
+    <li><b>Testing what the model can do.</b> We only measured loss, not real tasks.</li>
+  </ul>
+</section>
+
+<section id="paper">
+  <div class="paper">
+    <h3>Cross-Facility LLM Pre-training on HPC</h3>
+    <p>Zarè Palanciyan, Thomas van Osch, Douwe van der Wal, Olivera Kotevska, Tim Kok. SURF and Oak Ridge National Laboratory. arXiv 2610.03457.</p>
+    <a class="btn" href="https://arxiv.org/abs/2610.03457">Open the paper</a>
+  </div>
 <pre>@article{palanciyan2026crossfacility,
-  title   = {Cross-Facility LLM Pre-training on HPC:
-             Elastic Aggregation, Lease-Based Data
-             Allocation, and Queue-Aware Placement},
-  author  = {Palanciyan, Zar{\`e} and van Osch, Thomas
-             and van der Wal, Douwe and Kotevska,
-             Olivera and Kok, Tim},
+  title   = {Cross-Facility LLM Pre-training on HPC: Elastic Aggregation,
+             Lease-Based Data Allocation, and Queue-Aware Placement},
+  author  = {Palanciyan, Zar{\`e} and van Osch, Thomas and van der Wal, Douwe
+             and Kotevska, Olivera and Kok, Tim},
   journal = {arXiv preprint arXiv:2610.03457},
   year    = {2026}
 }</pre>
-  </div>
-  <footer>
-    <span>ProjectWorldWide · Apache-2.0</span>
-    <span><a href="https://github.com/Zare2001/ProjectWorldWide">Code</a> &nbsp;·&nbsp; <a href="https://github.com/Zare2001/ProjectWorldWide/blob/main/docs/CONCEPTS.md">Concepts</a> &nbsp;·&nbsp; <a href="https://github.com/Zare2001/ProjectWorldWide/blob/main/docs/RECIPES.md">Recipes</a> &nbsp;·&nbsp; <a href="https://github.com/Zare2001/ProjectWorldWide/blob/main/RUNBOOK.md">Runbook</a></span>
-  </footer>
-</div></section>
+</section>
 
-<script>
-(function(){
-  var u=document.getElementById('utc');
-  function tick(){var d=new Date();u.textContent=d.toISOString().slice(11,19)+' UTC'}
-  tick();setInterval(tick,1000);
-  var still=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if(still){var s=document.querySelector('svg.map');if(s&&s.pauseAnimations)s.pauseAnimations();return}
-  if(!('IntersectionObserver' in window))return;
-  var G='0123456789';
-  function flap(el){
-    var fin=el.textContent,n=0,max=14;
-    var id=setInterval(function(){
-      n++;var out='';
-      for(var i=0;i<fin.length;i++){var c=fin[i];out+=(c==='.'||n>max-(fin.length-i)*1.5)?c:G[Math.floor(Math.random()*10)]}
-      el.textContent=out;if(n>=max){el.textContent=fin;clearInterval(id)}
-    },55);
-  }
-  var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){flap(e.target);io.unobserve(e.target)}})},{threshold:.6});
-  document.querySelectorAll('.flap').forEach(function(el){io.observe(el)});
-})();
-</script>
+<footer>
+  <span>ProjectWorldWide</span>
+  <a href="https://github.com/Zare2001/ProjectWorldWide">GitHub</a>
+  <a href="https://github.com/Zare2001/ProjectWorldWide/blob/main/docs/CONCEPTS.md">How it works, in detail</a>
+  <a href="https://github.com/Zare2001/ProjectWorldWide/blob/main/RUNBOOK.md">How to run it</a>
+</footer>
+
+</div>
 </body>
 </html>
