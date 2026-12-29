@@ -475,7 +475,9 @@ Two ways to misread the result:
 * **Omitting the token gives `401`, not a connection error.** That is the reachability
   check succeeding and the token being enforced.
 
-Submit. Both scripts default to `configs/titan/qwen3_0.6b_c4_diloco.toml`:
+Submit. The LUMI and Snellius scripts default to the paper recipe,
+`configs/titan/qwen3_0.6b_c4_diloco.toml`; the Frontier script defaults to the current
+recipe (see Part 3d):
 
 ```bash
 # LUMI, 8 GCDs
@@ -483,7 +485,16 @@ DARL_TOKEN="$DARL_TOKEN" sbatch scripts/lumi/job_titan_diloco.sh
 
 # Snellius, 4 H100s
 DARL_TOKEN="$DARL_TOKEN" sbatch scripts/snellius/job_titan_diloco.sh
+
+# Frontier, 8 GCDs, full node; pass the project with -A
+DARL_TOKEN="$DARL_TOKEN" sbatch -A <project> scripts/frontier/job_titan_diloco.sh
+
+# ETP, 4 L40S
+DARL_TOKEN="$DARL_TOKEN" sbatch scripts/etp/job_titan_diloco.sh
 ```
+
+Any number of these can run against one central VM. Each needs the corpus staged
+(Part 1) and its compute nodes must reach the VM, directly or through the site's proxy.
 
 Override with environment variables rather than editing the scripts:
 
@@ -830,6 +841,54 @@ The fired sbatch inherits the launching shell, so export `WANDB_API_KEY` (and se
 `TOK_*` variables) before launching the watchers. If a login-node reap kills one, its
 log just stops: relaunch it — scancel is idempotent and a duplicate sbatch is visible
 in `squeue`, not silent corruption.
+
+---
+
+## Part 3d — the current recipe
+
+Parts 2 and 3 above run the paper recipe: 100 steps per round, bfloat16 uploads. The
+recipe used since then has 200 steps per round, int8 uploads, a cooldown driven by the
+server, and outer weight decay. [FEDERATION_GUIDE.md](FEDERATION_GUIDE.md) lists every
+difference in "Which recipe this guide describes". The procedure is the same; only the
+two config files and the block size change.
+
+```bash
+# central VM
+PWW_FRESH_RUN=1 \
+AGGREGATOR_CONFIG=configs/central_aggregator_v2_28b.yaml \
+NUM_SAMPLES=<windows> BLOCK_SIZE=1024 SEED=42 DARL_EPOCHS=5 \
+RUN_ID=<name> \
+    ./scripts/central_node/start_central_services.sh
+
+# each site
+CONFIG=configs/titan/qwen3_0.6b_c4_diloco_v2_28b.toml \
+DARL_TOKEN="$DARL_TOKEN" sbatch scripts/lumi/job_titan_diloco.sh
+```
+
+Three things to set for your own run:
+
+- **Length.** `target-tokens` in the server config ends the run and places the cooldown
+  (the last `wsd-decay-fraction` of it). The shipped file says 28 B tokens. For a shorter
+  run, copy the file and change that value; a 2.8 B-token run takes about 5.5 hours
+  with two LUMI nodes.
+- **Whether sites may train alone.** `min-clients: 1` lets one site carry the run while
+  the others queue. Use `min-clients: 2` only for a controlled comparison, where every
+  round must have both sites.
+- **Evaluation.** `eval-every-tokens` sets how often the merged model is scored on the
+  held-out set.
+
+Options after the job script name are passed to the trainer, so a single setting can be
+changed without a new config file:
+
+```bash
+CONFIG=configs/titan/qwen3_0.6b_c4_diloco_v2_28b.toml \
+DARL_TOKEN="$DARL_TOKEN" sbatch scripts/lumi/job_titan_diloco.sh --optimizer.lr=0.0018
+```
+
+The settings studied on top of this recipe, with the options for each, are in
+[docs/RECIPES.md](docs/RECIPES.md): a tuned outer step, fading the outer momentum
+during the cooldown, the Muon inner optimiser, sparse uploads and float32 weights.
+[RUN_28B.md](RUN_28B.md) is the run sheet of the 28 B-token run with this recipe.
 
 ---
 

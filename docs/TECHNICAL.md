@@ -1,4 +1,14 @@
-# ProjectWorldWide
+# ProjectWorldWide: technical guide
+
+> This is the detailed technical guide. For an overview of the project and its results,
+> see the [README](../README.md). For the ideas in plain terms, see
+> [CONCEPTS.md](CONCEPTS.md); for the training settings, [RECIPES.md](RECIPES.md).
+>
+> Parts of this guide describe the paper recipe (100 steps per round, bfloat16 uploads,
+> two sites). The current recipe and what changed are listed in
+> [FEDERATION_GUIDE.md](../FEDERATION_GUIDE.md) under "Which recipe this guide
+> describes". The early sections on ResNet and CIFAR-10 document the first stage of the
+> project and are kept for reference.
 
 Distributed training infrastructure that runs the same code on **LUMI** (CSC,
 AMD MI250X), **Snellius** (SURF, NVIDIA) and **Frontier** (OLCF, AMD MI250X).
@@ -22,14 +32,15 @@ and pinning variable from the environment rather than assuming ROCm or CUDA.
 | MIOpen cache workaround | required | not applicable | required |
 | compute-node egress | outbound | outbound | **HTTP(S) forward proxy only** |
 | round transport | HTTP round protocol + blob | HTTP round protocol + blob | HTTP round protocol + blob |
-| site scripts in this repo | yes | yes | **no** — see below |
+| site scripts in this repo | yes | yes | yes |
 
 ## How it works
 
 ### The problem
 
-Two supercomputers, ~1,500 km apart, that between them have far more compute than
-either alone. Ordinary data parallelism cannot use both: it all-reduces gradients
+Supercomputers hundreds or thousands of kilometres apart, that between them have far
+more compute than any one alone. The diagrams below show two sites; the runs used up to
+three (LUMI, Snellius, Frontier) and any number can take part. Ordinary data parallelism cannot use both: it all-reduces gradients
 **every step**, so it needs a fat, low-latency path between every pair of ranks. Over a
 WAN that path is the run.
 
@@ -92,7 +103,7 @@ Only the *outer* loop crosses the WAN.
       loss = f(x, theta_i)                        --> central VM
       theta_i = AdamW(theta_i, grad)
                                                  theta_global = OuterOpt(
-  H = 100 by default, so the WAN is                  theta_global,
+  H = 100 or 200, so the WAN is                      theta_global,
   touched once per ~100 optimiser steps                sum_i p_i * delta_i)
 
                                                  <-- every site loads the new
@@ -157,13 +168,12 @@ image; on Frontier the run used the site's own module stack. Allocations are
 full-node only, so the cheap single-core collector trick used elsewhere for queue
 probing does not apply -- Frontier used a user cronjob instead.
 
-**The Frontier site scripts are not in this repo.** The campaign ran from a
-separate checkout at OLCF (`ORNL-SURF/ProjectWorldWide`), so there is no
-`sites/frontier.sh` or `scripts/frontier/` here, only the job logs in `all_logs/`
-and the transport support in `src/pww/central/`. Adding them back is the
-`ADDING_A_CLUSTER.md` procedure: a `sites/<site>.sh` that exports the accelerator
-kind, the pinning variable and the proxy settings, plus a `scripts/<site>/` job
-script. Everything under `src/pww/` already works unmodified.
+**The Frontier site files are `sites/frontier.sh` and `scripts/frontier/`.** The August
+campaign ran from a separate checkout at OLCF; the files were added to this repository
+afterwards. `scripts/frontier/start_standing_lane.sh` keeps a chain of 2-hour jobs
+queued. Bringing in a further
+site is the [ADDING_A_CLUSTER.md](../ADDING_A_CLUSTER.md) procedure. Everything under
+`src/pww/` works unmodified.
 
 ### Who is "a site", exactly
 

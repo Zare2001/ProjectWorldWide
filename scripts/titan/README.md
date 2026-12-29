@@ -89,7 +89,7 @@ between them:
 |---|---|
 | **0** — all queued | The server starts anyway, holds the run, and waits. Nothing is lost. |
 | **0** — aggregator restarted | Durable state is re-read; the merge round, momentum buffer and membership survive. |
-| **1** | That site trains alone. DiLoCo with k=1 — correct, not degraded — and momentum keeps accumulating across the gap. |
+| **1** | That site trains alone. DiLoCo with k=1 — correct, not degraded. The round is merged as a plain step, without outer momentum. |
 | **N** | The ordinary case. FedMom weights by tokens actually contributed. |
 | **A site joins at round 400** | No special handling. It receives the current global model before it trains, so it cannot contribute an update derived from a stale or freshly-initialised model. |
 | **A site is killed at walltime** | Its delta is rejected next time by the generation check rather than averaged in stale. DARL separately returns its uncommitted blocks to the pool. |

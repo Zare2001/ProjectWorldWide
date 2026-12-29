@@ -1,4 +1,4 @@
-# Running a multi-site DiLoCo job (LUMI + Snellius + central node)
+# Running a multi-site DiLoCo job
 
 **Looking for the steps? [RUNBOOK.md](RUNBOOK.md).** That is the ordered command path,
 first-time setup included. This file is the reference behind it: what each knob means,
@@ -9,6 +9,35 @@ For the ideas in plain terms, see [docs/CONCEPTS.md](docs/CONCEPTS.md). For the 
 added after this guide was written (tuned outer step, outer-momentum fade, Muon, sparse
 uploads, float32 weights), see [docs/RECIPES.md](docs/RECIPES.md); the measurements are in
 [docs/RESULTS.md](docs/RESULTS.md).
+
+### Which recipe this guide describes
+
+The repository ships two recipes for the 0.6B model. The job scripts for LUMI and Snellius
+default to the paper recipe, and the examples in this guide use it. The Frontier job
+script defaults to the current recipe. Everything in this guide applies to both; only the
+values differ.
+
+| | Paper recipe | Current recipe |
+|---|---|---|
+| Site config | `configs/titan/qwen3_0.6b_c4_diloco.toml` | `configs/titan/qwen3_0.6b_c4_diloco_v2_28b.toml` |
+| Server config | `configs/central_aggregator_titan.yaml` | `configs/central_aggregator_v2_28b.yaml` |
+| Inner steps per round | 100 | 200 |
+| Peak learning rate | 3e-4 | 4.5e-4 |
+| Warm-up steps | 200 | 300 |
+| Cooldown | last 10% of a fixed 20,000 steps, to 10% | driven by the server from tokens trained (`target-tokens`), last 20%, to 1% |
+| Upload format | bfloat16 | int8 |
+| Download format | bfloat16 | int8 round delta (`global-wire-dtype: int8_delta`) |
+| Outer step | 0.7 / 0.9 | 0.7 / 0.9, first 3 merges without momentum |
+| Outer weight decay | none | 0.1 (`outer-weight-decay`) |
+| Outer update clip | none | half of each tensor's norm (`max-outer-rel: 0.5`) |
+| Site optimiser momentum at a round start | kept | halved (`flower.inner_momentum_decay = 0.5`) |
+| Site balancing | manual | automatic (`dynamic-balance`, `min-site-batch: 64`) |
+| Passes over the corpus | 1 | 5 |
+
+The examples name LUMI and Snellius because the guide was written with those two. The
+repository also holds site files and job scripts for Frontier (`sites/frontier.sh`,
+`scripts/frontier/`) and ETP (`sites/etp.sh`, `scripts/etp/`), and job scripts for Liza
+(`scripts/liza/`). Any number of sites can take part.
 
 There is **one client path**:
 
@@ -119,6 +148,14 @@ with the 128k tokenizer's vocabulary padded to 131,328:
 | 14B | 14,557,281,280 | (131328, 5120) | 27.1 GiB | 54.2 GiB |
 | 32B | 32,551,097,344 | (131328, 5120) | 60.6 GiB | 121.3 GiB |
 
+**What actually travels is smaller than this table.** The table counts the output
+projection as its own tensor. It is tied to the embedding, so it is sent once: at 0.6B the
+tensors on the wire hold 574,947,328 parameters (709,427,200 minus one 131,328 × 1,024
+matrix). Measured per site and round at 0.6B: 0.54 GiB as int8, and 0.04 GiB as a sparse
+upload at 16 of 256 entries. The formats are set by `flower.wire_dtype` at the sites
+(`bfloat16`, `int8`, `sparseloco`) and `global-wire-dtype` at the server; see
+[docs/RECIPES.md](docs/RECIPES.md).
+
 **The names understate the sizes.** The flavor called 0.6B is 709M parameters here
 and 1.7B is 1.95B, because a 131,328-row embedding and output projection are much
 larger than Qwen's own defaults intend. At 0.6B the embedding and output projection
@@ -170,7 +207,7 @@ With `min-clients: 1` and `--state-dir` set:
 | live replicas | behaviour |
 |---|---|
 | **0** — everything queued | the server holds the run and waits. Nothing is lost, including across a restart of the aggregator process itself. |
-| **1** | that site trains alone. This is DiLoCo with k=1 — correct, not degraded — and the momentum buffer keeps accumulating across the gap. |
+| **1** | that site trains alone. This is DiLoCo with k=1 — correct, not degraded. Such a round is merged as a plain step: full outer learning rate and no outer momentum (see section 3). |
 | **N** | the ordinary case. |
 
 Two mechanisms make joining and leaving safe:
@@ -269,6 +306,25 @@ plain FedAvg parameter averaging, `w_next = w_avg`. That is the control arm for 
 DiLoCo-vs-FedAvg comparison, and it is what the earlier WikiText run was actually
 doing while its config claimed FedMom.
 
+### Settings added after the paper recipe
+
+The current recipe (`configs/central_aggregator_v2_28b.yaml`) adds these to the outer
+step. All are off unless the server config sets them.
+
+| Option | What it does |
+|---|---|
+| `momentum-warmup-rounds: 3` | The first merges use no outer momentum. Momentum built from a random start points nowhere useful. |
+| `outer-weight-decay: 0.1` | Weight decay applied once per round by the server, to matrices only, as `1 - lambda * H * lr` with the learning rate the sites report. The sites then run with `weight_decay = 0`, so outer momentum cannot multiply the decay. With a different inner learning rate, rescale it (for Muon at 0.08: `0.1 * 4.5e-4 / 0.08`). |
+| `max-outer-rel: 0.5` | A tensor's averaged update is scaled down if it exceeds this fraction of the tensor's norm. |
+| `target-tokens`, `wsd-decay-fraction`, `wsd-min-lr-factor` | The server drives the learning-rate cooldown from the tokens trained so far and announces the factor each round. A site that joins late is at the right point of the schedule at once. `target-tokens` also ends the run. |
+| `outer-anneal-tokens`, `outer-anneal-start-tokens` | Move the outer step linearly to plain averaging over a token range, normally the cooldown. |
+| `sparse-backlog`, `sparse-backlog-cap`, `sparse-ef-decay`, `sparse-k-schedule` | Needed when sites send sparse uploads and outer momentum is on. |
+
+What each one is for, the values we used and what we measured are in
+[docs/RECIPES.md](docs/RECIPES.md). In short: 0.7 / 0.9 is the DiLoCo default and is
+what the paper runs used, but on this model 1.0 / 0.6 gave a lower loss, and with 0.9 the
+loss rises during the cooldown unless the momentum is faded out.
+
 ### A round with one contributor takes the full step
 
 With a single cluster there is nothing to average: `w_avg` is that cluster's own weights,
@@ -289,9 +345,12 @@ first site out of the queue starts training instead of idling, and a run frequen
 its first hours with `k = 1`. It is also what makes the "DiLoCo with k=1 — correct, not
 degraded" claim above actually true; before this, those rounds were degraded.
 
-Momentum is deliberately left alone. Round 1 is momentum-free by construction
-(`v_prev = w`), so this alone makes the opening round lossless, and changing `beta` too
-would alter the behaviour of a long run that merely loses a site for a while.
+Outer momentum is switched off on such a round as well. `--solo-momentum` sets the
+momentum used when one cluster contributed, and its default is 0.0, so a solo round
+adopts that cluster's weights exactly. An earlier version left the momentum alone; with
+0.9 that overshoots on top of the site's own optimiser momentum. Pass a value to
+`--solo-momentum` to keep momentum on solo rounds. Outer weight decay is not applied on
+a solo round either.
 
 `--no-solo-full-step` restores the old behaviour. The reason you might want it: `eta < 1`
 bounds how far a single cluster can drag the global model, which is a real property if you
@@ -862,7 +921,7 @@ It also refuses to turn `runs/` or `data/` into a symlink when one already exist
 as a real directory. `ln -sfn` would put the link *inside* it — producing
 `runs/runs` — and every path in the runbook would then quietly point at nothing.
 
-### Adding a third site
+### Adding another site
 
 > The step-by-step version of this section, including the corpus/tokenizer sync contract
 > and how to build `scripts/<name>/`, is **[ADDING_A_CLUSTER.md](ADDING_A_CLUSTER.md)**.
@@ -901,8 +960,8 @@ Three things that are **not** per-site, and where the time actually goes:
 - **Reachability.** The compute nodes must reach the central VM on 29510,
   29511 and 29512. Test it from a login node before spending a queue slot.
 
-Nothing on the central node changes. `min-clients: 1` means a third site is
-sampled as soon as it connects, `configure_fit` hands it the current global model
+Nothing on the central node changes. `min-clients: 1` means a new site is
+included as soon as it connects, it receives the current global model
 before it trains, and DARL partitions the index space over however many clusters
 register. The one hard requirement is that it computes the **same block-space
 digest** — same window count, `block_size` and `space_seed` — or registration
@@ -929,9 +988,21 @@ python3 tests/test_federation.py
 |---|---|---|
 | `test_darl.py` | 47 | lease state machine with an injected clock; a real coordinator over a socket; exactly-once coverage under concurrent clusters; the prefetch/acquire race; incarnation, requeue and release scoping |
 | `test_titan.py` | 22 | the token shard format, the DARL dataloader's exactly-once coverage across ranks, the parameter wire codec including the bfloat16 bit-pattern hop, the scatter key set that must not include non-persistent buffers, config feasibility |
-| `test_federation.py` | 48 | blob store over real HTTP; 0/1/N live replicas; restart durability; stale-delta rejection; mismatched-model refusal; duplicated cluster ids; metric pooling; the outer step against `SGD(nesterov=True)`; the QSR per-round H schedule and Jensen-gauge controller (see DCLT_ARM.md) |
+| `test_federation.py` | 70 | blob store over real HTTP; 0/1/N live replicas; restart durability; stale-delta rejection; mismatched-model refusal; duplicated cluster ids; metric pooling; the outer step against `SGD(nesterov=True)`; the QSR per-round H schedule and Jensen-gauge controller (see DCLT_ARM.md) |
 | `test_local.py` | 28 | config parsing, checkpointing, the single-site pieces |
 | `test_diloco_gloo.py` | 14 | the DiLoCo collectives over multi-process gloo, two replica layouts |
+| `test_round_e2e.py` | 2 | a whole round between a real server and site client |
+| `test_muon.py` | 45 | the Muon inner optimiser: parameter groups, the orthogonalisation, the distributed scheme, and that the Muon config differs from the AdamW one only in the optimiser |
+| `test_sparse_site.py` | 27 | sparse uploads at a site: selection, 2-bit values, the unsent remainder |
+| `test_sparse_server.py` | 25 | merging sparse uploads on the central node |
+| `test_sparse_momentum.py` | 16 | sparse uploads under outer momentum: the bounded direct step and the remainder factor |
+| `test_sparse_rounds.py` | 32 | rounds recorded as sparse aggregates instead of rewritten models |
+| `test_sparse_faults.py` | 32 | sparse rounds under restarts, lost sites and stale state |
+| `test_sparse_device.py` | 25 | the sparse reference kept on the training devices |
+
+The counts for `test_federation.py` and the suites below it are from December 2026; the
+others are from the earlier round of work. `test_muon.py` has one further check that is
+skipped where the backend lacks an all-to-all collective.
 
 Run them **repeatedly**, not once. Both bugs fixed in this round of work were
 invisible in a single run: the DARL lease deadlock surfaced in roughly 1 run in 10,
