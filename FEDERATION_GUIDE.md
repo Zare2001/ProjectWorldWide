@@ -5,6 +5,11 @@ first-time setup included. This file is the reference behind it: what each knob 
 why the choices are what they are, and how to read the output. Every runbook step links
 back to a section here, so the reasoning lives in one place and the commands in the other.
 
+For the ideas in plain terms, see [docs/CONCEPTS.md](docs/CONCEPTS.md). For the settings
+added after this guide was written (tuned outer step, outer-momentum fade, Muon, sparse
+uploads, float32 weights), see [docs/RECIPES.md](docs/RECIPES.md); the measurements are in
+[docs/RESULTS.md](docs/RESULTS.md).
+
 There is **one client path**:
 
 | | inner loop | model | config |

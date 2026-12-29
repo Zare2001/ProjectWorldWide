@@ -5,7 +5,13 @@ The ordered path to a running multi-site job, and what to do when one breaks.
 **No explanation here on purpose.** Every step links to the section of
 [FEDERATION_GUIDE.md](FEDERATION_GUIDE.md) that says *why*, so there is only one copy of
 the reasoning to keep correct. If you want to understand the system rather than run it,
-start with [README.md § How it works](README.md#how-it-works).
+start with [README.md § How it works](README.md#how-it-works) and
+[docs/CONCEPTS.md](docs/CONCEPTS.md).
+
+The steps below run the baseline recipe (AdamW, 8-bit uploads, outer step 0.7 / 0.9).
+The optional settings studied later (a tuned outer step, fading the outer momentum, the
+Muon inner optimiser, sparse uploads, float32 weights) and the exact options that switch
+each one on are in [docs/RECIPES.md](docs/RECIPES.md).
 
 Three machines, and the order between them matters:
 
