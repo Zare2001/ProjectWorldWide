@@ -178,7 +178,7 @@ The sparse format reached the same final loss as the 8-bit format in a full-leng
 | **Outer optimiser** | Are the DiLoCo defaults (0.7 / 0.9) right for this model? | No. They overshoot; 1.0 / 0.6, or fading the momentum out during the learning-rate cooldown, is better. |
 | **Inner optimiser** | Does Muon help, as the MuLoCo paper reports? | Yes, in every setting we tried, on loss per token. |
 | **Compressed updates** | Can uploads be much smaller? | 8-bit works by default. A sparse top-k format with error feedback is 13 times smaller; it needed a server-side fix to work together with outer momentum. |
-| **Weight precision** | Does keeping weights in float32 help? | Yes, about 0.18 lower loss at 2.5 B tokens, at higher memory use. |
+| **Weight precision** | Does keeping weights in float32 help? | Yes, about 0.18 lower loss at 2.5 B tokens, at the same speed. |
 
 ## Related work
 
@@ -257,7 +257,10 @@ the design.
 
 | Document | Content |
 |---|---|
-| `docs/TECHNICAL.md` | Full technical documentation: design, site setup, DiLoCo and DARL details |
+| [docs/CONCEPTS.md](docs/CONCEPTS.md) | The ideas in plain terms, with a glossary. Start here. |
+| [docs/RECIPES.md](docs/RECIPES.md) | Every training setting we studied: what it does, how to switch it on, what to use |
+| [docs/RESULTS.md](docs/RESULTS.md) | All measurements, and what is and is not shown |
+| [docs/TECHNICAL.md](docs/TECHNICAL.md) | Full technical documentation: design, site setup, DiLoCo and DARL details |
 | `RUNBOOK.md` | Step-by-step commands for a run |
 | `FEDERATION_GUIDE.md` | Reference for the round protocol and its guards |
 | `ADDING_A_CLUSTER.md` | How to bring a new HPC site in |
